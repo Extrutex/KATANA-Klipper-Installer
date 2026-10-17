@@ -212,6 +212,18 @@ fi
 
 # ==============================================================================
 echo ""
+echo "═══ TEST 5: NEXUS A.Z.M. BEHAVIOUR (sandbox, fake HOME) ═══"
+NEXUS_OUT=$(mktemp) || exit 1
+if bash "$KATANA_ROOT/tests/test_nexus_azm.sh" >"$NEXUS_OUT" 2>&1; then
+    pass "nexus_azm: $(grep -oE 'passed: [0-9]+' "$NEXUS_OUT")"
+else
+    fail "nexus_azm behaviour tests failed:"
+    grep -F '[FAIL]' "$NEXUS_OUT" | sed 's/^/      /'
+fi
+rm -f "$NEXUS_OUT"
+
+# ==============================================================================
+echo ""
 echo "═══ ERGEBNIS ═══"
 echo -e "  Bestanden: ${GREEN}${PASS}${NC}  |  Fehlgeschlagen: ${RED}${FAIL}${NC}"
 echo ""
