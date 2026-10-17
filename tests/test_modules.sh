@@ -220,6 +220,14 @@ else
     fail "nexus_azm behaviour tests failed:"
     grep -F '[FAIL]' "$NEXUS_OUT" | sed 's/^/      /'
 fi
+# Second run under nounset: proves the module (and its empty-array paths) is
+# safe with "set -u" on Bash 3.2 as well as on current Bash.
+if bash -u "$KATANA_ROOT/tests/test_nexus_azm.sh" >"$NEXUS_OUT" 2>&1; then
+    pass "nexus_azm (bash -u): $(grep -oE 'passed: [0-9]+' "$NEXUS_OUT")"
+else
+    fail "nexus_azm behaviour tests failed under bash -u:"
+    grep -E '\[FAIL\]|unbound variable' "$NEXUS_OUT" | sed 's/^/      /'
+fi
 rm -f "$NEXUS_OUT"
 
 # ==============================================================================

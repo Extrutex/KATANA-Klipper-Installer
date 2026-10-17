@@ -6,6 +6,9 @@
 # sample printer.cfg files. Every case runs with HOME pointing at a fresh
 # mktemp directory; nothing outside it is read or written, no printer and no
 # real ~/printer_data is touched. Menu prompts are answered via stdin.
+# Klipper's service state is stubbed (_nexus_klipper_active_units), sudo and
+# systemctl are never called. The suite is nounset-clean: test_modules.sh runs
+# it a second time under "bash -u".
 #
 # Exit 0 = all green, exit 1 = at least one failure.
 # ==============================================================================
@@ -39,6 +42,20 @@ source "$KATANA_ROOT/core/logging.sh" || exit 1
 source "$KATANA_ROOT/modules/extras/nexus_azm.sh" || exit 1
 draw_header() { :; }
 C_YELLOW=""; C_NEON=""; NC=""
+
+# Klipper service stubs. STUB_KLIPPER_UNITS lists the "active" units;
+# STUB_KLIPPER_UNKNOWN=1 simulates a host without systemd.
+STUB_KLIPPER_UNITS=""
+STUB_KLIPPER_UNKNOWN=0
+_nexus_klipper_active_units() {
+    [ "$STUB_KLIPPER_UNKNOWN" -eq 1 ] && return 1
+    [ -n "$STUB_KLIPPER_UNITS" ] && printf '%s\n' "$STUB_KLIPPER_UNITS"
+    return 0
+}
+_nexus_stop_klipper_units() {
+    printf '%s\n' "$*" >> "$HOME/stopped.log"
+    STUB_KLIPPER_UNITS=""
+}
 
 [ -f "$PAYLOAD" ] || { echo "payload missing: $PAYLOAD"; exit 1; }
 
@@ -94,12 +111,20 @@ EOF
 
 # Tail of FILE from its first "#*#" line.
 autosave_tail() { tail -n "+$(_nexus_autosave_line "$1")" "$1"; }
-include_count() { grep -cE "$NEXUS_INCLUDE_RE" "$1"; }
+include_count() { _nexus_survey "$1" | awk '{ print $1 + $2 }'; }
+ref_count() { _nexus_survey "$1" | awk '{ print $3 }'; }
+include_position() {
+    _nexus_survey "$1" | awk '{ print ($1 && $2) ? "both" : ($2 ? "after" : ($1 ? "before" : "none")) }'
+}
 mode_of() { ls -ld "$1" | cut -c1-10; }
-no_leftovers() { [ -z "$(find "$CFG" -name '.*.katana.*' -print)" ]; }
+no_leftovers() { [ -z "$(find "$CFG" -name '.*.katana.*' -print)" ] && [ ! -e "$CFG/$NEXUS_LOCK_NAME" ]; }
 
-do_install() { printf 'y\n\n' | do_install_nexus > "$HOME/out.log" 2>&1; }
-do_remove()  { printf 'y\n\n' | do_remove_nexus  > "$HOME/out.log" 2>&1; }
+# Answers default to "y" for the first prompt and Enter for the rest; RC holds
+# the exit status of the last call.
+RC=0
+do_install() { RC=0; printf '%b' "${1-y\n\n}" | do_install_nexus > "$HOME/out.log" 2>&1 || RC=$?; }
+do_remove()  { RC=0; printf '%b' "${1-y\n\n}" | do_remove_nexus  > "$HOME/out.log" 2>&1 || RC=$?; }
+do_compat()  { RC=0; printf '%b' "${1-y\n\n}" | do_toggle_kamp_compat > "$HOME/out.log" 2>&1 || RC=$?; }
 
 # ------------------------------------------------------------------------------
 echo ""
@@ -110,7 +135,7 @@ write_autosave_tail
 cp "$PCFG" "$ROOT/orig_a"
 do_install
 check "include added exactly once" '[ "$(include_count "$PCFG")" -eq 1 ]'
-inc_line=$(grep -nE "$NEXUS_INCLUDE_RE" "$PCFG" | cut -d: -f1)
+inc_line=$(_nexus_lines_of "$PCFG" managed | cut -d: -f1)
 save_line=$(_nexus_autosave_line "$PCFG")
 check "include sits before the SAVE_CONFIG header" '[ "$inc_line" -lt "$save_line" ]'
 check "SAVE_CONFIG tail byte-identical (incl. z_offset)" \
@@ -152,7 +177,7 @@ printf '\n# machine-specific: brush_x = 123\n' >> "$CFG/nexus_azm/nexus_azm.cfg"
 cp "$CFG/nexus_azm/nexus_azm.cfg" "$ROOT/edited_c"
 chmod 640 "$CFG/nexus_azm/nexus_azm.cfg"
 cp "$PCFG" "$ROOT/pcfg_c"
-do_install
+do_install 'y\ny\n\n'
 bak=$(find "$CFG/$NEXUS_BACKUP_SUBDIR" -name 'nexus_azm.cfg.bak' 2>/dev/null | head -n 1)
 check "backup of the edited file exists" '[ -n "$bak" ] && cmp -s "$ROOT/edited_c" "$bak"'
 check "backup is outside nexus_azm/ and not *.cfg" \
@@ -199,17 +224,16 @@ write_cfg_body
 {
     echo "[include nexus_azm/nexus_azm.cfg]"
     echo "[include  ./nexus_azm/nexus_kamp_compat.cfg ]  # migration"
-    echo "  [ include   $CFG/nexus_azm/*.cfg]"
     echo "[include nexus_azm_notes.cfg]"
 } >> "$PCFG"
 write_autosave_tail
 mkdir -p "$CFG/nexus_azm" && cp "$PAYLOAD" "$CFG/nexus_azm/"
 cp "$PCFG" "$ROOT/orig_d2"
 do_remove
-check "explicit/relative/absolute includes removed" '[ "$(include_count "$PCFG")" -eq 0 ]'
+check "explicit/relative includes removed" '[ "$(include_count "$PCFG")" -eq 0 ]'
 check "unrelated include kept" 'grep -qxF "[include nexus_azm_notes.cfg]" "$PCFG"'
-check "explicit: exactly 3 lines removed" \
-    '[ $(( $(wc -l < "$ROOT/orig_d2") - $(wc -l < "$PCFG") )) -eq 3 ]'
+check "explicit: exactly 2 lines removed" \
+    '[ $(( $(wc -l < "$ROOT/orig_d2") - $(wc -l < "$PCFG") )) -eq 2 ]'
 check "explicit: tail byte-identical" 'cmp -s <(autosave_tail "$ROOT/orig_d2") <(autosave_tail "$PCFG")'
 check "explicit: directory removed" '[ ! -d "$CFG/nexus_azm" ]'
 
@@ -238,13 +262,15 @@ do_install
 cp "$PCFG" "$ROOT/orig_e"
 
 # Wrap the renderers so printer.cfg changes after it was read and before the
-# replacement - the window a concurrent SAVE_CONFIG would hit.
+# replacement - the window a concurrent SAVE_CONFIG would hit. The module calls
+# renderers by name (indirectly), hence SC2329.
 eval "_orig_render_strip() $(declare -f _nexus_render_strip | sed 1d)"
 eval "_orig_render_insert() $(declare -f _nexus_render_insert | sed 1d)"
 _nexus_render_strip() {
     _orig_render_strip "$@" || return 1
     printf '#*# concurrent SAVE_CONFIG write\n' >> "$PCFG"
 }
+# shellcheck disable=SC2329
 _nexus_render_insert() {
     _orig_render_insert "$@" || return 1
     printf '#*# concurrent SAVE_CONFIG write\n' >> "$PCFG"
@@ -307,9 +333,9 @@ regular_after_header() { tail -n "+$(_nexus_autosave_line "$1")" "$1" | grep -v 
 new_sandbox
 write_legacy
 cp "$PCFG" "$ROOT/orig_g"
-check "fixture reproduces the broken layout" '[ "$(_nexus_include_position "$PCFG")" = "after" ]'
+check "fixture reproduces the broken layout" '[ "$(include_position "$PCFG")" = "after" ]'
 do_install
-check "install: include moved in front of the header" '[ "$(_nexus_include_position "$PCFG")" = "before" ]'
+check "install: include moved in front of the header" '[ "$(include_position "$PCFG")" = "before" ]'
 check "install: exactly one include and one marker" \
     '[ "$(include_count "$PCFG")" -eq 1 ] && [ "$(grep -cF "$NEXUS_MARKER" "$PCFG")" -eq 1 ]'
 check "install: autosave data identical" 'cmp -s <(autosave_data "$ROOT/orig_g") <(autosave_data "$PCFG")'
@@ -332,7 +358,313 @@ awk -v n="$(_nexus_autosave_line "$PCFG")" 'NR == n { print "[include nexus_azm/
 cp "$PCFG" "$ROOT/orig_g3"
 do_install
 check "include above AND below: install refuses, file unchanged" \
-    '[ "$(_nexus_include_position "$PCFG")" = "both" ] && cmp -s "$ROOT/orig_g3" "$PCFG"'
+    '[ "$(include_position "$PCFG")" = "both" ] && cmp -s "$ROOT/orig_g3" "$PCFG"'
+
+# ------------------------------------------------------------------------------
+echo ""
+echo "=== (h) reinstall over an edited config: kept active, new version beside it ==="
+VERSION=$(_nexus_payload_version "$PAYLOAD")
+new_sandbox
+write_cfg_body
+write_autosave_tail
+do_install
+printf '\n# machine-specific: brush_x = 123\n' >> "$CFG/nexus_azm/nexus_azm.cfg"
+cp "$CFG/nexus_azm/nexus_azm.cfg" "$ROOT/edited_h"
+cp "$PCFG" "$ROOT/pcfg_h"
+do_install
+check "default: edited file stays active" 'cmp -s "$ROOT/edited_h" "$CFG/nexus_azm/nexus_azm.cfg"'
+check "default: payload written as nexus_azm.cfg.v$VERSION.new" \
+    'cmp -s "$PAYLOAD" "$CFG/nexus_azm/nexus_azm.cfg.v$VERSION.new"'
+check "default: .new is not matched by the *.cfg include" \
+    '[ "$(cd "$CFG" && ls nexus_azm/*.cfg)" = "nexus_azm/nexus_azm.cfg" ]'
+check "default: no backup needed, none made" '[ ! -d "$CFG/$NEXUS_BACKUP_SUBDIR" ]'
+check "default: merge instructions shown" \
+    'grep -q "kept active - NOT replaced" "$HOME/out.log" && grep -q "_NEXUS_AZM_CONF" "$HOME/out.log"'
+check "default: printer.cfg untouched, exit 0" 'cmp -s "$ROOT/pcfg_h" "$PCFG" && [ "$RC" -eq 0 ]'
+check "default: no temp files or lock left" 'no_leftovers'
+do_install 'y\nn\n\n'
+check "explicit 'n': still kept" 'cmp -s "$ROOT/edited_h" "$CFG/nexus_azm/nexus_azm.cfg"'
+do_install 'y\ny\n\n'
+check "explicit 'y': replaced, timestamped backup kept" \
+    'cmp -s "$PAYLOAD" "$CFG/nexus_azm/nexus_azm.cfg" && cmp -s "$ROOT/edited_h" "$(find "$CFG/$NEXUS_BACKUP_SUBDIR" -name nexus_azm.cfg.bak | head -n 1)"'
+
+# ------------------------------------------------------------------------------
+echo ""
+echo "=== (i) preflight runs before anything is written ==="
+new_sandbox
+do_install
+check "missing printer.cfg: install refused (exit 1)" \
+    '[ "$RC" -eq 1 ] && grep -q "printer.cfg not found" "$HOME/out.log"'
+check "missing printer.cfg: nothing deployed" '[ ! -e "$CFG/nexus_azm" ] && [ ! -e "$PCFG" ]'
+mkdir -p "$CFG/nexus_azm" && cp "$PAYLOAD" "$CFG/nexus_azm/"
+do_remove
+check "missing printer.cfg: removal refused, directory kept" '[ "$RC" -eq 1 ] && [ -d "$CFG/nexus_azm" ]'
+
+new_sandbox
+: > "$PCFG"
+do_install
+check "empty printer.cfg: install refused" \
+    '[ "$RC" -eq 1 ] && grep -q "printer.cfg is empty" "$HOME/out.log" && [ ! -e "$CFG/nexus_azm" ] && [ ! -s "$PCFG" ]'
+
+new_sandbox
+write_cfg_body
+printf 'not a directory\n' > "$CFG/$NEXUS_BACKUP_SUBDIR"
+cp "$PCFG" "$ROOT/orig_i"
+do_install
+check "unusable backup path: refused before deploy" \
+    '[ "$RC" -eq 1 ] && [ ! -e "$CFG/nexus_azm" ] && cmp -s "$ROOT/orig_i" "$PCFG"'
+
+new_sandbox
+write_cfg_body
+echo "[include archive/nexus_azm/*.cfg]" >> "$PCFG"
+cp "$PCFG" "$ROOT/orig_i2"
+do_install
+check "ambiguous include: install refused before deploy" \
+    '[ "$RC" -eq 1 ] && [ ! -e "$CFG/nexus_azm" ] && cmp -s "$ROOT/orig_i2" "$PCFG" && grep -q "cannot interpret safely" "$HOME/out.log"'
+check "ambiguous include: offending line listed" \
+    'grep -qF "line 17: [include archive/nexus_azm/*.cfg]" "$HOME/out.log"'
+
+new_sandbox
+write_cfg_body
+do_install 'n\n\n'
+check "answer 'n': cancelled (exit 2), nothing written" \
+    '[ "$RC" -eq 2 ] && [ ! -e "$CFG/nexus_azm" ] && [ ! -e "$PCFG.bak.nexusazm" ]'
+
+# ------------------------------------------------------------------------------
+echo ""
+echo "=== (j) Klipper must be stopped before printer.cfg is rewritten ==="
+new_sandbox
+write_cfg_body
+cp "$PCFG" "$ROOT/orig_j"
+STUB_KLIPPER_UNITS="klipper.service"
+do_install
+check "active Klipper, stop declined: install refused" \
+    '[ "$RC" -eq 1 ] && grep -q "Klipper is running: klipper.service" "$HOME/out.log"'
+check "active Klipper: nothing deployed, printer.cfg unchanged" \
+    '[ ! -e "$CFG/nexus_azm" ] && cmp -s "$ROOT/orig_j" "$PCFG" && [ ! -e "$HOME/stopped.log" ]'
+check "active Klipper: manual stop command shown" 'grep -q "sudo systemctl stop klipper.service" "$HOME/out.log"'
+STUB_KLIPPER_UNITS="klipper.service"
+do_install 'y\ny\n\n'
+check "stop accepted: Klipper stopped, then installed" \
+    '[ "$RC" -eq 0 ] && grep -qx "klipper.service" "$HOME/stopped.log" && [ "$(include_count "$PCFG")" -eq 1 ]'
+check "stop accepted: restart command shown" 'grep -q "sudo systemctl start klipper.service" "$HOME/out.log"'
+cp "$PCFG" "$ROOT/orig_j2"
+STUB_KLIPPER_UNITS="klipper.service"
+do_remove
+check "active Klipper: removal refused, directory kept" \
+    '[ "$RC" -eq 1 ] && [ -d "$CFG/nexus_azm" ] && cmp -s "$ROOT/orig_j2" "$PCFG"'
+STUB_KLIPPER_UNITS=""
+STUB_KLIPPER_UNKNOWN=1
+do_remove
+check "no systemd, not confirmed: removal refused" \
+    '[ "$RC" -eq 1 ] && [ -d "$CFG/nexus_azm" ] && grep -q "Cannot determine whether Klipper" "$HOME/out.log"'
+do_remove 'y\ny\n\n'
+check "no systemd, confirmed stopped: removal done" \
+    '[ "$RC" -eq 0 ] && [ ! -d "$CFG/nexus_azm" ] && [ "$(include_count "$PCFG")" -eq 0 ]'
+STUB_KLIPPER_UNKNOWN=0
+
+new_sandbox
+write_cfg_body
+do_install
+cp "$PCFG" "$ROOT/orig_j3"
+printf '# edited\n' >> "$CFG/nexus_azm/nexus_azm.cfg"
+STUB_KLIPPER_UNITS="klipper.service"
+do_install
+check "include already present: no printer.cfg edit, Klipper may run" \
+    '[ "$RC" -eq 0 ] && [ ! -e "$HOME/stopped.log" ] && cmp -s "$ROOT/orig_j3" "$PCFG"'
+STUB_KLIPPER_UNITS=""
+
+# ------------------------------------------------------------------------------
+echo ""
+echo "=== (k) installer lock and interrupt cleanup ==="
+new_sandbox
+write_cfg_body
+LOCK="${CFG:?}/${NEXUS_LOCK_NAME:?}"
+mkdir "$LOCK"
+do_install
+check "held lock: install refused" \
+    '[ "$RC" -eq 1 ] && grep -q "holds the lock" "$HOME/out.log" && [ ! -e "$CFG/nexus_azm" ]'
+check "held lock: foreign lock left in place" '[ -d "$LOCK" ]'
+rmdir "$LOCK"
+do_install
+check "lock released after a normal run" '[ "$RC" -eq 0 ] && [ ! -e "$LOCK" ]'
+
+new_sandbox
+write_cfg_body
+cp "$PCFG" "$ROOT/orig_k2"
+eval "_orig_render_insert2() $(declare -f _nexus_render_insert | sed 1d)"
+_nexus_render_insert() {
+    _orig_render_insert2 "$@" || return 1
+    : > "$HOME/rendering"
+    sleep 2
+}
+( printf 'y\n\n' | do_install_nexus > "$HOME/out.log" 2>&1 ) &
+bg_pid=$!
+for _ in 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15 16 17 18 19 20; do
+    [ -e "$HOME/rendering" ] && break
+    sleep 0.25
+done
+# The pipeline's do_install_nexus runs in a child of the backgrounded subshell.
+pkill -TERM -P "$bg_pid" 2>/dev/null
+wait "$bg_pid" 2>/dev/null
+eval "_nexus_render_insert() $(declare -f _orig_render_insert2 | sed 1d)"
+check "TERM during rewrite: reached the rewrite" '[ -e "$HOME/rendering" ]'
+check "TERM during rewrite: printer.cfg unchanged" 'cmp -s "$ROOT/orig_k2" "$PCFG"'
+check "TERM during rewrite: staging files and lock removed" 'no_leftovers'
+
+# ------------------------------------------------------------------------------
+echo ""
+echo "=== (l) removal: references outside printer.cfg block the removal ==="
+blocked_case() {
+    cp "$PCFG" "$ROOT/orig_l"
+    do_remove
+    check "$1: removal refused" '[ "$RC" -eq 1 ] && [ -f "$CFG/nexus_azm/nexus_azm.cfg" ]'
+    check "$1: printer.cfg unchanged" 'cmp -s "$ROOT/orig_l" "$PCFG"'
+}
+new_sandbox; write_cfg_body; do_install
+mkdir -p "$CFG/machines/voron"
+printf '[include ../../nexus_azm/*.cfg]\n' > "$CFG/machines/voron/printer.cfg"
+blocked_case "nested printer.cfg"
+check "nested printer.cfg: reported with line" 'grep -q "machines/voron/printer.cfg:1:" "$HOME/out.log"'
+
+new_sandbox; write_cfg_body; do_install
+printf '[include nexus_azm/nexus_azm.cfg]\n' > "$CFG/macros.conf"
+blocked_case "other extension (.conf)"
+
+new_sandbox; write_cfg_body; do_install
+ln -s nexus_azm/nexus_azm.cfg "$CFG/nexus_link.cfg"
+blocked_case "symlink into nexus_azm/"
+check "symlink: reported" 'grep -q "nexus_link.cfg -> nexus_azm/nexus_azm.cfg (symlink)" "$HOME/out.log"'
+
+new_sandbox; write_cfg_body; do_install
+printf '  [include nexus_azm/*.cfg]\n' > "$CFG/extra.cfg"
+blocked_case "indented include in another file (broad match)"
+
+new_sandbox; write_cfg_body; do_install
+printf '# [include nexus_azm/*.cfg] - disabled\nfoo: 1 # nexus_azm/\n' > "$CFG/notes.cfg"
+do_remove
+check "commented include in another file does not block" '[ "$RC" -eq 0 ] && [ ! -d "$CFG/nexus_azm" ]'
+
+# ------------------------------------------------------------------------------
+echo ""
+echo "=== (m) only Klipper's include grammar at column 0 is managed ==="
+ambiguous_case() {
+    new_sandbox
+    write_cfg_body
+    do_install
+    printf '%s\n' "$2" >> "$PCFG"
+    cp "$PCFG" "$ROOT/orig_m"
+    do_remove
+    check "$1: removal refused, file and directory unchanged" \
+        '[ "$RC" -eq 1 ] && cmp -s "$ROOT/orig_m" "$PCFG" && [ -d "$CFG/nexus_azm" ]'
+}
+ambiguous_case "archive/nexus_azm/" "[include archive/nexus_azm/*.cfg]"
+ambiguous_case "../ path" "[include ../config/nexus_azm/nexus_azm.cfg]"
+ambiguous_case "directory glob" "[include */*.cfg]"
+ambiguous_case "absolute path" "[include /home/pi/printer_data/config/nexus_azm/*.cfg]"
+ambiguous_case "indented include" "  [include nexus_azm/*.cfg]"
+ambiguous_case "blank inside the bracket" "[ include nexus_azm/*.cfg]"
+ambiguous_case "dot-dot inside nexus_azm/" "[include nexus_azm/../macros.cfg]"
+ambiguous_case "trailing text after ]" "[include nexus_azm/*.cfg] extra"
+
+new_sandbox
+printf '[printer]\n  [include nexus_azm/*.cfg]\n' > "$PCFG"
+check "indented line is not counted as an include" \
+    '[ "$(include_count "$PCFG")" -eq 0 ] && [ "$(ref_count "$PCFG")" -eq 1 ]'
+printf '[include nexus_azm_notes.cfg]\n[include nexus_azm/*.cfg]  # comment\n[include ./nexus_azm/nexus_azm.cfg]\n' > "$PCFG"
+check "managed: plain, commented and ./ forms; sibling file is no reference" \
+    '[ "$(include_count "$PCFG")" -eq 2 ] && [ "$(ref_count "$PCFG")" -eq 0 ]'
+
+# ------------------------------------------------------------------------------
+echo ""
+echo "=== (n) marker removal: exact marker lines only ==="
+new_sandbox
+write_cfg_body
+{
+    echo "[gcode_macro NOTE]"
+    echo "gcode: RESPOND MSG=\"$NEXUS_MARKER\""
+    echo "description: $NEXUS_MARKER inside a value"
+} >> "$PCFG"
+do_install
+printf '   %s  \r\n' "$NEXUS_MARKER" >> "$PCFG"
+do_remove
+check "marker inside a value line preserved" \
+    'grep -qxF "gcode: RESPOND MSG=\"$NEXUS_MARKER\"" "$PCFG" && grep -qxF "description: $NEXUS_MARKER inside a value" "$PCFG"'
+check "exact marker lines (whitespace, CRLF) removed" \
+    '[ "$(grep -c "^[[:space:]]*# --- NEXUS A.Z.M. ---[[:space:]]*$" "$PCFG")" -eq 0 ]'
+check "removal done" '[ "$RC" -eq 0 ] && [ ! -d "$CFG/nexus_azm" ]'
+
+# ------------------------------------------------------------------------------
+echo ""
+echo "=== (o) KAMP migration layer removal checks references ==="
+new_sandbox
+write_cfg_body
+do_install
+do_compat 'y\n\n'
+check "compat: installed" \
+    '[ "$RC" -eq 0 ] && cmp -s "$CONFIGS_DIR/nexus_azm/$NEXUS_COMPAT_FILE" "$CFG/nexus_azm/$NEXUS_COMPAT_FILE"'
+printf '[include nexus_azm/nexus_kamp_compat.cfg]\n' > "$ROOT/compat_line"
+awk -v line="$(cat "$ROOT/compat_line")" '{ print } $0 == "[include nexus_azm/*.cfg]" { print line }' "$PCFG" > "$ROOT/pcfg_o" &&
+    cat "$ROOT/pcfg_o" > "$PCFG"
+do_compat 'y\n\n'
+check "compat: included by name -> removal refused" \
+    '[ "$RC" -eq 1 ] && [ -f "$CFG/nexus_azm/$NEXUS_COMPAT_FILE" ] && grep -q "includes the migration layer by name" "$HOME/out.log"'
+grep -vxF "[include nexus_azm/nexus_kamp_compat.cfg]" "$PCFG" > "$ROOT/pcfg_o" && cat "$ROOT/pcfg_o" > "$PCFG"
+printf '[include nexus_azm/nexus_kamp_compat.cfg]\n' > "$CFG/slicer_compat.cfg"
+do_compat 'y\n\n'
+check "compat: referenced by another file -> removal refused" \
+    '[ "$RC" -eq 1 ] && [ -f "$CFG/nexus_azm/$NEXUS_COMPAT_FILE" ] && grep -q "slicer_compat.cfg" "$HOME/out.log"'
+mv "$CFG/slicer_compat.cfg" "$ROOT/slicer_compat.cfg.moved"
+do_compat 'y\n\n'
+check "compat: only the glob include -> removed" '[ "$RC" -eq 0 ] && [ ! -e "$CFG/nexus_azm/$NEXUS_COMPAT_FILE" ]'
+check "compat: no temp files or lock left" 'no_leftovers'
+
+# ------------------------------------------------------------------------------
+echo ""
+echo "=== (p) prompts and EOF ==="
+new_sandbox
+write_cfg_body
+RC=0
+install_nexus_azm < /dev/null > "$HOME/out.log" 2>&1 &
+menu_pid=$!
+menu_done=0
+for _ in 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15 16 17 18 19 20; do
+    if ! kill -0 "$menu_pid" 2>/dev/null; then menu_done=1; break; fi
+    sleep 0.25
+done
+[ "$menu_done" -eq 1 ] || kill "$menu_pid" 2>/dev/null
+wait "$menu_pid" 2>/dev/null || RC=$?
+check "EOF in the menu: menu exits (status 1)" '[ "$menu_done" -eq 1 ] && [ "$RC" -eq 1 ]'
+do_install ''
+check "EOF at the install prompt: cancelled (exit 2), nothing written" '[ "$RC" -eq 2 ] && [ ! -e "$CFG/nexus_azm" ]'
+do_install 'y'
+check "unterminated 'y' then EOF counts as no" '[ "$RC" -eq 2 ] && [ ! -e "$CFG/nexus_azm" ]'
+do_remove ''
+check "EOF at the remove prompt: cancelled (exit 2)" '[ "$RC" -eq 2 ]'
+RC=0
+printf 'b\n' | install_nexus_azm > "$HOME/out.log" 2>&1 || RC=$?
+check "menu [B]: status 0" '[ "$RC" -eq 0 ]'
+
+# ------------------------------------------------------------------------------
+echo ""
+echo "=== (q) CRLF printer.cfg ==="
+new_sandbox
+write_cfg_body
+write_autosave_tail
+awk '{ printf "%s\r\n", $0 }' "$PCFG" > "$ROOT/crlf" && cat "$ROOT/crlf" > "$PCFG"
+cp "$PCFG" "$ROOT/orig_q"
+do_install
+check "CRLF: install ok, include before the header" '[ "$RC" -eq 0 ] && [ "$(include_position "$PCFG")" = "before" ]'
+check "CRLF: tail byte-identical (CR kept)" 'cmp -s <(autosave_tail "$ROOT/orig_q") <(autosave_tail "$PCFG")'
+check "CRLF: body lines keep their CR" 'cmp -s <(head -n 5 "$ROOT/orig_q") <(head -n 5 "$PCFG")'
+# NEXUS lines with CR (file saved by a Windows editor) are recognised too.
+awk '{ if ($0 == "[include nexus_azm/*.cfg]" || $0 == "# --- NEXUS A.Z.M. ---") printf "%s\r\n", $0; else print }' \
+    "$PCFG" > "$ROOT/crlf2" && cat "$ROOT/crlf2" > "$PCFG"
+do_remove
+check "CRLF: NEXUS lines with CR removed" \
+    '[ "$RC" -eq 0 ] && [ "$(include_count "$PCFG")" -eq 0 ] && ! grep -qF "$NEXUS_MARKER" "$PCFG"'
+check "CRLF: every original line byte-identical after the round trip" \
+    'cmp -s "$ROOT/orig_q" <(grep -v "^$" "$PCFG")'
 
 # ------------------------------------------------------------------------------
 echo ""
