@@ -30,6 +30,8 @@ NEXUS_PCFG_BAK_REMOVE="printer.cfg.bak.nexusazm.remove"
 
 NEXUS_LAST_BACKUP_DIR=""
 NEXUS_LAST_NEW_FILES=""
+NEXUS_LAST_REPLACED_FILES=""
+NEXUS_LAST_NEW_BACKUPS=""
 NEXUS_LOCK_DIR=""
 NEXUS_STOPPED_UNITS=""
 NEXUS_TMP_FILES=()
@@ -880,21 +882,54 @@ function _nexus_stage_payload() {
     printf '%s\n' "$stage"
 }
 
+# Copies FILE into the run's timestamped backup directory below BACKUP_ROOT as
+# NAME (created on first use, shared by every backup of one deploy) and
+# verifies the copy byte for byte. Sets NEXUS_LAST_BACKUP_DIR; prints nothing.
+function _nexus_backup_file() {
+    local file="$1"
+    local name="$2"
+    local backup_root="$3"
+    if [ -z "$NEXUS_LAST_BACKUP_DIR" ]; then
+        if ! mkdir -p -- "$backup_root" ||
+           ! NEXUS_LAST_BACKUP_DIR=$(mktemp -d "$backup_root/$(date '+%Y%m%d-%H%M%S').XXXXXX"); then
+            NEXUS_LAST_BACKUP_DIR=""
+            log_error "Cannot create a backup directory in $backup_root - nothing deployed."
+            return 1
+        fi
+    fi
+    if [ -e "$NEXUS_LAST_BACKUP_DIR/$name" ] || [ -L "$NEXUS_LAST_BACKUP_DIR/$name" ]; then
+        log_error "Backup target already exists: $NEXUS_LAST_BACKUP_DIR/$name - nothing deployed."
+        return 1
+    fi
+    if ! cp -p -- "$file" "$NEXUS_LAST_BACKUP_DIR/$name" ||
+       ! cmp -s -- "$file" "$NEXUS_LAST_BACKUP_DIR/$name"; then
+        log_error "Backup of $file failed - nothing deployed."
+        return 1
+    fi
+    return 0
+}
+
 # Deploys the payload according to the plan. REPLACE=yes overwrites files that
 # differ (after a verified backup); otherwise the new version is written next
 # to the active file as <file>.v<VERSION>.new and the active file stays.
-# Sets NEXUS_LAST_BACKUP_DIR and NEXUS_LAST_NEW_FILES.
+# A .new file from an earlier run is never overwritten silently: the user may
+# have merged machine settings into it as the install instructions suggest.
+# If it differs from the payload it gets a verified backup first.
+# Sets NEXUS_LAST_BACKUP_DIR, NEXUS_LAST_NEW_FILES, NEXUS_LAST_REPLACED_FILES
+# and NEXUS_LAST_NEW_BACKUPS (backup paths of overwritten .new files).
 function _nexus_deploy_payload() {
     local src_dir="$1"
     local nexus_dir="$2"
     local backup_root="$3"
     local replace="$4"
     local version="$5"
-    local f dst stage i
+    local f dst stage i rc
     local -a stages=() targets=()
 
     NEXUS_LAST_BACKUP_DIR=""
     NEXUS_LAST_NEW_FILES=""
+    NEXUS_LAST_REPLACED_FILES=""
+    NEXUS_LAST_NEW_BACKUPS=""
 
     if ! mkdir -p -- "$nexus_dir"; then
         log_error "Cannot create $nexus_dir"
@@ -909,20 +944,21 @@ function _nexus_deploy_payload() {
                 log_error "Not a regular file: $dst - nothing deployed."
                 return 1
             fi
+            if [ -f "$dst" ]; then
+                rc=0
+                cmp -s -- "$src_dir/$f" "$dst" || rc=$?
+                case "$rc" in
+                    0) ;;
+                    1)
+                        _nexus_backup_file "$dst" "$f.v$version.new.bak" "$backup_root" || return 1
+                        NEXUS_LAST_NEW_BACKUPS="$NEXUS_LAST_NEW_BACKUPS $NEXUS_LAST_BACKUP_DIR/$f.v$version.new.bak"
+                        ;;
+                    *) log_error "Cannot read $dst - nothing deployed."; return 1 ;;
+                esac
+            fi
         elif [ -e "$dst" ]; then
-            if [ -z "$NEXUS_LAST_BACKUP_DIR" ]; then
-                if ! mkdir -p -- "$backup_root" ||
-                   ! NEXUS_LAST_BACKUP_DIR=$(mktemp -d "$backup_root/$(date '+%Y%m%d-%H%M%S').XXXXXX"); then
-                    NEXUS_LAST_BACKUP_DIR=""
-                    log_error "Cannot create a backup directory in $backup_root - nothing deployed."
-                    return 1
-                fi
-            fi
-            if ! cp -p -- "$dst" "$NEXUS_LAST_BACKUP_DIR/$f.bak" ||
-               ! cmp -s -- "$dst" "$NEXUS_LAST_BACKUP_DIR/$f.bak"; then
-                log_error "Backup of $dst failed - nothing deployed."
-                return 1
-            fi
+            _nexus_backup_file "$dst" "$f.bak" "$backup_root" || return 1
+            NEXUS_LAST_REPLACED_FILES="$NEXUS_LAST_REPLACED_FILES $dst"
         fi
         if ! stage=$(_nexus_stage_payload "$src_dir/$f" "$dst"); then
             log_error "Staging $f failed - nothing deployed."
@@ -1063,7 +1099,7 @@ function _nexus_install_locked() {
         log_error "Deployment failed. The previously installed files are unchanged."
         return 1
     fi
-    if [ -n "$NEXUS_LAST_BACKUP_DIR" ]; then
+    if [ -n "$NEXUS_LAST_REPLACED_FILES" ]; then
         log_warn "Your previous NEXUS config was replaced by v$version."
         echo "  Backup: $NEXUS_LAST_BACKUP_DIR"
         echo "  Re-apply your machine-specific values in [gcode_macro _NEXUS_AZM_CONF]"
@@ -1074,6 +1110,10 @@ function _nexus_install_locked() {
         log_warn "Your NEXUS config was kept active - NOT replaced."
         for f in $NEXUS_LAST_NEW_FILES; do
             echo "  New version written next to it: $f"
+        done
+        for f in $NEXUS_LAST_NEW_BACKUPS; do
+            echo "  The previous .new file differed from v$version (edited?) and was"
+            echo "  backed up before it was overwritten: $f"
         done
         echo "  Klipper does not load it (the name does not end in .cfg). To update:"
         echo "    1) diff $nexus_dir/nexus_azm.cfg $nexus_dir/nexus_azm.cfg.v$version.new"

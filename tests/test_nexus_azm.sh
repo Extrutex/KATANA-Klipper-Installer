@@ -390,6 +390,59 @@ check "explicit 'y': replaced, timestamped backup kept" \
 
 # ------------------------------------------------------------------------------
 echo ""
+echo "=== (h2) reinstall over an edited .new file: backed up, never silently overwritten ==="
+new_sandbox
+write_cfg_body
+write_autosave_tail
+do_install
+printf '\n# machine-specific: brush_x = 123\n' >> "$CFG/nexus_azm/nexus_azm.cfg"
+NEWF="$CFG/nexus_azm/nexus_azm.cfg.v$VERSION.new"
+do_install
+check "setup: first reinstall wrote the .new file, no backup yet" \
+    'cmp -s "$PAYLOAD" "$NEWF" && [ ! -d "$CFG/$NEXUS_BACKUP_SUBDIR" ]'
+# The user follows the printed instructions and merges settings into .new.
+printf '\n# merged by hand: brush_x = 123\n' >> "$NEWF"
+cp "$NEWF" "$ROOT/merged_h2"
+cp "$CFG/nexus_azm/nexus_azm.cfg" "$ROOT/active_h2"
+do_install
+check "edited .new: install ok (exit 0)" '[ "$RC" -eq 0 ]'
+check "edited .new: exactly one verified backup of the merged file" \
+    '[ "$(find "$CFG/$NEXUS_BACKUP_SUBDIR" -type f | wc -l | tr -d " ")" -eq 1 ] &&
+     cmp -s "$ROOT/merged_h2" "$(find "$CFG/$NEXUS_BACKUP_SUBDIR" -name "nexus_azm.cfg.v$VERSION.new.bak")"'
+check "edited .new: backup sits in a timestamped directory" \
+    '[ -n "$(find "$CFG/$NEXUS_BACKUP_SUBDIR" -mindepth 1 -maxdepth 1 -type d -name "[0-9]*-[0-9]*.*")" ]'
+check "edited .new: payload written to .new afterwards" 'cmp -s "$PAYLOAD" "$NEWF"'
+check "edited .new: active config untouched" 'cmp -s "$ROOT/active_h2" "$CFG/nexus_azm/nexus_azm.cfg"'
+check "edited .new: backup path reported, no 'replaced' claim" \
+    'grep -q "backed up before it was overwritten" "$HOME/out.log" &&
+     grep -qF "nexus_azm.cfg.v$VERSION.new.bak" "$HOME/out.log" &&
+     ! grep -q "previous NEXUS config was replaced" "$HOME/out.log"'
+check "edited .new: no temp files or lock left" 'no_leftovers'
+do_install
+check "unchanged .new on the next run: no second backup" \
+    '[ "$RC" -eq 0 ] && [ "$(find "$CFG/$NEXUS_BACKUP_SUBDIR" -type f | wc -l | tr -d " ")" -eq 1 ] &&
+     ! grep -q "backed up before it was overwritten" "$HOME/out.log"'
+printf '\n# merged again\n' >> "$NEWF"
+cp "$NEWF" "$ROOT/merged_h2b"
+# A copy that fails mid-backup (disk full, I/O error): cp is stubbed for the
+# .new backup only, so the verify-after-copy path is exercised. Invoked by
+# _nexus_backup_file, which shellcheck cannot see from here (SC2329).
+# shellcheck disable=SC2329
+cp() {
+    case "${*: -1}" in
+        *.new.bak) command cp "$@" && printf 'truncated\n' > "${*: -1}" ;;
+        *) command cp "$@" ;;
+    esac
+}
+do_install
+unset -f cp
+check "backup unverifiable: refused (exit 1), edited .new kept" \
+    '[ "$RC" -eq 1 ] && cmp -s "$ROOT/merged_h2b" "$NEWF" && grep -q "Backup of $NEWF failed - nothing deployed" "$HOME/out.log"'
+check "backup unverifiable: active config untouched" 'cmp -s "$ROOT/active_h2" "$CFG/nexus_azm/nexus_azm.cfg"'
+check "backup unverifiable: no temp files or lock left" 'no_leftovers'
+
+# ------------------------------------------------------------------------------
+echo ""
 echo "=== (i) preflight runs before anything is written ==="
 new_sandbox
 do_install
