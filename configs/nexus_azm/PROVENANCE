@@ -1,0 +1,19 @@
+# Vendored NEXUS A.Z.M. payload - provenance record
+#
+# The .cfg files in this directory are byte-identical copies of the
+# upstream files at the commit below. Never edit them here; change them
+# upstream and re-sync. Only the files listed in NEXUS_FILES /
+# NEXUS_COMPAT_FILE (modules/extras/nexus_azm.sh) are deployed - this
+# record is never copied to a printer.
+
+upstream_repo:   Extrutex/NEXUS-Auto-Z-
+upstream_branch: ks1
+upstream_commit: 3a0750acdfe7ec7c20263f7c48af071271f09224
+version:         1.4.0
+
+# sha256
+eb776579890abd6fd36b15a11e66707dfa7442a69a4e3663d8be0bd6776d84c8  nexus_azm.cfg
+31dafbe4fa479f4213b1719c7ea7d6792c4ff3517cdf3b4b07355142522feda4  nexus_kamp_compat.cfg
+
+# Verify:
+#   git -C <NEXUS checkout> show <upstream_commit>:nexus_azm.cfg | shasum -a 256
