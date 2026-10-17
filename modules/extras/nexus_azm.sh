@@ -178,16 +178,21 @@ function do_install_nexus() {
     read -r -p "  Install? [y/N]: " yn
     if [[ ! "$yn" =~ ^[yY]$ ]]; then return; fi
 
-    mkdir -p "$nexus_dir"
+    if ! mkdir -p "$nexus_dir"; then
+        log_error "Cannot create $nexus_dir"
+        read -r -p "  Press Enter..."
+        return
+    fi
 
     log_info "Deploying NEXUS A.Z.M. macros..."
     local failed=0
     local f
     for f in $NEXUS_FILES; do
-        if [ -f "$src_dir/$f" ]; then
-            cp "$src_dir/$f" "$nexus_dir/$f"
-        else
+        if [ ! -f "$src_dir/$f" ]; then
             log_error "Missing: $src_dir/$f"
+            failed=1
+        elif ! cp "$src_dir/$f" "$nexus_dir/$f"; then
+            log_error "Copy failed: $src_dir/$f -> $nexus_dir/$f"
             failed=1
         fi
     done
@@ -199,15 +204,24 @@ function do_install_nexus() {
     fi
 
     if [ -f "$pcfg" ]; then
-        if grep -q "$NEXUS_CFG_SUBDIR" "$pcfg"; then
+        # Only an actual include line counts. A comment that merely mentions
+        # the directory must not suppress the include.
+        if grep -qE "^[[:space:]]*\[include[[:space:]]+${NEXUS_CFG_SUBDIR}/" "$pcfg"; then
             log_warn "NEXUS A.Z.M. already included in printer.cfg"
-        else
-            cp "$pcfg" "$pcfg.bak.nexusazm"
-            {
+        elif ! cp "$pcfg" "$pcfg.bak.nexusazm"; then
+            log_error "Backup of printer.cfg failed - printer.cfg left unchanged."
+            echo "  Add manually: [include $NEXUS_CFG_SUBDIR/*.cfg]"
+            read -r -p "  Press Enter..."
+            return
+        elif ! {
                 echo ""
                 echo "$NEXUS_MARKER"
                 echo "[include $NEXUS_CFG_SUBDIR/*.cfg]"
-            } >> "$pcfg"
+            } >> "$pcfg"; then
+            log_error "Writing printer.cfg failed. Restore from printer.cfg.bak.nexusazm"
+            read -r -p "  Press Enter..."
+            return
+        else
             log_info "Added include to printer.cfg (backup: printer.cfg.bak.nexusazm)"
         fi
     fi
@@ -261,8 +275,11 @@ function do_toggle_kamp_compat() {
         echo ""
         read -r -p "  Remove it? [y/N]: " yn
         if [[ "$yn" =~ ^[yY]$ ]]; then
-            rm -f "$dst"
-            log_success "Migration layer removed. Slicer profiles must now call NEXUS_START_PRINT."
+            if rm -f "$dst"; then
+                log_success "Migration layer removed. Slicer profiles must now call NEXUS_START_PRINT."
+            else
+                log_error "Cannot remove $dst"
+            fi
         fi
         read -r -p "  Press Enter..."
         return
@@ -304,7 +321,11 @@ function do_toggle_kamp_compat() {
         return
     fi
 
-    cp "$src" "$dst"
+    if ! cp "$src" "$dst"; then
+        log_error "Copy failed: $src -> $dst"
+        read -r -p "  Press Enter..."
+        return
+    fi
     log_success "Migration layer installed. RESTART Klipper, then KAMP_MIGRATION_STATUS."
     read -r -p "  Press Enter..."
 }
@@ -325,20 +346,49 @@ function do_remove_nexus() {
     local nexus_dir="$cfg_dir/$NEXUS_CFG_SUBDIR"
     local pcfg="$cfg_dir/printer.cfg"
 
-    log_info "Removing config files..."
-    rm -rf "$nexus_dir"
-
+    # printer.cfg is cleaned before the macro directory is deleted: an include
+    # pointing at a missing directory would leave Klipper unable to start.
     if [ -f "$pcfg" ]; then
         log_info "Cleaning printer.cfg..."
-        cp "$pcfg" "$pcfg.bak.nexusazm.remove"
+        if ! cp "$pcfg" "$pcfg.bak.nexusazm.remove"; then
+            log_error "Backup of printer.cfg failed - nothing removed."
+            read -r -p "  Press Enter..."
+            return
+        fi
         local tmpfile
-        tmpfile=$(mktemp)
+        if ! tmpfile=$(mktemp); then
+            log_error "mktemp failed - nothing removed."
+            read -r -p "  Press Enter..."
+            return
+        fi
         # Only the marker and the include line NEXUS wrote are removed. A blanket
         # filter on the module name would also delete user comments mentioning it.
+        # grep -v exits 1 when every line was filtered out; only >1 is an error.
         grep -vF "$NEXUS_MARKER" "$pcfg" \
             | grep -vE "^\[include[[:space:]]+${NEXUS_CFG_SUBDIR}/\*\.cfg\]" > "$tmpfile"
-        mv "$tmpfile" "$pcfg"
+        local -a rc=("${PIPESTATUS[@]}")
+        if [ "${rc[0]}" -gt 1 ] || [ "${rc[1]}" -gt 1 ]; then
+            rm -f "$tmpfile"
+            log_error "Filtering printer.cfg failed - nothing removed."
+            read -r -p "  Press Enter..."
+            return
+        fi
+        # Overwrite in place: keeps owner, mode and inode of printer.cfg.
+        if ! cat "$tmpfile" > "$pcfg"; then
+            rm -f "$tmpfile"
+            log_error "Writing printer.cfg failed. Restore from printer.cfg.bak.nexusazm.remove"
+            read -r -p "  Press Enter..."
+            return
+        fi
+        rm -f "$tmpfile"
         log_success "printer.cfg cleaned (backup: printer.cfg.bak.nexusazm.remove)"
+    fi
+
+    log_info "Removing config files..."
+    if ! rm -rf "$nexus_dir"; then
+        log_error "Cannot remove $nexus_dir"
+        read -r -p "  Press Enter..."
+        return
     fi
 
     log_success "NEXUS A.Z.M. removed!"
