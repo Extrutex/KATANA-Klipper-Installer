@@ -78,17 +78,10 @@ function register_madmax_updates() {
         "klipper"
 }
 
-function register_cartographer_updates() {
-    add_update_manager_entry "Cartographer" "git_repo" \
-        "$HOME/cartographer-klipper" \
-        "https://github.com/Cartographer3D/Cartographer-Klipper.git" \
-        "klipper"
-}
-
 function register_beacon_updates() {
     add_update_manager_entry "Beacon" "git_repo" \
-        "$HOME/beacon" \
-        "https://github.com/beacon3d/BeaconKlipper.git" \
+        "$HOME/beacon_klipper" \
+        "https://github.com/beacon3d/beacon_klipper.git" \
         "klipper"
 }
 
@@ -96,13 +89,6 @@ function register_btt_eddy_updates() {
     add_update_manager_entry "BTT_Eddy" "git_repo" \
         "$HOME/Eddy" \
         "https://github.com/bigtreetech/Eddy.git" \
-        "klipper"
-}
-
-function register_bed_distance_sensor_updates() {
-    add_update_manager_entry "BedDistanceSensor" "git_repo" \
-        "$HOME/bed_distance_sensor" \
-        "https://github.com/markniu/Bed_Distance_sensor.git" \
         "klipper"
 }
 

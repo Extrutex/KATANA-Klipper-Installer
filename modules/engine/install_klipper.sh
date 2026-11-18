@@ -40,50 +40,84 @@ function install_core_stack() {
     done
 }
 
-function do_install_ratos() {
-    log_info "Installing RatOS (Klipper Fork)..."
-    
-    # 1. Clone
-    local repo_dir="$HOME/ratos_repo"
-    if [ -d "$repo_dir" ]; then
-        log_info "RatOS repo already exists. Pulling..."
-        cd "$repo_dir" && git pull
+# Installs an alternative engine into its own <engine>_repo / <engine>_env pair
+# (layout and helpers: core/engine_manager.sh). It never writes to the active
+# ~/klipper or ~/klippy-env, so a running Klipper is unaffected until the
+# operator switches with the Engine Manager.
+function install_engine_variant() {
+    local engine="$1" label="$2" origin="$3"
+    local repo env
+
+    if ! katana_engine_known "$engine"; then
+        log_error "Unknown engine: $engine"
+        return 1
+    fi
+    repo="$(katana_engine_repo "$engine")"
+    env="$(katana_engine_env "$engine")"
+    log_info "Installing $label into $repo ..."
+
+    if [[ -d "$repo/.git" ]]; then
+        log_info "$label checkout already exists. Updating (fast-forward only)..."
+        if ! exec_silent "Updating $label" "git -C $(printf '%q' "$repo") pull --ff-only"; then
+            log_error "Could not update $repo (local changes or diverged history?). Nothing else was changed."
+            katana_pause "  Press Enter..."
+            return 1
+        fi
+    elif [[ -e "$repo" ]]; then
+        log_error "$repo exists but is not a git checkout — refusing to touch it."
+        katana_pause "  Press Enter..."
+        return 1
     else
-        exec_silent "Cloning RatOS" "git clone https://github.com/Rat-OS/klipper.git $repo_dir"
+        if ! exec_silent "Cloning $label" "git clone $(printf '%q' "$origin") $(printf '%q' "$repo")"; then
+            log_error "Could not clone $origin."
+            katana_pause "  Press Enter..."
+            return 1
+        fi
     fi
 
-    # 2. VirtualEnv
-    local env_dir="$HOME/ratos_env"
-    if [ ! -d "$env_dir" ]; then
-        exec_silent "Creating VirtualEnv" "virtualenv -p python3 $env_dir"
-        exec_silent "Installing Dependencies" "$env_dir/bin/pip install -r $repo_dir/scripts/klippy-requirements.txt"
+    if [[ ! -f "$repo/klippy/klippy.py" || ! -f "$repo/scripts/klippy-requirements.txt" ]]; then
+        log_error "$repo does not look like a Klipper-compatible checkout (klippy/klippy.py or scripts/klippy-requirements.txt missing)."
+        katana_pause "  Press Enter..."
+        return 1
     fi
-    
-    log_success "RatOS installed. Use 'Engine Manager' to switch to it."
-    katana_pause
+
+    if [[ ! -x "$env/bin/python" ]]; then
+        if [[ -e "$env" ]]; then
+            log_error "$env exists but has no bin/python — refusing to touch it."
+            katana_pause "  Press Enter..."
+            return 1
+        fi
+        if ! exec_silent "Creating VirtualEnv" "virtualenv -p python3 $(printf '%q' "$env")"; then
+            log_error "Could not create the virtualenv $env."
+            katana_pause "  Press Enter..."
+            return 1
+        fi
+    fi
+    if ! exec_silent "Installing Dependencies" \
+        "$(printf '%q' "$env/bin/python") -m pip install -r $(printf '%q' "$repo/scripts/klippy-requirements.txt")"; then
+        log_error "Installing the Python requirements into $env failed."
+        katana_pause "  Press Enter..."
+        return 1
+    fi
+
+    log_success "$label installed ($repo, $env). Use the Engine Manager to switch to it."
+    katana_pause "  Press Enter..."
+    return 0
+}
+
+function do_install_ratos() {
+    install_engine_variant ratos "RatOS (Klipper fork)" "https://github.com/Rat-OS/klipper.git"
 }
 
 function do_install_kalico() {
-    log_info "Installing Kalico (High-Performance Klipper fork)..."
-
-    # 1. Clone
-    local repo_dir="$HOME/kalico"
-    if [ -d "$repo_dir" ]; then
-        log_info "Kalico repo already exists. Pulling..."
-        cd "$repo_dir" && git pull
-    else
-        exec_silent "Cloning Kalico" "git clone https://github.com/KalicoCrew/kalico.git $repo_dir"
+    # Older KATANA releases cloned Kalico to ~/kalico and installed its
+    # requirements into the active ~/klippy-env; the Engine Manager never found
+    # that checkout. It is left untouched rather than moved, because an update
+    # manager entry or a manual setup may point at it.
+    if [[ -d "$HOME/kalico/.git" && ! -L "$HOME/kalico" ]]; then
+        log_warn "Found an older Kalico checkout at ~/kalico. It is left as it is; the engine switch uses $(katana_engine_repo kalico). Remove ~/kalico yourself once you no longer need it."
     fi
-
-    # 2. VirtualEnv (shared klippy-env; Kalico is Klipper-compatible)
-    local env_dir="$HOME/klippy-env"
-    if [ ! -d "$env_dir" ]; then
-        exec_silent "Creating VirtualEnv" "virtualenv -p python3 $env_dir"
-    fi
-    exec_silent "Installing Dependencies" "$env_dir/bin/pip install -r $repo_dir/scripts/klippy-requirements.txt"
-
-    log_success "Kalico installed. Use 'Engine Manager' to switch to it."
-    katana_pause
+    install_engine_variant kalico "Kalico" "https://github.com/KalicoCrew/kalico.git"
 }
 
 function do_install_klipper() {

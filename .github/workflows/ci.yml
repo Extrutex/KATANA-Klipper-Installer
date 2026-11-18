@@ -74,6 +74,11 @@ jobs:
       # attempt and fails instead.
       - name: Interaction behaviour test
         run: bash tests/test_interaction_sweep.sh < /dev/null
+      # What the engine switch and the probe installers do once confirmed:
+      # cloned repositories, moved/removed directories, printer.cfg untouched.
+      # All external commands are local stubs; nothing reaches the network.
+      - name: Engine switch and probe installer behaviour test
+        run: bash tests/test_engine_and_probes.sh < /dev/null
 
   shellcheck:
     name: shellcheck (error severity)
