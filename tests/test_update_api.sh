@@ -1,13 +1,13 @@
 #!/usr/bin/env bash
 # ==============================================================================
-# KATANA update-api – Vertragstests (fluxraker-update/1)
+# KATANA update-api – contract tests (fluxraker-update/1)
 # ------------------------------------------------------------------------------
-# Läuft vollständig in einem Temp-Verzeichnis: Attrappen-Repos (bare + Klon),
-# ein Attrappen-Release-Spiegel (file://), gestubbte systemctl/sudo/pip.
-# Kein Netz: GIT_ALLOW_PROTOCOL=file, Releases nur über file://.
-# Aufgerufen wird wie durch FLUXRAKER: env -i mit PATH, HOME, LANG, ohne stdin.
+# Runs entirely in a temp directory: fake repos (bare + clone), a fake release
+# mirror (file://), stubbed systemctl/sudo/pip.
+# No network: GIT_ALLOW_PROTOCOL=file, releases only via file://.
+# Invoked the way FLUXRAKER does: env -i with PATH, HOME, LANG, no stdin.
 #
-# Exit 0 = alles grün, Exit 1 = Fehler gefunden.
+# Exit 0 = all green, exit 1 = failures found.
 # ==============================================================================
 set -uo pipefail
 
@@ -20,16 +20,16 @@ section() { printf '\n=== %s ===\n' "$1"; }
 
 for tool in git python3 unzip zip curl; do
     if ! command -v "$tool" >/dev/null 2>&1; then
-        echo "SKIP: $tool fehlt"
+        echo "SKIP: $tool is missing"
         exit 0
     fi
 done
 
-T="$(mktemp -d "${TMPDIR:-/tmp}/katana-update-api.XXXXXX")" || { echo "mktemp fehlgeschlagen" >&2; exit 1; }
+T="$(mktemp -d "${TMPDIR:-/tmp}/katana-update-api.XXXXXX")" || { echo "mktemp failed" >&2; exit 1; }
 T="$(cd "$T" && pwd -P)" || exit 1
 case "$T" in
     */katana-update-api.*) ;;
-    *) echo "unerwartetes Temp-Verzeichnis '$T' – Abbruch" >&2; exit 1 ;;
+    *) echo "unexpected temp directory '$T' – aborting" >&2; exit 1 ;;
 esac
 trap 'chmod -R u+w "$T" 2>/dev/null; rm -rf "$T"' EXIT
 H="$T/home"; UP="$T/upstream"; WK="$T/work"; REL="$T/releases"; BIN="$T/bin"
@@ -54,19 +54,19 @@ exit 1
 EOF
 chmod +x "$BIN/systemctl" "$BIN/sudo"
 
-# --- Attrappen ---------------------------------------------------------------
-# new_upstream NAME: bare Repo + Arbeitsklon mit erstem Commit
+# --- Fixtures ----------------------------------------------------------------
+# new_upstream NAME: bare repo + working clone with a first commit
 new_upstream() {
     local name="$1"
     g init -q --bare "$UP/$name.git"
     g clone -q "$UP/$name.git" "$WK/$name" 2>/dev/null
-    echo "erste Fassung" >"$WK/$name/README"
+    echo "first version" >"$WK/$name/README"
     g -C "$WK/$name" add -A
-    g -C "$WK/$name" commit -q -m "Erster Stand"
+    g -C "$WK/$name" commit -q -m "Initial state"
     g -C "$WK/$name" tag v1.0.0
     g -C "$WK/$name" push -q --tags origin main
 }
-# push_commit NAME DATEI INHALT NACHRICHT
+# push_commit NAME FILE CONTENT MESSAGE
 push_commit() {
     mkdir -p "$(dirname "$WK/$1/$2")"
     printf '%s\n' "$3" >"$WK/$1/$2"
@@ -76,9 +76,9 @@ push_commit() {
 }
 head_of() { git -C "$1" rev-parse HEAD; }
 
-# Klipper: Engine-Layout klipper_repo + Symlink, virtualenv mit Attrappen-pip
+# Klipper: engine layout klipper_repo + symlink, virtualenv with a fake pip
 new_upstream klipper
-push_commit klipper scripts/klippy-requirements.txt "greenlet==3.0.3" "Abhängigkeiten"
+push_commit klipper scripts/klippy-requirements.txt "greenlet==3.0.3" "Dependencies"
 g clone -q "$UP/klipper.git" "$H/klipper_repo"
 ln -s "$H/klipper_repo" "$H/klipper"
 mkdir -p "$H/klippy-env/bin"
@@ -92,17 +92,17 @@ chmod +x "$H/klippy-env/bin/pip"
 new_upstream fluxraker
 g clone -q "$UP/fluxraker.git" "$H/FLUXRAKER"
 
-# KATANA selbst: Kopie der beiden Dateien, die update-api braucht
+# KATANA itself: copy of the two files update-api needs
 new_upstream katana
 mkdir -p "$WK/katana/modules/system"
 cp "$SRC_ROOT/katanaos.sh" "$WK/katana/katanaos.sh"
 cp "$SRC_ROOT/modules/system/update_api.sh" "$WK/katana/modules/system/update_api.sh"
 g -C "$WK/katana" add -A
-g -C "$WK/katana" commit -q -m "KATANA mit update-api"
+g -C "$WK/katana" commit -q -m "KATANA with update-api"
 g -C "$WK/katana" push -q origin main
 g clone -q "$UP/katana.git" "$H/KATANA"
 
-# HORIZON: Release-Spiegel mit zwei Ständen
+# HORIZON: release mirror with two versions
 make_release() {
     local tag="$1" d="$T/bundle-$1"
     mkdir -p "$d" "$REL/download/$tag"
@@ -119,7 +119,7 @@ cp "$T/bundle-v0.1.0/index.html" "$T/bundle-v0.1.0/.version" "$H/horizon/"
 
 write_conf() {
     cat >"$H/.config/katana/update.conf" <<EOF
-# Testkonfiguration
+# test configuration
 [horizon]
 releases = file://$REL
 
@@ -128,7 +128,7 @@ EOF
 }
 write_conf ""
 
-# --- Aufruf wie durch FLUXRAKER ----------------------------------------------
+# --- Invocation as by FLUXRAKER ----------------------------------------------
 OUT="$T/out"; ERR="$T/err"; RC=0
 api() {
     env -i PATH="$BIN:/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin" HOME="$H" LANG=C.UTF-8 \
@@ -136,86 +136,86 @@ api() {
         "$H/KATANA/katanaos.sh" update-api "$@" </dev/null >"$OUT" 2>"$ERR"
     RC=$?
 }
-# js AUSDRUCK – wertet AUSDRUCK auf dem JSON in $OUT aus (d = Dokument, v = version_info)
+# js EXPR – evaluates EXPR on the JSON in $OUT (d = document, v = version_info)
 js() {
     python3 -c 'import json,sys
 d=json.load(open(sys.argv[1])); v=d["version_info"]
 r=eval(sys.argv[2]); print(json.dumps(r) if not isinstance(r,str) else r)' "$OUT" "$1" 2>>"$T/py.err"
 }
-expect_rc() { if [[ "$RC" == "$1" ]]; then pass "$2 (Exit $RC)"; else fail "$2: Exit $RC, erwartet $1 – stderr: $(tail -3 "$ERR" | tr '\n' ' ')"; fi; }
+expect_rc() { if [[ "$RC" == "$1" ]]; then pass "$2 (exit $RC)"; else fail "$2: exit $RC, expected $1 – stderr: $(tail -3 "$ERR" | tr '\n' ' ')"; fi; }
 expect_eq() { if [[ "$1" == "$2" ]]; then pass "$3"; else fail "$3: '$1' ≠ '$2'"; fi; }
-expect_grep() { if grep -q -- "$1" "$2"; then pass "$3"; else fail "$3: '$1' nicht in $(basename "$2")"; fi; }
-json_only() { if python3 -c 'import json,sys; json.load(open(sys.argv[1]))' "$OUT" 2>/dev/null; then pass "$1: stdout ist reines JSON"; else fail "$1: stdout ist kein reines JSON: $(head -c 200 "$OUT")"; fi; }
+expect_grep() { if grep -q -- "$1" "$2"; then pass "$3"; else fail "$3: '$1' not in $(basename "$2")"; fi; }
+json_only() { if python3 -c 'import json,sys; json.load(open(sys.argv[1]))' "$OUT" 2>/dev/null; then pass "$1: stdout is pure JSON"; else fail "$1: stdout is not pure JSON: $(head -c 200 "$OUT")"; fi; }
 
 # ==============================================================================
-section "Vertrag und Aufrufprüfung"
+section "Contract and invocation checks"
 api contract
 expect_rc 0 "contract"
-expect_eq "$(head -n 1 "$OUT")" "fluxraker-update/1" "contract: erste Zeile"
+expect_eq "$(head -n 1 "$OUT")" "fluxraker-update/1" "contract: first line"
 
 for bad in "status -- klipper" "rollback" "upgrade klipper" "upgrade -- ../x" "upgrade -- -rf" \
-           "refresh -- a/b" "upgrade -- gibtsnicht" "frobnicate" "upgrade -- klipper extra"; do
+           "refresh -- a/b" "upgrade -- doesnotexist" "frobnicate" "upgrade -- klipper extra"; do
     # shellcheck disable=SC2086
     api $bad
-    expect_rc 2 "Aufruf falsch: '$bad'"
+    expect_rc 2 "bad invocation: '$bad'"
 done
 api
-expect_rc 2 "ohne Unterbefehl"
+expect_rc 2 "no subcommand"
 
 # ==============================================================================
-section "status – ohne Netzabruf, read-only"
+section "status – no network access, read-only"
 api status
 expect_rc 0 "status"
 json_only "status"
-expect_eq "$(js 'sorted(v.keys())')" '["fluxraker", "horizon", "katana", "klipper"]' "status: vier Komponenten"
+expect_eq "$(js 'sorted(v.keys())')" '["fluxraker", "horizon", "katana", "klipper"]' "status: four components"
 expect_eq "$(js 'v["klipper"]["current_hash"]')" "$(head_of "$H/klipper")" "status: klipper current_hash"
-expect_eq "$(js 'v["klipper"]["configured_type"]')" "git_repo" "status: klipper Typ"
-expect_eq "$(js 'v["klipper"]["engine"]')" "klipper" "status: Engine klipper"
-expect_eq "$(js 'v["klipper"]["is_dirty"]')" "false" "status: klipper sauber"
-expect_eq "$(js 'v["klipper"]["is_valid"]')" "true" "status: klipper gültig"
-expect_eq "$(js 'v["klipper"]["commits_behind_count"]')" "0" "status: klipper 0 Commits zurück"
-expect_eq "$(js 'v["fluxraker"]["is_valid"]')" "false" "status: fluxraker ohne Bauschritt ungültig"
-expect_grep "kein Bauschritt" "$OUT" "status: fluxraker nennt den Grund"
-expect_eq "$(js 'v["horizon"]["configured_type"]')" "web" "status: horizon Typ web"
-expect_eq "$(js 'v["horizon"]["version"]')" "v0.1.0" "status: horizon Version"
+expect_eq "$(js 'v["klipper"]["configured_type"]')" "git_repo" "status: klipper type"
+expect_eq "$(js 'v["klipper"]["engine"]')" "klipper" "status: engine klipper"
+expect_eq "$(js 'v["klipper"]["is_dirty"]')" "false" "status: klipper clean"
+expect_eq "$(js 'v["klipper"]["is_valid"]')" "true" "status: klipper valid"
+expect_eq "$(js 'v["klipper"]["commits_behind_count"]')" "0" "status: klipper 0 commits behind"
+expect_eq "$(js 'v["fluxraker"]["is_valid"]')" "false" "status: fluxraker without build step invalid"
+expect_grep "no build step" "$OUT" "status: fluxraker names the reason"
+expect_eq "$(js 'v["horizon"]["configured_type"]')" "web" "status: horizon type web"
+expect_eq "$(js 'v["horizon"]["version"]')" "v0.1.0" "status: horizon version"
 
-push_commit klipper klippy/a.py "neu" $'Fix "Zitat" mit \\Backslash, Tab\tund Ümläut'
-push_commit klipper scripts/klippy-requirements.txt "greenlet==3.1.0" "Abhängigkeit erhöht"
+push_commit klipper klippy/a.py "new" $'Fix "quote" with \\backslash, tab\tand Ümläut'
+push_commit klipper scripts/klippy-requirements.txt "greenlet==3.1.0" "Bump dependency"
 api status
-expect_eq "$(js 'v["klipper"]["commits_behind_count"]')" "0" "status holt nichts aus dem Netz"
+expect_eq "$(js 'v["klipper"]["commits_behind_count"]')" "0" "status fetches nothing from the network"
 
 chmod -R a-w "$H/klipper_repo"
 api status
-expect_rc 0 "status auf schreibgeschütztem Repository"
+expect_rc 0 "status on a read-only repository"
 json_only "status read-only"
 chmod -R u+w "$H/klipper_repo"
-expect_eq "$(git -C "$H/klipper_repo" status --porcelain)" "" "status verändert das Repository nicht"
+expect_eq "$(git -C "$H/klipper_repo" status --porcelain)" "" "status does not modify the repository"
 
 # ==============================================================================
 section "refresh"
 api refresh -- klipper
 expect_rc 0 "refresh -- klipper"
 json_only "refresh"
-expect_eq "$(js 'v["klipper"]["commits_behind_count"]')" "2" "refresh: 2 Commits zurück"
+expect_eq "$(js 'v["klipper"]["commits_behind_count"]')" "2" "refresh: 2 commits behind"
 expect_eq "$(js 'v["klipper"]["remote_hash"]')" "$(git -C "$UP/klipper.git" rev-parse main)" "refresh: remote_hash"
-expect_eq "$(js 'v["klipper"]["commits_behind"][1]["subject"]')" $'Fix "Zitat" mit \\Backslash, Tab\tund Ümläut' "refresh: Commit-Betreff sauber kodiert"
+expect_eq "$(js 'v["klipper"]["commits_behind"][1]["subject"]')" $'Fix "quote" with \\backslash, tab\tand Ümläut' "refresh: commit subject encoded cleanly"
 
-push_commit katana NOTES "neu" "KATANA-Notiz"
+push_commit katana NOTES "new" "KATANA note"
 api refresh -- klipper
-expect_eq "$(js 'v["katana"]["commits_behind_count"]')" "0" "refresh -- klipper lässt katana unberührt"
+expect_eq "$(js 'v["katana"]["commits_behind_count"]')" "0" "refresh -- klipper leaves katana untouched"
 
-g -C "$H/FLUXRAKER" remote set-url origin "file://user:geheim@$UP/fluxraker.git" 2>/dev/null || true
+g -C "$H/FLUXRAKER" remote set-url origin "file://user:secret@$UP/fluxraker.git" 2>/dev/null || true
 api status
-if grep -q "geheim" "$OUT"; then fail "Zugangsdaten in remote_url sichtbar"; else pass "Zugangsdaten aus remote_url entfernt"; fi
+if grep -q "secret" "$OUT"; then fail "credentials visible in remote_url"; else pass "credentials stripped from remote_url"; fi
 g -C "$H/FLUXRAKER" remote set-url origin "$UP/fluxraker.git"
 
-g -C "$H/FLUXRAKER" remote set-url origin "$T/gibt-es-nicht.git"
+g -C "$H/FLUXRAKER" remote set-url origin "$T/does-not-exist.git"
 api refresh -- fluxraker
-expect_rc 1 "refresh: Abgleichfehler meldet keinen Erfolg"
-expect_grep "Abgleich" "$ERR" "refresh: Fehler auf stderr benannt"
+expect_rc 1 "refresh: a failed fetch does not report success"
+expect_grep "fetch from" "$ERR" "refresh: error named on stderr"
 g -C "$H/FLUXRAKER" remote set-url origin "$UP/fluxraker.git"
 api refresh -- fluxraker
-expect_rc 0 "refresh nach behobenem Fehler"
+expect_rc 0 "refresh after the error is fixed"
 
 # ==============================================================================
 section "upgrade / rollback – git"
@@ -223,172 +223,172 @@ OLD_K="$(head_of "$H/klipper")"
 : >"$T/pip.log"; : >"$T/systemctl.log"
 api upgrade -- klipper
 expect_rc 0 "upgrade -- klipper"
-expect_eq "$(head_of "$H/klipper")" "$(git -C "$UP/klipper.git" rev-parse main)" "upgrade: HEAD = Upstream"
-expect_grep "klippy-requirements.txt" "$T/pip.log" "upgrade: pip bei geänderten Abhängigkeiten"
-expect_grep "restart klipper" "$T/systemctl.log" "upgrade: Dienst klipper neu gestartet"
-expect_grep "no-block" "$T/systemctl.log" "upgrade: Neustart ohne Warten"
-expect_grep "Rückweg gesichert" "$OUT" "upgrade: Fortschritt auf stdout"
+expect_eq "$(head_of "$H/klipper")" "$(git -C "$UP/klipper.git" rev-parse main)" "upgrade: HEAD = upstream"
+expect_grep "klippy-requirements.txt" "$T/pip.log" "upgrade: pip on changed dependencies"
+expect_grep "restart klipper" "$T/systemctl.log" "upgrade: service klipper restarted"
+expect_grep "no-block" "$T/systemctl.log" "upgrade: restart without waiting"
+expect_grep "rollback point saved" "$OUT" "upgrade: progress on stdout"
 api status
-expect_eq "$(js 'v["klipper"]["rollback_version"]')" "$(git -C "$H/klipper" describe --always --tags --long "$OLD_K")" "status: rollback_version = vorheriger Stand"
-expect_eq "$(js 'v["klipper"]["commits_behind_count"]')" "0" "status: nach upgrade aktuell"
+expect_eq "$(js 'v["klipper"]["rollback_version"]')" "$(git -C "$H/klipper" describe --always --tags --long "$OLD_K")" "status: rollback_version = previous state"
+expect_eq "$(js 'v["klipper"]["commits_behind_count"]')" "0" "status: up to date after upgrade"
 
 : >"$T/pip.log"; : >"$T/systemctl.log"
 api rollback -- klipper
 expect_rc 0 "rollback -- klipper"
-expect_eq "$(head_of "$H/klipper")" "$OLD_K" "rollback: HEAD = vorheriger Stand"
-expect_grep "klippy-requirements.txt" "$T/pip.log" "rollback: Abhängigkeiten zurückgesetzt"
-expect_grep "restart klipper" "$T/systemctl.log" "rollback: Dienst neu gestartet"
+expect_eq "$(head_of "$H/klipper")" "$OLD_K" "rollback: HEAD = previous state"
+expect_grep "klippy-requirements.txt" "$T/pip.log" "rollback: dependencies reverted"
+expect_grep "restart klipper" "$T/systemctl.log" "rollback: service restarted"
 api rollback -- klipper
-expect_rc 0 "rollback zweimal: nichts zu tun"
-expect_grep "bereits" "$OUT" "rollback zweimal: meldet es"
+expect_rc 0 "rollback twice: nothing to do"
+expect_grep "already" "$OUT" "rollback twice: reports it"
 
-echo "lokal" >>"$H/klipper/README"
+echo "local" >>"$H/klipper/README"
 api upgrade -- klipper
-expect_rc 1 "upgrade verweigert bei lokalen Änderungen"
-expect_eq "$(head_of "$H/klipper")" "$OLD_K" "lokale Änderungen: HEAD unverändert"
+expect_rc 1 "upgrade refused with local changes"
+expect_eq "$(head_of "$H/klipper")" "$OLD_K" "local changes: HEAD unchanged"
 git -C "$H/klipper" checkout -q -- README
 
-g -C "$H/klipper" commit -q --allow-empty -m "lokaler Commit"
+g -C "$H/klipper" commit -q --allow-empty -m "local commit"
 LOCAL_K="$(head_of "$H/klipper")"
 api upgrade -- klipper
-expect_rc 1 "upgrade verweigert ohne Fast-Forward"
-expect_eq "$(head_of "$H/klipper")" "$LOCAL_K" "kein Fast-Forward: HEAD unverändert"
+expect_rc 1 "upgrade refused without fast-forward"
+expect_eq "$(head_of "$H/klipper")" "$LOCAL_K" "no fast-forward: HEAD unchanged"
 git -C "$H/klipper" reset -q --hard "$OLD_K"
 
 echo 1 >"$T/systemctl.rc"
 api upgrade -- klipper
-expect_rc 1 "Neustart nicht möglich: Exit 1"
-expect_grep "nicht neu startbar" "$OUT" "Neustart nicht möglich: benannt"
-expect_grep "systemctl --no-block restart klipper" "$T/sudo.log" "Neustart: sudo -n als zweiter Weg"
+expect_rc 1 "restart not possible: exit 1"
+expect_grep "could not restart" "$OUT" "restart not possible: named"
+expect_grep "systemctl --no-block restart klipper" "$T/sudo.log" "restart: sudo -n as the second route"
 rm -f "$T/systemctl.rc"
 api rollback -- klipper
-expect_rc 0 "rollback nach fehlgeschlagenem Neustart"
+expect_rc 0 "rollback after a failed restart"
 
 # ==============================================================================
-section "Bauschritt, automatischer Rückweg, Abbruch"
-push_commit fluxraker src/main.rs "fn main() {}" "FLUXRAKER neu"
+section "Build step, automatic rollback, interruption"
+push_commit fluxraker src/main.rs "fn main() {}" "FLUXRAKER new"
 OLD_F="$(head_of "$H/FLUXRAKER")"
 api upgrade -- fluxraker
-expect_rc 1 "fluxraker ohne Bauschritt: Upgrade gesperrt"
-expect_eq "$(head_of "$H/FLUXRAKER")" "$OLD_F" "fluxraker ohne Bauschritt: unverändert"
+expect_rc 1 "fluxraker without build step: upgrade blocked"
+expect_eq "$(head_of "$H/FLUXRAKER")" "$OLD_F" "fluxraker without build step: unchanged"
 
-# Bau scheitert nur auf dem neuen Stand (src/main.rs gibt es erst dort): der
-# automatische Rückweg muss den alten Stand wieder bauen.
+# The build fails only on the new state (src/main.rs only exists there): the
+# automatic rollback has to build the old state again.
 write_conf "[fluxraker]
-build = if [ -f src/main.rs ]; then exit 3; fi; echo alt-gebaut >> $T/build.log
+build = if [ -f src/main.rs ]; then exit 3; fi; echo old-built >> $T/build.log
 service = fluxraker@pi"
 : >"$T/systemctl.log"; : >"$T/build.log"
 api upgrade -- fluxraker
-expect_rc 1 "Bauschritt schlägt fehl: Exit 1"
-expect_eq "$(head_of "$H/FLUXRAKER")" "$OLD_F" "Bauschritt schlägt fehl: automatisch zurück"
-expect_grep "alt-gebaut" "$T/build.log" "automatischer Rückweg baut den alten Stand"
-expect_grep "vorheriger Stand wiederhergestellt" "$OUT" "automatischer Rückweg gemeldet"
-if [[ -s "$T/systemctl.log" ]]; then fail "nach automatischem Rückweg kein Neustart"; else pass "nach automatischem Rückweg kein Neustart"; fi
+expect_rc 1 "build step fails: exit 1"
+expect_eq "$(head_of "$H/FLUXRAKER")" "$OLD_F" "build step fails: rolled back automatically"
+expect_grep "old-built" "$T/build.log" "automatic rollback builds the old state"
+expect_grep "previous state restored" "$OUT" "automatic rollback reported"
+if [[ -s "$T/systemctl.log" ]]; then fail "no restart after automatic rollback"; else pass "no restart after automatic rollback"; fi
 
 write_conf "[fluxraker]
-build = echo gebaut >> $T/build.log
+build = echo built >> $T/build.log
 service = fluxraker@pi"
 api upgrade -- fluxraker
-expect_rc 0 "Bauschritt erfolgreich"
-expect_grep "gebaut" "$T/build.log" "Bauschritt ausgeführt"
-expect_grep "restart fluxraker@pi" "$T/systemctl.log" "Dienst aus update.conf neu gestartet"
+expect_rc 0 "build step succeeds"
+expect_grep "built" "$T/build.log" "build step executed"
+expect_grep "restart fluxraker@pi" "$T/systemctl.log" "service from update.conf restarted"
 api rollback -- fluxraker
 expect_rc 0 "rollback -- fluxraker"
 expect_eq "$(head_of "$H/FLUXRAKER")" "$OLD_F" "rollback fluxraker"
 
-# Abbruch mitten im Upgrade (wie FLUXRAKERs SIGKILL nach Zeitlimit)
+# Interruption in the middle of an upgrade (like FLUXRAKER's SIGKILL after a timeout)
 write_conf "[fluxraker]
 build = kill -KILL \$(readlink $H/.local/state/katana/update/lock)
 service = fluxraker@pi"
-{ api upgrade -- fluxraker; } 2>/dev/null   # unterdrückt die „Killed“-Meldung der Shell
-expect_eq "$RC" "137" "Abbruch durch SIGKILL simuliert"
-if [[ -L "$H/.local/state/katana/update/lock" ]]; then pass "Abbruch hinterlässt Sperre"; else fail "Abbruch hinterlässt Sperre"; fi
+{ api upgrade -- fluxraker; } 2>/dev/null   # suppresses the shell's "Killed" message
+expect_eq "$RC" "137" "interruption by SIGKILL simulated"
+if [[ -L "$H/.local/state/katana/update/lock" ]]; then pass "interruption leaves the lock behind"; else fail "interruption leaves the lock behind"; fi
 write_conf "[fluxraker]
 build = true"
 api rollback -- fluxraker
-expect_rc 0 "rollback nach Abbruch (verwaiste Sperre, Phase started)"
-expect_eq "$(head_of "$H/FLUXRAKER")" "$OLD_F" "rollback nach Abbruch: vorheriger Stand"
-expect_grep "verwaiste Sperre" "$ERR" "verwaiste Sperre gemeldet"
+expect_rc 0 "rollback after interruption (stale lock, phase started)"
+expect_eq "$(head_of "$H/FLUXRAKER")" "$OLD_F" "rollback after interruption: previous state"
+expect_grep "stale lock" "$ERR" "stale lock reported"
 
-# Belegt: Sperre eines lebenden Prozesses
+# Busy: lock held by a live process
 SD="$H/.local/state/katana/update"
 ln -s $$ "$SD/lock"
 api upgrade -- fluxraker
-expect_rc 1 "belegt: zweiter Lauf verweigert"
-expect_grep "belegt" "$ERR" "belegt: gemeldet"
-if [[ "$(readlink "$SD/lock")" == "$$" ]]; then pass "belegt: fremde Sperre bleibt unangetastet"; else fail "belegt: fremde Sperre entfernt"; fi
+expect_rc 1 "busy: second run refused"
+expect_grep "busy" "$ERR" "busy: reported"
+if [[ "$(readlink "$SD/lock")" == "$$" ]]; then pass "busy: foreign lock left untouched"; else fail "busy: foreign lock removed"; fi
 rm -f "$SD/lock"
-# Verwaiste Sperre, aber ein anderer Lauf räumt gerade auf: nicht anfassen
+# Stale lock, but another run is reclaiming it right now: do not touch
 sh -c 'exit 0' & DEAD=$!; wait "$DEAD"
 ln -s "$DEAD" "$SD/lock"; ln -s $$ "$SD/lock.reclaim"
 api upgrade -- fluxraker
-expect_rc 1 "Aufräum-Mutex belegt: verweigert"
-if [[ -L "$SD/lock" ]]; then pass "Aufräum-Mutex belegt: Sperre nicht entfernt"; else fail "Aufräum-Mutex belegt: Sperre entfernt"; fi
+expect_rc 1 "reclaim mutex held: refused"
+if [[ -L "$SD/lock" ]]; then pass "reclaim mutex held: lock not removed"; else fail "reclaim mutex held: lock removed"; fi
 rm -f "$SD/lock" "$SD/lock.reclaim"
 
-# Rückweg wurde selbst abgebrochen: HEAD steht schon auf dem Ziel, Folgeschritte
-# fehlen noch. Ein erneuter rollback muss sie nachholen, nicht „bereits“ melden.
+# The rollback itself was interrupted: HEAD is already at the target, follow-up
+# steps are still missing. Another rollback must run them, not report "already".
 write_conf "[fluxraker]
-build = echo nachgeholt >> $T/build.log
+build = echo caught-up >> $T/build.log
 service = fluxraker@pi"
 api upgrade -- fluxraker
-expect_rc 0 "Vorbereitung: upgrade fluxraker"
+expect_rc 0 "setup: upgrade fluxraker"
 NEW_F="$(head_of "$H/FLUXRAKER")"
-expect_eq "$NEW_F" "$(git -C "$UP/fluxraker.git" rev-parse main)" "Vorbereitung: fluxraker auf neuem Stand"
+expect_eq "$NEW_F" "$(git -C "$UP/fluxraker.git" rev-parse main)" "setup: fluxraker at the new state"
 git -C "$H/FLUXRAKER" reset -q --hard "$OLD_F"
 sed -i.bak 's/^phase=.*/phase=rolling_back/' "$SD/fluxraker.rollback" && rm -f "$SD/fluxraker.rollback.bak"
 : >"$T/build.log"; : >"$T/systemctl.log"
 api rollback -- fluxraker
-expect_rc 0 "abgebrochener Rückweg wird vollendet"
-expect_grep "nachgeholt" "$T/build.log" "abgebrochener Rückweg: Bauschritt nachgeholt"
-expect_grep "restart fluxraker@pi" "$T/systemctl.log" "abgebrochener Rückweg: Dienst neu gestartet"
+expect_rc 0 "interrupted rollback is completed"
+expect_grep "caught-up" "$T/build.log" "interrupted rollback: build step re-run"
+expect_grep "restart fluxraker@pi" "$T/systemctl.log" "interrupted rollback: service restarted"
 api rollback -- fluxraker
-expect_grep "bereits" "$OUT" "danach: bereits auf dem Rückweg-Stand"
+expect_grep "already" "$OUT" "afterwards: already at the rollback state"
 
-# Abgebrochenes Upgrade mit später gemachten Änderungen: Patch statt Verlust
+# Interrupted upgrade with changes made afterwards: patch instead of loss
 api upgrade -- fluxraker
 sed -i.bak 's/^phase=.*/phase=started/' "$SD/fluxraker.rollback" && rm -f "$SD/fluxraker.rollback.bak"
-echo "nach dem Abbruch von Hand" >>"$H/FLUXRAKER/README"
-echo "gestagt" >>"$H/FLUXRAKER/src/main.rs"; git -C "$H/FLUXRAKER" add src/main.rs
+echo "by hand after the interruption" >>"$H/FLUXRAKER/README"
+echo "staged" >>"$H/FLUXRAKER/src/main.rs"; git -C "$H/FLUXRAKER" add src/main.rs
 api rollback -- fluxraker
-expect_rc 0 "Abbruch + lokale Änderung: rollback"
-expect_eq "$(head_of "$H/FLUXRAKER")" "$OLD_F" "Abbruch + lokale Änderung: vorheriger Stand"
-SAVED="$(find "$SD" -maxdepth 1 -type d -name 'fluxraker.offen-*' | head -n 1)"
-if [[ -n "$SAVED" ]] && grep -q "nach dem Abbruch von Hand" "$SAVED/worktree.patch"; then pass "ungestagte Änderung gesichert"; else fail "ungestagte Änderung nicht gesichert"; fi
-if [[ -n "$SAVED" ]] && grep -q "gestagt" "$SAVED/staged.patch"; then pass "gestagte Änderung getrennt gesichert"; else fail "gestagte Änderung nicht gesichert"; fi
+expect_rc 0 "interruption + local change: rollback"
+expect_eq "$(head_of "$H/FLUXRAKER")" "$OLD_F" "interruption + local change: previous state"
+SAVED="$(find "$SD" -maxdepth 1 -type d -name 'fluxraker.preserved-*' | head -n 1)"
+if [[ -n "$SAVED" ]] && grep -q "by hand after the interruption" "$SAVED/worktree.patch"; then pass "unstaged change saved"; else fail "unstaged change not saved"; fi
+if [[ -n "$SAVED" ]] && grep -q "staged" "$SAVED/staged.patch"; then pass "staged change saved separately"; else fail "staged change not saved"; fi
 rm -rf "$SAVED"
 
-# Abbruch, danach unversionierte Datei an einem Pfad, den der Zielstand versioniert
-git -C "$WK/fluxraker" rm -q README && g -C "$WK/fluxraker" commit -q -m "README entfernt" && g -C "$WK/fluxraker" push -q origin main
+# Interruption, then an untracked file at a path that the target state tracks
+git -C "$WK/fluxraker" rm -q README && g -C "$WK/fluxraker" commit -q -m "Remove README" && g -C "$WK/fluxraker" push -q origin main
 api upgrade -- fluxraker
-expect_rc 0 "Vorbereitung: upgrade ohne README"
+expect_rc 0 "setup: upgrade without README"
 sed -i.bak 's/^phase=.*/phase=started/' "$SD/fluxraker.rollback" && rm -f "$SD/fluxraker.rollback.bak"
-echo "eigene Notiz" >"$H/FLUXRAKER/README"
+echo "own note" >"$H/FLUXRAKER/README"
 api rollback -- fluxraker
-expect_rc 0 "kollidierende unversionierte Datei: rollback"
-SAVED="$(find "$SD" -maxdepth 1 -type d -name 'fluxraker.offen-*' | head -n 1)"
-if [[ -n "$SAVED" ]] && grep -q "eigene Notiz" "$SAVED/untracked/README" 2>/dev/null; then pass "kollidierende unversionierte Datei gesichert"; else fail "kollidierende unversionierte Datei nicht gesichert"; fi
-# Junge index.lock (laufende git-Operation) wird nicht angetastet
+expect_rc 0 "colliding untracked file: rollback"
+SAVED="$(find "$SD" -maxdepth 1 -type d -name 'fluxraker.preserved-*' | head -n 1)"
+if [[ -n "$SAVED" ]] && grep -q "own note" "$SAVED/untracked/README" 2>/dev/null; then pass "colliding untracked file saved"; else fail "colliding untracked file not saved"; fi
+# A young index.lock (git operation in progress) is left alone
 api upgrade -- fluxraker
 sed -i.bak 's/^phase=.*/phase=started/' "$SD/fluxraker.rollback" && rm -f "$SD/fluxraker.rollback.bak"
 : >"$H/FLUXRAKER/.git/index.lock"
 api rollback -- fluxraker
-expect_rc 1 "junge index.lock: rollback wartet"
-if [[ -e "$H/FLUXRAKER/.git/index.lock" ]]; then pass "junge index.lock bleibt liegen"; else fail "junge index.lock entfernt"; fi
+expect_rc 1 "young index.lock: rollback waits"
+if [[ -e "$H/FLUXRAKER/.git/index.lock" ]]; then pass "young index.lock stays in place"; else fail "young index.lock removed"; fi
 touch -t 202001010000 "$H/FLUXRAKER/.git/index.lock"
 if command -v pgrep >/dev/null 2>&1 && ! pgrep -x git >/dev/null 2>&1; then
     api rollback -- fluxraker
-    expect_rc 0 "alte index.lock: beiseitegelegt, rollback läuft"
-    expect_eq "$(head_of "$H/FLUXRAKER")" "$OLD_F" "alte index.lock: vorheriger Stand"
-    if find "$SD" -name 'fluxraker.index.lock.*' | grep -q .; then pass "index.lock aufbewahrt statt gelöscht"; else fail "index.lock nicht aufbewahrt"; fi
+    expect_rc 0 "old index.lock: moved aside, rollback runs"
+    expect_eq "$(head_of "$H/FLUXRAKER")" "$OLD_F" "old index.lock: previous state"
+    if find "$SD" -name 'fluxraker.index.lock.*' | grep -q .; then pass "index.lock kept instead of deleted"; else fail "index.lock not kept"; fi
 else
-    # Ohne pgrep lässt sich nicht ausschließen, dass git läuft: verweigern.
+    # Without pgrep a running git cannot be ruled out: refuse.
     api rollback -- fluxraker
-    expect_rc 1 "alte index.lock ohne pgrep: verweigert"
-    expect_grep "pgrep" "$OUT" "alte index.lock ohne pgrep: Grund genannt"
+    expect_rc 1 "old index.lock without pgrep: refused"
+    expect_grep "pgrep" "$OUT" "old index.lock without pgrep: reason named"
     rm -f "$H/FLUXRAKER/.git/index.lock"
     api rollback -- fluxraker
-    expect_rc 0 "nach Entfernen von Hand: rollback läuft"
+    expect_rc 0 "after removal by hand: rollback runs"
 fi
 
 # ==============================================================================
@@ -399,70 +399,70 @@ expect_rc 0 "refresh -- horizon"
 expect_eq "$(js 'v["horizon"]["remote_version"]')" "v0.2.0" "refresh: remote_version"
 api upgrade -- horizon
 expect_rc 0 "upgrade -- horizon"
-expect_eq "$(cat "$H/horizon/.version")" "v0.2.0" "upgrade: neues Bündel aktiv"
-expect_eq "$(cat "$H/horizon.old/.version")" "v0.1.0" "upgrade: alter Stand in horizon.old"
+expect_eq "$(cat "$H/horizon/.version")" "v0.2.0" "upgrade: new bundle active"
+expect_eq "$(cat "$H/horizon.old/.version")" "v0.1.0" "upgrade: old state in horizon.old"
 api status
 expect_eq "$(js 'v["horizon"]["rollback_version"]')" "v0.1.0" "status: horizon rollback_version"
 api rollback -- horizon
 expect_rc 0 "rollback -- horizon"
-expect_eq "$(cat "$H/horizon/.version")" "v0.1.0" "rollback: alter Stand aktiv"
+expect_eq "$(cat "$H/horizon/.version")" "v0.1.0" "rollback: old state active"
 
 echo "0000000000000000000000000000000000000000000000000000000000000000  horizon.zip" >"$REL/download/v0.2.0/horizon.zip.sha256"
 api upgrade -- horizon
-expect_rc 1 "falsche Prüfsumme: verweigert"
-expect_eq "$(cat "$H/horizon/.version")" "v0.1.0" "falsche Prüfsumme: nichts verändert"
+expect_rc 1 "wrong checksum: refused"
+expect_eq "$(cat "$H/horizon/.version")" "v0.1.0" "wrong checksum: nothing changed"
 (cd "$REL/download/v0.2.0" && shasum -a 256 horizon.zip >horizon.zip.sha256)
 
-# Archiv mit symbolischem Link wird abgelehnt
+# An archive containing a symbolic link is rejected
 mkdir -p "$T/bundle-evil" "$REL/download/v0.3.0"
 echo "<html>evil</html>" >"$T/bundle-evil/index.html"; echo v0.3.0 >"$T/bundle-evil/.version"
-ln -s "$T/opfer" "$T/bundle-evil/.horizon-install"
+ln -s "$T/victim" "$T/bundle-evil/.horizon-install"
 (cd "$T/bundle-evil" && zip -q -y -r "$REL/download/v0.3.0/horizon.zip" index.html .version .horizon-install)
 (cd "$REL/download/v0.3.0" && shasum -a 256 horizon.zip >horizon.zip.sha256)
 echo v0.3.0 >"$REL/LATEST"
 api upgrade -- horizon
-expect_rc 1 "Archiv mit Symlink: verweigert"
-if [[ -e "$T/opfer" ]]; then fail "Archiv mit Symlink: Datei außerhalb geschrieben"; else pass "Archiv mit Symlink: nichts außerhalb geschrieben"; fi
-expect_eq "$(cat "$H/horizon/.version")" "v0.1.0" "Archiv mit Symlink: Bündel unverändert"
+expect_rc 1 "archive with symlink: refused"
+if [[ -e "$T/victim" ]]; then fail "archive with symlink: file written outside"; else pass "archive with symlink: nothing written outside"; fi
+expect_eq "$(cat "$H/horizon/.version")" "v0.1.0" "archive with symlink: bundle unchanged"
 echo v0.2.0 >"$REL/LATEST"
 
-# Rückweg-Tausch abgebrochen nach dem zweiten Umbenennen (Journal vorhanden)
+# Rollback swap interrupted after the second rename (journal present)
 api upgrade -- horizon
-expect_rc 0 "Vorbereitung: horizon v0.2.0"
+expect_rc 0 "setup: horizon v0.2.0"
 SW="$(mktemp -d "$H/.horizon.katana-swap.XXXXXX")"
 mv "$H/horizon" "$SW/bundle"; mv "$H/horizon.old" "$H/horizon"
 printf 'swap=%s\n' "$SW" >"$H/.local/state/katana/update/horizon.webswap"
 api status
-expect_grep "abgebrochen" "$OUT" "status meldet abgebrochenen Tausch"
+expect_grep "interrupted" "$OUT" "status reports the interrupted swap"
 api rollback -- horizon
-expect_rc 0 "rollback nach abgebrochenem Rückweg-Tausch"
-expect_grep "vollendet" "$OUT" "abgebrochener Tausch wird vollendet"
-expect_eq "$(cat "$H/horizon/.version")" "v0.1.0" "vollendeter Rückweg: v0.1.0 aktiv (kein zweiter Tausch)"
-expect_eq "$(cat "$H/horizon.old/.version")" "v0.2.0" "vollendeter Rückweg: v0.2.0 in .old"
+expect_rc 0 "rollback after an interrupted rollback swap"
+expect_grep "completed interrupted" "$OUT" "interrupted swap is completed"
+expect_eq "$(cat "$H/horizon/.version")" "v0.1.0" "completed rollback: v0.1.0 active (no second swap)"
+expect_eq "$(cat "$H/horizon.old/.version")" "v0.2.0" "completed rollback: v0.2.0 in .old"
 
-# Austausch zwischen den beiden Umbenennungen abgebrochen
+# Swap interrupted between the two renames
 mv "$H/horizon" "$H/horizon.old.tmp"; rm -rf "$H/horizon.old"; mv "$H/horizon.old.tmp" "$H/horizon.old"
 api rollback -- horizon
-expect_rc 0 "rollback nach unterbrochenem Austausch"
-expect_eq "$(cat "$H/horizon/.version")" "v0.1.0" "unterbrochener Austausch: Bündel wieder da"
+expect_rc 0 "rollback after an interrupted swap"
+expect_eq "$(cat "$H/horizon/.version")" "v0.1.0" "interrupted swap: bundle back in place"
 
 # ==============================================================================
-section "upgrade ohne Namen, KATANA aktualisiert sich selbst"
-printf '\n# neue Zeile aus dem Upstream\n' >>"$WK/katana/modules/system/update_api.sh"
-g -C "$WK/katana" commit -q -am "update-api geändert"
+section "upgrade without a name, KATANA updates itself"
+printf '\n# new line from upstream\n' >>"$WK/katana/modules/system/update_api.sh"
+g -C "$WK/katana" commit -q -am "Change update-api"
 g -C "$WK/katana" push -q origin main
 write_conf "[fluxraker]
 enabled = no"
 api upgrade
-expect_rc 0 "upgrade (alle)"
-expect_eq "$(head_of "$H/klipper")" "$(git -C "$UP/klipper.git" rev-parse main)" "alle: klipper aktuell"
-expect_eq "$(head_of "$H/KATANA")" "$(git -C "$UP/katana.git" rev-parse main)" "alle: KATANA aktuell (Selbst-Update)"
-expect_eq "$(cat "$H/horizon/.version")" "v0.2.0" "alle: horizon aktuell"
-LAST="$(grep "aktualisiert auf" "$OUT" | tail -n 1)"
-if [[ "$LAST" == katana:* ]]; then pass "KATANA wird als letzte Komponente aktualisiert"; else fail "KATANA nicht zuletzt: $LAST"; fi
+expect_rc 0 "upgrade (all)"
+expect_eq "$(head_of "$H/klipper")" "$(git -C "$UP/klipper.git" rev-parse main)" "all: klipper up to date"
+expect_eq "$(head_of "$H/KATANA")" "$(git -C "$UP/katana.git" rev-parse main)" "all: KATANA up to date (self-update)"
+expect_eq "$(cat "$H/horizon/.version")" "v0.2.0" "all: horizon up to date"
+LAST="$(grep "updated to" "$OUT" | tail -n 1)"
+if [[ "$LAST" == katana:* ]]; then pass "KATANA is updated as the last component"; else fail "KATANA not last: $LAST"; fi
 api status
-json_only "status nach Selbst-Update"
-expect_eq "$(js '"fluxraker" in v')" "false" "enabled = no blendet aus"
+json_only "status after self-update"
+expect_eq "$(js '"fluxraker" in v')" "false" "enabled = no hides the component"
 api rollback -- katana
 expect_rc 0 "rollback -- katana"
 
@@ -473,10 +473,10 @@ g clone -q --bare "$UP/klipper.git" "$UP/KalicoCrew/kalico.git"
 g clone -q "$UP/KalicoCrew/kalico.git" "$H/kalico_repo"
 rm "$H/klipper"; ln -s "$H/kalico_repo" "$H/klipper"
 api status
-expect_eq "$(js 'v["klipper"]["engine"]')" "kalico" "Kalico als Engine erkannt"
-expect_eq "$(js 'v["klipper"]["owner"]')" "KalicoCrew" "Kalico: owner aus remote_url"
+expect_eq "$(js 'v["klipper"]["engine"]')" "kalico" "Kalico detected as engine"
+expect_eq "$(js 'v["klipper"]["owner"]')" "KalicoCrew" "Kalico: owner from remote_url"
 
 # ==============================================================================
 echo ""
-echo "Ergebnis: $PASS bestanden, $FAIL fehlgeschlagen"
+echo "Result: $PASS passed, $FAIL failed"
 [[ "$FAIL" -eq 0 ]]

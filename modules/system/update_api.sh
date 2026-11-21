@@ -1,20 +1,20 @@
 #!/usr/bin/env bash
 # ==============================================================================
-# KATANA update-api – Maschinenschnittstelle nach Vertrag fluxraker-update/1
+# KATANA update-api – machine interface for the fluxraker-update/1 contract
 # ------------------------------------------------------------------------------
-# Aufruf (FLUXRAKER [update_manager], Skripte, Menschen):
+# Callers (FLUXRAKER [update_manager], scripts, humans):
 #
-#   katanaos.sh update-api contract              erste Zeile: fluxraker-update/1
-#   katanaos.sh update-api status                JSON {"version_info": {…}}, ohne Netzabruf
-#   katanaos.sh update-api refresh [-- NAME]     wie status, nach Abgleich mit der Quelle
-#   katanaos.sh update-api upgrade [-- NAME]     Fortschritt zeilenweise; ohne NAME alles
-#   katanaos.sh update-api rollback -- NAME      Stand vor dem letzten upgrade herstellen
+#   katanaos.sh update-api contract              first line: fluxraker-update/1
+#   katanaos.sh update-api status                JSON {"version_info": {…}}, no network access
+#   katanaos.sh update-api refresh [-- NAME]     like status, after syncing with the source
+#   katanaos.sh update-api upgrade [-- NAME]     progress line by line; without NAME: everything
+#   katanaos.sh update-api rollback -- NAME      restore the state before the last upgrade
 #
-# Exit-Codes: 0 ok · 1 Schritt fehlgeschlagen oder belegt · 2 Aufruf falsch.
-# stdout trägt nur die Vertragsausgabe (status/refresh: reines JSON), alles andere
-# geht nach stderr. Beschreibung, Konfiguration und Grenzen: docs/UPDATE_API.md.
+# Exit codes: 0 ok · 1 a step failed or busy · 2 bad invocation.
+# stdout carries only the contract output (status/refresh: pure JSON), everything
+# else goes to stderr. Description, configuration and limits: docs/UPDATE_API.md.
 #
-# Diese Datei wird ausgeführt, nicht vom Menü-Lader eingebunden.
+# This file is executed, not sourced by the menu loader.
 # ==============================================================================
 set -euo pipefail
 
@@ -23,47 +23,47 @@ UA_SELF_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd -P)"
 UA_KATANA_ROOT="$(cd "$UA_SELF_DIR/../.." && pwd -P)"
 UA_CONF="${KATANA_UPDATE_CONF:-$HOME/.config/katana/update.conf}"
 UA_STATE_DIR="${KATANA_UPDATE_STATE_DIR:-$HOME/.local/state/katana/update}"
-# Ohne stdin (FLUXRAKER) darf git nie nach Zugangsdaten fragen.
+# Without stdin (FLUXRAKER), git must never prompt for credentials.
 export GIT_TERMINAL_PROMPT=0
 export GIT_SSH_COMMAND="${GIT_SSH_COMMAND:-ssh -o BatchMode=yes}"
 UA_MAX_COMMITS=30
-readonly UA_MAX_JSON=1000000      # Vertrag: höchstens 1 MiB
+readonly UA_MAX_JSON=1000000      # contract: at most 1 MiB
 readonly UA_TAB=$'\t'
 readonly UA_KEYS=" type path service venv requirements build needs_build releases asset enabled "
 
-# Laufzeitzustand
-_UA_CFG=""            # Zeilen: name<TAB>key<TAB>value (letzter Eintrag gewinnt)
-_UA_NAMES=""          # Komponenten in Reihenfolge, durch Leerzeichen getrennt
-_UA_EXPLICIT=" "      # in update.conf genannte Komponenten
-_UA_RESTART=""        # nach Abschluss neu zu startende Dienste
+# Runtime state
+_UA_CFG=""            # lines: name<TAB>key<TAB>value (last entry wins)
+_UA_NAMES=""          # components in order, space-separated
+_UA_EXPLICIT=" "      # components named in update.conf
+_UA_RESTART=""        # services to restart when done
 _UA_LOCK_HELD=0
-_UA_STAGE=""          # Arbeitsverzeichnis eines laufenden web-Upgrades
-UA_W_RECOVERED=""     # Ergebnis von ua_web_recover: finished | ""
+_UA_STAGE=""          # staging directory of a running web upgrade
+UA_W_RECOVERED=""     # result of ua_web_recover: finished | ""
 
 # ------------------------------------------------------------------------------
-# Ausgabe
+# Output
 # ------------------------------------------------------------------------------
 ua_say()  { printf '%s\n' "$*"; }
 ua_err()  { printf 'update-api: %s\n' "$*" >&2; }
 ua_usage() {
     cat >&2 <<'EOF'
-Aufruf: katanaos.sh update-api <unterbefehl> [-- NAME]
+Usage: katanaos.sh update-api <subcommand> [-- NAME]
 
-  contract              Vertragskennung ausgeben (fluxraker-update/1)
-  status                Stand aller Komponenten als JSON (ohne Netzabruf)
-  refresh [-- NAME]     mit der Quelle abgleichen, dann Stand als JSON
-  upgrade [-- NAME]     aktualisieren (ohne NAME: alle), vorher Rückweg sichern
-  rollback -- NAME      Stand vor dem letzten upgrade wiederherstellen
+  contract              print the contract identifier (fluxraker-update/1)
+  status                state of all components as JSON (no network access)
+  refresh [-- NAME]     sync with the source, then print the state as JSON
+  upgrade [-- NAME]     update (without NAME: all), saving a rollback point first
+  rollback -- NAME      restore the state before the last upgrade
 
-Exit-Codes: 0 ok | 1 Schritt fehlgeschlagen oder belegt | 2 Aufruf falsch
-Konfiguration: ~/.config/katana/update.conf (siehe docs/UPDATE_API.md)
+Exit codes: 0 ok | 1 a step failed or busy | 2 bad invocation
+Configuration: ~/.config/katana/update.conf (see docs/UPDATE_API.md)
 EOF
 }
 
 # ------------------------------------------------------------------------------
 # JSON
 # ------------------------------------------------------------------------------
-# Gibt $1 als JSON-Zeichenkette (mit Anführungszeichen) aus.
+# Prints $1 as a JSON string (including the quotes).
 ua_json_str() {
     local s="$1"
     s="${s//\\/\\\\}"
@@ -79,7 +79,7 @@ ua_json_str() {
 
 ua_json_bool() { if [[ "$1" == "1" ]]; then printf 'true'; else printf 'false'; fi; }
 
-# Zeilen von $1 als JSON-Liste von Zeichenketten.
+# Lines of $1 as a JSON list of strings.
 ua_json_lines() {
     local out="" line first=1
     while IFS= read -r line; do
@@ -91,7 +91,7 @@ ua_json_lines() {
 }
 
 # ------------------------------------------------------------------------------
-# Konfiguration
+# Configuration
 # ------------------------------------------------------------------------------
 ua_valid_name() {
     local n="$1"
@@ -123,7 +123,7 @@ ua_cfg_get() {
 
 ua_expand_path() {
     local p="$1"
-    # Die Tilde ist hier bewusst wörtlich: sie kommt aus update.conf.
+    # The tilde is literal on purpose: it comes from update.conf.
     # shellcheck disable=SC2088
     case "$p" in
         "~")   p="$HOME" ;;
@@ -141,8 +141,8 @@ ua_load_defaults() {
     ua_cfg_set klipper venv "$HOME/klippy-env"
     ua_cfg_set klipper requirements scripts/klippy-requirements.txt
 
-    # FLUXRAKER läuft als Binary (/usr/local/bin/fluxraker). Ein Quelltext-Update
-    # ohne Bau- und Installationsschritt würde eine Version melden, die nicht läuft.
+    # FLUXRAKER runs as a binary (/usr/local/bin/fluxraker). A source update
+    # without a build and install step would report a version that is not running.
     ua_cfg_set fluxraker type git_repo
     ua_cfg_set fluxraker path "$HOME/FLUXRAKER"
     ua_cfg_set fluxraker needs_build yes
@@ -156,7 +156,7 @@ ua_load_defaults() {
     ua_cfg_set katana path "$UA_KATANA_ROOT"
 }
 
-# Liest update.conf (INI-artig, wird nie per source ausgeführt).
+# Reads update.conf (INI-style, never sourced).
 ua_load_conf() {
     [[ -f "$UA_CONF" ]] || return 0
     local line section="" key value n=0
@@ -169,7 +169,7 @@ ua_load_conf() {
         if [[ "$line" =~ ^\[([^]]*)\]$ ]]; then
             section="${BASH_REMATCH[1]}"
             if ! ua_valid_name "$section"; then
-                ua_err "$UA_CONF:$n: ungültiger Komponentenname '[$section]' – Abschnitt ignoriert"
+                ua_err "$UA_CONF:$n: invalid component name '[$section]' – section ignored"
                 section=""
                 continue
             fi
@@ -180,9 +180,9 @@ ua_load_conf() {
             esac
             continue
         fi
-        [[ -n "$section" ]] || { ua_err "$UA_CONF:$n: Eintrag außerhalb eines Abschnitts ignoriert"; continue; }
+        [[ -n "$section" ]] || { ua_err "$UA_CONF:$n: entry outside of a section ignored"; continue; }
         if [[ "$line" != *=* ]]; then
-            ua_err "$UA_CONF:$n: Zeile ohne '=' ignoriert"
+            ua_err "$UA_CONF:$n: line without '=' ignored"
             continue
         fi
         key="${line%%=*}"; value="${line#*=}"
@@ -190,13 +190,13 @@ ua_load_conf() {
         value="${value#"${value%%[![:space:]]*}"}"
         case "$UA_KEYS" in
             *" $key "*) ua_cfg_set "$section" "$key" "$value" ;;
-            *) ua_err "$UA_CONF:$n: unbekannter Schlüssel '$key' ignoriert" ;;
+            *) ua_err "$UA_CONF:$n: unknown key '$key' ignored" ;;
         esac
     done <"$UA_CONF"
 }
 
-# Komponenten, die gemeldet werden: in update.conf genannt (enabled != no) oder
-# Standardkomponente, deren Verzeichnis existiert.
+# Reported components: named in update.conf (enabled != no), or a default
+# component whose directory exists.
 ua_components() {
     local name path out=""
     for name in $_UA_NAMES; do
@@ -219,11 +219,11 @@ ua_known() {
 }
 
 # ------------------------------------------------------------------------------
-# Zustand (Rückweg-Punkte, Sperre)
+# State (rollback points, lock)
 # ------------------------------------------------------------------------------
 ua_state_file() { printf '%s/%s.%s' "$UA_STATE_DIR" "$1" "$2"; }
 
-# Schreibt stdin atomar nach $1.
+# Writes stdin atomically to $1.
 ua_write_atomic() {
     local dst="$1" tmp
     mkdir -p "$(dirname "$dst")" || return 1
@@ -235,7 +235,7 @@ ua_write_atomic() {
     return 1
 }
 
-# Liest key=value aus einer Zustandsdatei.
+# Reads key=value from a state file.
 ua_state_get() {
     local file="$1" key="$2" line
     [[ -f "$file" ]] || return 0
@@ -246,16 +246,16 @@ ua_state_get() {
     done <"$file"
 }
 
-# Sperre: symbolischer Link "lock" -> PID. ln -s legt Link und PID in einem
-# atomaren Schritt an, es gibt keinen Moment ohne PID. Eine verwaiste Sperre
-# (Prozess tot, z. B. nach SIGKILL) wird nur unter einem zweiten Mutex
-# "lock.reclaim" entfernt, und nur, wenn sie noch dieselbe tote PID trägt.
+# Lock: symbolic link "lock" -> PID. ln -s creates link and PID in one atomic
+# step, so there is no moment without a PID. A stale lock (process dead, e.g.
+# after SIGKILL) is only removed while holding a second mutex "lock.reclaim",
+# and only if it still carries the same dead PID.
 ua_pid_alive() { [[ "$1" =~ ^[0-9]+$ ]] && kill -0 "$1" 2>/dev/null; }
 
 ua_lock() {
     local lock="$UA_STATE_DIR/lock" reclaim="$UA_STATE_DIR/lock.reclaim" pid rpid attempt
     if ! mkdir -p "$UA_STATE_DIR" 2>/dev/null; then
-        ua_err "Zustandsverzeichnis $UA_STATE_DIR nicht anlegbar (schreibgeschützt?)"
+        ua_err "cannot create state directory $UA_STATE_DIR (read-only?)"
         return 1
     fi
     for attempt in 1 2; do
@@ -265,37 +265,37 @@ ua_lock() {
         fi
         pid="$(readlink "$lock" 2>/dev/null || true)"
         if [[ -z "$pid" ]]; then
-            ua_err "Sperre $lock ist kein Link von update-api – von Hand prüfen und entfernen"
+            ua_err "lock $lock is not a link created by update-api – check and remove it by hand"
             return 1
         fi
         if ua_pid_alive "$pid"; then
-            ua_err "ein anderer Update-Lauf ist aktiv (PID $pid) – belegt"
+            ua_err "another update run is active (PID $pid) – busy"
             return 1
         fi
         (( attempt == 1 )) || break
         if ! ln -s "$$" "$reclaim" 2>/dev/null; then
             rpid="$(readlink "$reclaim" 2>/dev/null || true)"
             if ua_pid_alive "$rpid"; then
-                ua_err "ein anderer Lauf räumt gerade eine verwaiste Sperre auf – belegt"
+                ua_err "another run is reclaiming a stale lock right now – busy"
                 return 1
             fi
-            # Toter Aufräumer: erst nach einer Minute entfernen (kein Wettlauf
-            # mit einem Aufräumer, der gerade erst angelegt hat).
+            # Dead reclaimer: remove only after one minute (no race with a
+            # reclaimer that has only just created it).
             if [[ -n "$(find "$reclaim" -mmin +1 2>/dev/null || true)" && "$(readlink "$reclaim" 2>/dev/null || true)" == "$rpid" ]]; then
                 rm -f "$reclaim"
-                ua_err "verwaister Aufräum-Mutex (PID ${rpid:-?}) entfernt – bitte erneut aufrufen"
+                ua_err "stale reclaim mutex (PID ${rpid:-?}) removed – please run again"
             else
-                ua_err "Aufräum-Mutex $reclaim eines beendeten Laufs – in einer Minute erneut versuchen"
+                ua_err "reclaim mutex $reclaim left by a finished run – try again in a minute"
             fi
             return 1
         fi
         if [[ "$(readlink "$lock" 2>/dev/null || true)" == "$pid" ]]; then
             rm -f "$lock"
-            ua_err "verwaiste Sperre (PID $pid) entfernt"
+            ua_err "stale lock (PID $pid) removed"
         fi
         rm -f "$reclaim"
     done
-    ua_err "Sperre $lock nicht erhältlich"
+    ua_err "could not acquire lock $lock"
     return 1
 }
 
@@ -312,12 +312,12 @@ ua_cleanup() {
 }
 
 # ------------------------------------------------------------------------------
-# git-Komponenten
+# git components
 # ------------------------------------------------------------------------------
-# Lesende git-Aufrufe ohne optionale Schreibzugriffe (kein index-Refresh).
+# Read-only git calls without optional writes (no index refresh).
 ua_git() { git --no-optional-locks -C "$UA_G_PATH" "$@"; }
 
-# Entfernt Zugangsdaten aus einer URL (https://user:token@host/… → https://host/…).
+# Strips credentials from a URL (https://user:token@host/… → https://host/…).
 ua_clean_url() {
     local url="$1"
     if [[ "$url" =~ ^([A-Za-z][A-Za-z0-9+.-]*://)[^/@]*@(.*)$ ]]; then
@@ -326,7 +326,7 @@ ua_clean_url() {
     printf '%s' "$url"
 }
 
-# Setzt UA_G_* für Komponente $1 (nur lesend).
+# Sets UA_G_* for component $1 (read-only).
 ua_git_probe() {
     local name="$1" top
     UA_G_PATH="$(ua_expand_path "$(ua_cfg_get "$name" path)")"
@@ -335,20 +335,20 @@ ua_git_probe() {
     UA_G_URL="?"; UA_G_BEHIND=0; UA_G_AHEAD=0; UA_G_WARN=""; UA_G_REASON=""
 
     if [[ -z "$UA_G_PATH" || ! -d "$UA_G_PATH" ]]; then
-        UA_G_REASON="Verzeichnis ${UA_G_PATH:-?} fehlt"
+        UA_G_REASON="directory ${UA_G_PATH:-?} is missing"
         UA_G_WARN+="$UA_G_REASON"$'\n'
         return 0
     fi
     top="$(ua_git rev-parse --show-toplevel 2>/dev/null || true)"
     if [[ -z "$top" || "$(cd "$top" && pwd -P)" != "$(cd "$UA_G_PATH" && pwd -P)" ]]; then
-        UA_G_REASON="$UA_G_PATH ist kein git-Repository"
+        UA_G_REASON="$UA_G_PATH is not a git repository"
         UA_G_WARN+="$UA_G_REASON"$'\n'
         return 0
     fi
     if ! UA_G_HEAD="$(ua_git rev-parse -q --verify 'HEAD^{commit}' 2>/dev/null)"; then
         UA_G_HEAD=""
         UA_G_CORRUPT=1
-        UA_G_REASON="HEAD nicht lesbar (Repository beschädigt?)"
+        UA_G_REASON="HEAD is not readable (repository corrupt?)"
         UA_G_WARN+="$UA_G_REASON"$'\n'
         return 0
     fi
@@ -359,7 +359,7 @@ ua_git_probe() {
     else
         UA_G_BRANCH="?"
         UA_G_DETACHED=1
-        UA_G_WARN+="Kein Branch ausgecheckt (detached HEAD)"$'\n'
+        UA_G_WARN+="No branch checked out (detached HEAD)"$'\n'
     fi
     if [[ "$UA_G_REMOTE" != "?" ]]; then
         UA_G_URL="$(ua_clean_url "$(ua_git config --get "remote.${UA_G_REMOTE}.url" 2>/dev/null || true)")"
@@ -372,25 +372,25 @@ ua_git_probe() {
         UA_G_BEHIND="$(ua_git rev-list --count "HEAD..${UA_G_REMOTE_HASH}" 2>/dev/null || echo 0)"
         UA_G_AHEAD="$(ua_git rev-list --count "${UA_G_REMOTE_HASH}..HEAD" 2>/dev/null || echo 0)"
         if (( UA_G_AHEAD > 0 )); then
-            UA_G_WARN+="${UA_G_AHEAD} lokale Commits, die es entfernt nicht gibt – kein Fast-Forward möglich"$'\n'
+            UA_G_WARN+="${UA_G_AHEAD} local commits that do not exist upstream – fast-forward not possible"$'\n'
         fi
     elif (( ! UA_G_DETACHED )); then
-        UA_G_WARN+="Branch ${UA_G_BRANCH} hat keinen Upstream-Branch"$'\n'
+        UA_G_WARN+="Branch ${UA_G_BRANCH} has no upstream branch"$'\n'
     fi
     if [[ -n "$(ua_git status --porcelain --untracked-files=no 2>/dev/null || true)" ]]; then
         UA_G_DIRTY=1
-        UA_G_WARN+="Lokale Änderungen an versionierten Dateien"$'\n'
+        UA_G_WARN+="Local changes to tracked files"$'\n'
     fi
     if [[ -e "$(ua_git rev-parse --git-path index.lock 2>/dev/null || echo /nonexistent)" ]]; then
-        UA_G_WARN+="git-Sperre index.lock vorhanden (abgebrochener Lauf?)"$'\n'
+        UA_G_WARN+="git lock index.lock present (interrupted run?)"$'\n'
     fi
     if ua_is_yes "$(ua_cfg_get "$name" needs_build no)" && [[ -z "$(ua_cfg_get "$name" build)" ]]; then
-        UA_G_REASON="kein Bauschritt konfiguriert (build = … in update.conf) – Upgrade gesperrt"
+        UA_G_REASON="no build step configured (build = … in update.conf) – upgrade blocked"
         UA_G_WARN+="$UA_G_REASON"$'\n'
         return 0
     fi
     if (( UA_G_DETACHED )) || [[ -z "$UA_G_REMOTE_HASH" ]]; then
-        UA_G_REASON="kein Branch mit Upstream ausgecheckt"
+        UA_G_REASON="no branch with an upstream checked out"
         return 0
     fi
     UA_G_VALID=1
@@ -475,29 +475,29 @@ ua_git_refresh() {
     local name="$1" err
     ua_git_probe "$name"
     if [[ "$UA_G_REMOTE" == "?" ]]; then
-        ua_err "$name: kein Remote konfiguriert – übersprungen"
+        ua_err "$name: no remote configured – skipped"
         return 0
     fi
     if ! err="$(git -C "$UA_G_PATH" fetch --prune --quiet "$UA_G_REMOTE" 2>&1)"; then
         err="${err//$'\n'/ }"
-        ua_err "$name: Abgleich mit $UA_G_REMOTE fehlgeschlagen: ${err:0:300}"
-        ua_set_last_error "$name" "Abgleich fehlgeschlagen: ${err:0:300}"
+        ua_err "$name: fetch from $UA_G_REMOTE failed: ${err:0:300}"
+        ua_set_last_error "$name" "fetch failed: ${err:0:300}"
         return 1
     fi
     ua_set_last_error "$name" ""
 }
 
-# Prüft, ob die Komponente beschrieben werden kann.
+# Checks whether the component is writable.
 ua_writable() {
     local path="$1"
     if [[ ! -w "$path" ]]; then
-        ua_say "FEHLER: $path ist nicht beschreibbar (läuft der Aufrufer mit ProtectHome=read-only oder als anderer Benutzer?)"
+        ua_say "ERROR: $path is not writable (is the caller running with ProtectHome=read-only or as another user?)"
         return 1
     fi
     return 0
 }
 
-# Folgeschritte nach einem Wechsel von Commit $2 auf $3 (Abhängigkeiten, Bau).
+# Follow-up steps after moving from commit $2 to $3 (dependencies, build).
 ua_git_post() {
     local name="$1" from="$2" to="$3" venv req build
     venv="$(ua_expand_path "$(ua_cfg_get "$name" venv)")"
@@ -505,19 +505,19 @@ ua_git_post() {
     build="$(ua_cfg_get "$name" build)"
     if [[ -n "$req" && "$from" != "$to" ]] && ! git -C "$UA_G_PATH" diff --quiet "$from" "$to" -- "$req" 2>/dev/null; then
         if [[ -z "$venv" || ! -x "$venv/bin/pip" ]]; then
-            ua_say "FEHLER: $name: $req hat sich geändert, aber ${venv:-kein virtualenv}/bin/pip fehlt"
+            ua_say "ERROR: $name: $req changed, but ${venv:-no virtualenv}/bin/pip is missing"
             return 1
         fi
-        ua_say "$name: Python-Abhängigkeiten aktualisieren ($req)"
+        ua_say "$name: updating Python dependencies ($req)"
         if ! "$venv/bin/pip" install --disable-pip-version-check -q -r "$UA_G_PATH/$req" 2>&1; then
-            ua_say "FEHLER: $name: pip install -r $req fehlgeschlagen"
+            ua_say "ERROR: $name: pip install -r $req failed"
             return 1
         fi
     fi
     if [[ -n "$build" ]]; then
-        ua_say "$name: Bauschritt: $build"
+        ua_say "$name: build step: $build"
         if ! (cd "$UA_G_PATH" && bash -c "$build") 2>&1; then
-            ua_say "FEHLER: $name: Bauschritt fehlgeschlagen"
+            ua_say "ERROR: $name: build step failed"
             return 1
         fi
     fi
@@ -557,66 +557,66 @@ ua_git_upgrade() {
     local name="$1" old new
     ua_git_probe "$name"
     if (( ! UA_G_VALID )); then
-        ua_say "FEHLER: $name: ${UA_G_REASON:-ungültig}"
+        ua_say "ERROR: $name: ${UA_G_REASON:-invalid}"
         return 1
     fi
     ua_writable "$UA_G_PATH" || return 1
     ua_writable "$(git -C "$UA_G_PATH" rev-parse --absolute-git-dir)" || return 1
     if (( UA_G_DIRTY )); then
-        ua_say "FEHLER: $name: lokale Änderungen in $UA_G_PATH – Upgrade verweigert (erst sichern oder verwerfen)"
+        ua_say "ERROR: $name: local changes in $UA_G_PATH – upgrade refused (save or discard them first)"
         return 1
     fi
-    ua_say "$name: Abgleich mit $UA_G_REMOTE"
-    ua_git_refresh "$name" || { ua_say "FEHLER: $name: Abgleich fehlgeschlagen"; return 1; }
+    ua_say "$name: fetching from $UA_G_REMOTE"
+    ua_git_refresh "$name" || { ua_say "ERROR: $name: fetch failed"; return 1; }
     ua_git_probe "$name"
     if (( UA_G_DIRTY )); then
-        ua_say "FEHLER: $name: während des Abgleichs lokal geändert – Upgrade verweigert"
+        ua_say "ERROR: $name: changed locally during the fetch – upgrade refused"
         return 1
     fi
     old="$UA_G_HEAD"; new="$UA_G_REMOTE_HASH"
     if [[ "$old" == "$new" ]]; then
-        ua_say "$name: bereits aktuell ($(ua_git_describe "$old"))"
+        ua_say "$name: already up to date ($(ua_git_describe "$old"))"
         return 0
     fi
     if ! git -C "$UA_G_PATH" merge-base --is-ancestor "$old" "$new"; then
-        ua_say "FEHLER: $name: lokale Commits, die es entfernt nicht gibt – kein Fast-Forward, Upgrade verweigert"
+        ua_say "ERROR: $name: local commits that do not exist upstream – no fast-forward, upgrade refused"
         return 1
     fi
     if ! ua_git_save_rollback "$name" started "$new"; then
-        ua_say "FEHLER: $name: Rückweg-Punkt nicht speicherbar – Upgrade abgebrochen"
+        ua_say "ERROR: $name: cannot save rollback point – upgrade aborted"
         return 1
     fi
-    git -C "$UA_G_PATH" update-ref -m "katana update-api: Rückweg" refs/katana/rollback "$old" || true
-    ua_say "$name: Rückweg gesichert: $(ua_git_describe "$old")"
+    git -C "$UA_G_PATH" update-ref -m "katana update-api: rollback point" refs/katana/rollback "$old" || true
+    ua_say "$name: rollback point saved: $(ua_git_describe "$old")"
     ua_say "$name: $(ua_git_describe "$old") → $(ua_git_describe "$new") (${UA_G_BEHIND} Commits)"
     if ! git -C "$UA_G_PATH" merge --ff-only --quiet "$new" 2>&1; then
-        ua_say "FEHLER: $name: git merge --ff-only fehlgeschlagen"
+        ua_say "ERROR: $name: git merge --ff-only failed"
         ua_git_restore "$name" "$old" "$new" || true
         return 1
     fi
     if ! ua_git_post "$name" "$old" "$new"; then
-        ua_say "$name: Folgeschritt fehlgeschlagen – stelle $(ua_git_describe "$old") wieder her"
+        ua_say "$name: follow-up step failed – restoring $(ua_git_describe "$old")"
         if ua_git_restore "$name" "$old" "$new"; then
-            ua_say "$name: vorheriger Stand wiederhergestellt"
+            ua_say "$name: previous state restored"
         else
-            ua_say "FEHLER: $name: Wiederherstellung fehlgeschlagen – von Hand: katanaos.sh update-api rollback -- $name"
+            ua_say "ERROR: $name: restore failed – by hand: katanaos.sh update-api rollback -- $name"
         fi
         return 1
     fi
     ua_git_set_phase "$name" "done" || true
     ua_queue_restart "$name"
-    ua_say "$name: aktualisiert auf $(ua_git_describe "$new")"
+    ua_say "$name: updated to $(ua_git_describe "$new")"
     return 0
 }
 
-# Setzt den Checkout auf $2 zurück (nach fehlgeschlagenem Upgrade von $2 auf $3).
+# Resets the checkout to $2 (after a failed upgrade from $2 to $3).
 ua_git_restore() {
     local name="$1" target="$2" from="$3" saved
     if ! saved="$(ua_git_preserve "$name" "$target")"; then
-        ua_say "FEHLER: $name: offene Änderungen nicht sicherbar – nicht zurückgesetzt"
+        ua_say "ERROR: $name: cannot save uncommitted changes – not reset"
         return 1
     fi
-    [[ -z "$saved" ]] || ua_say "$name: offene Änderungen gesichert in $saved"
+    [[ -z "$saved" ]] || ua_say "$name: uncommitted changes saved in $saved"
     if ! git -C "$UA_G_PATH" reset --hard --quiet "$target" 2>&1; then
         return 1
     fi
@@ -625,10 +625,10 @@ ua_git_restore() {
     return 0
 }
 
-# Sichert vor einem harten Zurücksetzen auf $2 alles, was es überschreiben würde:
-# gestagte Änderungen (staged.patch), ungestagte (worktree.patch) und
-# unversionierte Dateien an Pfaden, die im Ziel versioniert sind (untracked/).
-# Gibt das Sicherungsverzeichnis aus (leer: nichts zu sichern), Exit 1 bei Fehler.
+# Before a hard reset to $2, saves everything it would overwrite: staged
+# changes (staged.patch), unstaged ones (worktree.patch) and untracked files at
+# paths that are tracked in the target (untracked/).
+# Prints the backup directory (empty: nothing to save), exit 1 on error.
 ua_git_preserve() {
     local name="$1" target="$2" dir collide f
     collide="$(LC_ALL=C comm -12 \
@@ -637,7 +637,7 @@ ua_git_preserve() {
     if [[ -z "$(git -C "$UA_G_PATH" status --porcelain --untracked-files=no 2>/dev/null || true)" && -z "$collide" ]]; then
         return 0
     fi
-    dir="$(ua_state_file "$name" "offen-$(date +%Y%m%d-%H%M%S)")"
+    dir="$(ua_state_file "$name" "preserved-$(date +%Y%m%d-%H%M%S)")"
     mkdir -p "$dir" || return 1
     git -C "$UA_G_PATH" diff --binary --cached >"$dir/staged.patch" 2>/dev/null || return 1
     git -C "$UA_G_PATH" diff --binary >"$dir/worktree.patch" 2>/dev/null || return 1
@@ -651,28 +651,28 @@ ua_git_preserve() {
     printf '%s' "$dir"
 }
 
-# Eine zurückgebliebene index.lock wird nur beiseitegelegt (nie gelöscht) und
-# nur, wenn sie älter als zwei Minuten ist und auf dem Rechner kein git-Prozess
-# läuft (ein Commit im Editor hält die Sperre lange).
+# A leftover index.lock is only moved aside (never deleted), and only if it is
+# older than two minutes and no git process is running on the machine (a commit
+# waiting in the editor holds the lock for a long time).
 ua_git_unlock_index() {
     local name="$1" lockf old
     lockf="$(git -C "$UA_G_PATH" rev-parse --absolute-git-dir)/index.lock"
     [[ -e "$lockf" ]] || return 0
     old="$(find "$lockf" -mmin +2 2>/dev/null || true)"
     if [[ -z "$old" ]]; then
-        ua_say "FEHLER: $name: git-Sperre $lockf ist jünger als 2 Minuten – läuft noch eine git-Operation? Später erneut versuchen"
+        ua_say "ERROR: $name: git lock $lockf is younger than 2 minutes – is a git operation still running? Try again later"
         return 1
     fi
     if ! command -v pgrep >/dev/null 2>&1; then
-        ua_say "FEHLER: $name: git-Sperre $lockf vorhanden und pgrep fehlt – prüfen, dass kein git läuft, dann von Hand entfernen"
+        ua_say "ERROR: $name: git lock $lockf present and pgrep is missing – make sure no git is running, then remove it by hand"
         return 1
     fi
     if pgrep -x git >/dev/null 2>&1; then
-        ua_say "FEHLER: $name: git-Sperre $lockf vorhanden und ein git-Prozess läuft – später erneut versuchen"
+        ua_say "ERROR: $name: git lock $lockf present and a git process is running – try again later"
         return 1
     fi
     mv "$lockf" "$(ua_state_file "$name" "index.lock.$(date +%Y%m%d-%H%M%S)")" || return 1
-    ua_say "$name: zurückgebliebene git-Sperre index.lock beiseitegelegt"
+    ua_say "$name: moved leftover git lock index.lock aside"
 }
 
 ua_git_rollback() {
@@ -683,76 +683,76 @@ ua_git_rollback() {
     branch="$(ua_state_get "$file" branch)"
     phase="$(ua_state_get "$file" phase)"
     if [[ -z "$target" ]]; then
-        ua_say "FEHLER: $name: kein Rückweg gespeichert (noch kein Upgrade über update-api)"
+        ua_say "ERROR: $name: no rollback point saved (no upgrade through update-api yet)"
         return 1
     fi
     ua_git_probe "$name"
     if [[ -z "$UA_G_HEAD" ]]; then
-        ua_say "FEHLER: $name: ${UA_G_REASON:-Repository nicht lesbar}"
+        ua_say "ERROR: $name: ${UA_G_REASON:-repository not readable}"
         return 1
     fi
     ua_writable "$UA_G_PATH" || return 1
     ua_writable "$(git -C "$UA_G_PATH" rev-parse --absolute-git-dir)" || return 1
     if ! git -C "$UA_G_PATH" cat-file -e "${target}^{commit}" 2>/dev/null; then
-        ua_say "FEHLER: $name: Rückweg-Commit $target ist im Repository nicht mehr vorhanden"
+        ua_say "ERROR: $name: rollback commit $target no longer exists in the repository"
         return 1
     fi
     if [[ "$UA_G_BRANCH" != "$branch" ]]; then
-        ua_say "FEHLER: $name: Rückweg gilt für Branch '$branch', ausgecheckt ist '$UA_G_BRANCH' – verweigert"
+        ua_say "ERROR: $name: rollback point belongs to branch '$branch', but '$UA_G_BRANCH' is checked out – refused"
         return 1
     fi
     head="$UA_G_HEAD"
-    # Fertig ist der Rückweg nur, wenn er vollständig gelaufen ist – HEAD allein
-    # reicht nicht (ein Abbruch kann HEAD stehen lassen und Dateien halb tauschen).
+    # A rollback is only done once it has run completely – HEAD alone is not
+    # enough (an interruption can leave HEAD in place with files half swapped).
     if [[ "$head" == "$target" && ( "$phase" == "rolled_back" || "$phase" == "restored" ) ]] && (( ! UA_G_DIRTY )); then
-        ua_say "$name: steht bereits auf dem Rückweg-Stand $(ua_git_describe "$target")"
-        # Ein abgebrochener oder gescheiterter Neustart wird so nachgeholt.
+        ua_say "$name: already at the rollback state $(ua_git_describe "$target")"
+        # This re-runs an interrupted or failed service restart.
         ua_queue_restart "$name"
         return 0
     fi
-    # Folgeschritte gegen den Stand rechnen, von dem zurückgegangen wird.
+    # Follow-up steps are computed against the state being rolled back from.
     from="$head"
     if [[ "$head" == "$target" && -n "$to" ]] && git -C "$UA_G_PATH" cat-file -e "${to}^{commit}" 2>/dev/null; then
         from="$to"
     fi
-    ua_git_set_phase "$name" rolling_back || { ua_say "FEHLER: $name: Zustand nicht schreibbar"; return 1; }
+    ua_git_set_phase "$name" rolling_back || { ua_say "ERROR: $name: state not writable"; return 1; }
     if [[ "$phase" == "started" || "$phase" == "rolling_back" ]]; then
-        # Abgebrochener Lauf (Zeitlimit, SIGKILL): hart zurücksetzen. Offene
-        # Änderungen werden vorher als Patch gesichert, nichts geht verloren.
-        ua_say "$name: letzter Lauf wurde abgebrochen – stelle $(ua_git_describe "$target") vollständig her"
+        # Interrupted run (timeout, SIGKILL): hard reset. Uncommitted changes
+        # are saved as a patch first, nothing is lost.
+        ua_say "$name: last run was interrupted – fully restoring $(ua_git_describe "$target")"
         ua_git_unlock_index "$name" || return 1
         if ! patch="$(ua_git_preserve "$name" "$target")"; then
-            ua_say "FEHLER: $name: offene Änderungen nicht sicherbar – Rückweg verweigert"
+            ua_say "ERROR: $name: cannot save uncommitted changes – rollback refused"
             return 1
         fi
-        [[ -z "$patch" ]] || ua_say "$name: offene Änderungen gesichert in $patch"
+        [[ -z "$patch" ]] || ua_say "$name: uncommitted changes saved in $patch"
         if ! git -C "$UA_G_PATH" reset --hard --quiet "$target" 2>&1; then
-            ua_say "FEHLER: $name: git reset fehlgeschlagen"
+            ua_say "ERROR: $name: git reset failed"
             return 1
         fi
     else
         if (( UA_G_DIRTY )); then
-            ua_say "FEHLER: $name: lokale Änderungen in $UA_G_PATH – Rückweg verweigert"
+            ua_say "ERROR: $name: local changes in $UA_G_PATH – rollback refused"
             return 1
         fi
-        ua_say "$name: $(ua_git_describe "$head") → $(ua_git_describe "$target") (Rückweg)"
+        ua_say "$name: $(ua_git_describe "$head") → $(ua_git_describe "$target") (rollback)"
         if ! git -C "$UA_G_PATH" reset --keep --quiet "$target" 2>&1; then
-            ua_say "FEHLER: $name: git reset --keep fehlgeschlagen"
+            ua_say "ERROR: $name: git reset --keep failed"
             return 1
         fi
     fi
     if ! ua_git_post "$name" "$from" "$target"; then
-        ua_say "FEHLER: $name: Folgeschritt nach dem Rückweg fehlgeschlagen – Code steht auf $(ua_git_describe "$target"), erneuter rollback wiederholt die Folgeschritte"
+        ua_say "ERROR: $name: follow-up step after the rollback failed – code is at $(ua_git_describe "$target"), running rollback again repeats the follow-up steps"
         return 1
     fi
     ua_queue_restart "$name"
     ua_git_set_phase "$name" rolled_back || true
-    ua_say "$name: Rückweg abgeschlossen ($(ua_git_describe "$target"))"
+    ua_say "$name: rollback complete ($(ua_git_describe "$target"))"
     return 0
 }
 
 # ------------------------------------------------------------------------------
-# web-Komponenten (statisches Bündel wie HORIZON: DIR + DIR.old)
+# web components (static bundle like HORIZON: DIR + DIR.old)
 # ------------------------------------------------------------------------------
 ua_web_version_of() {
     local v=""
@@ -766,8 +766,8 @@ ua_web_version_of() {
     printf '%s' "$v"
 }
 
-# Erkennt ein verwaltetes Bündel (Marker oder index.html + .version) – nur so
-# ein Verzeichnis wird ersetzt oder entfernt.
+# Detects a managed bundle (marker or index.html + .version) – only such a
+# directory is ever replaced or removed.
 ua_web_managed() {
     [[ -d "$1" && ! -L "$1" ]] || return 1
     [[ -f "$1/.horizon-install" ]] && return 0
@@ -787,29 +787,29 @@ ua_web_probe() {
     UA_W_REMOTE="$(ua_state_get "$(ua_state_file "$name" remote)" version)"
     [[ -n "$UA_W_REMOTE" ]] || UA_W_REMOTE="?"
     if [[ -z "$UA_W_PATH" || "$UA_W_PATH" == "$HOME" || "$UA_W_PATH" == "/" ]]; then
-        UA_W_REASON="unzulässiger Pfad '${UA_W_PATH}'"
+        UA_W_REASON="path not allowed: '${UA_W_PATH}'"
     elif [[ -L "$UA_W_PATH" ]]; then
-        UA_W_REASON="$UA_W_PATH ist ein symbolischer Link – wird nicht verwaltet"
+        UA_W_REASON="$UA_W_PATH is a symbolic link – not managed"
     elif [[ ! -e "$UA_W_PATH" ]]; then
-        UA_W_REASON="$UA_W_PATH fehlt"
+        UA_W_REASON="$UA_W_PATH is missing"
         if ua_web_managed "$UA_W_OLD"; then
-            UA_W_REASON+=" (vorheriger Stand liegt in $UA_W_OLD – rollback stellt ihn her)"
+            UA_W_REASON+=" (previous state is in $UA_W_OLD – rollback restores it)"
         fi
     elif ! ua_web_managed "$UA_W_PATH"; then
-        UA_W_REASON="$UA_W_PATH ist kein verwaltetes Bündel (index.html + .version fehlen)"
+        UA_W_REASON="$UA_W_PATH is not a managed bundle (index.html + .version missing)"
     fi
     case "$UA_W_BASE" in
         https://*|file://*) ;;
-        *) UA_W_REASON="${UA_W_REASON:-releases muss mit https:// oder file:// beginnen}" ;;
+        *) UA_W_REASON="${UA_W_REASON:-releases must start with https:// or file://}" ;;
     esac
     if [[ -z "$UA_W_ASSET" || "$UA_W_ASSET" == */* ]]; then
-        UA_W_REASON="${UA_W_REASON:-asset fehlt oder enthält '/'}"
+        UA_W_REASON="${UA_W_REASON:-asset is missing or contains '/'}"
     fi
     if [[ -e "$UA_W_PATH" ]]; then
         UA_W_VERSION="$(ua_web_version_of "$UA_W_PATH")"
     fi
     if [[ -f "$(ua_state_file "$name" webswap)" ]]; then
-        UA_W_WARN+="Rückweg-Tausch wurde abgebrochen – rollback räumt auf"$'\n'
+        UA_W_WARN+="Rollback swap was interrupted – rollback cleans up"$'\n'
     fi
     UA_W_ROLLBACK="$UA_W_VERSION"
     if ua_web_managed "$UA_W_OLD"; then
@@ -842,16 +842,16 @@ ua_web_latest() {
     local base="$1" final tag file
     case "$base" in
         file://*)
-            # Lokaler Spiegel: <dir>/LATEST enthält den Tag.
+            # Local mirror: <dir>/LATEST contains the tag.
             file="${base#file://}/LATEST"
-            [[ -f "$file" ]] || { ua_err "$file fehlt"; return 1; }
+            [[ -f "$file" ]] || { ua_err "$file is missing"; return 1; }
             IFS= read -r tag <"$file" || true
             ;;
         *)
-            command -v curl >/dev/null 2>&1 || { ua_err "curl fehlt"; return 1; }
+            command -v curl >/dev/null 2>&1 || { ua_err "curl is missing"; return 1; }
             if ! final="$(curl -fsSL --proto '=https' --proto-redir '=https' --connect-timeout 20 --max-time 60 \
                     -o /dev/null -w '%{url_effective}' "$base/latest")"; then
-                ua_err "neueste Version von $base nicht abrufbar"
+                ua_err "cannot retrieve the latest version from $base"
                 return 1
             fi
             tag="${final##*/}"
@@ -859,7 +859,7 @@ ua_web_latest() {
     esac
     tag="${tag%$'\r'}"
     if [[ ! "$tag" =~ ^v?[0-9][0-9A-Za-z.+-]*$ ]]; then
-        ua_err "unbrauchbarer Versions-Tag '$tag' aus $base"
+        ua_err "unusable version tag '$tag' from $base"
         return 1
     fi
     printf '%s' "$tag"
@@ -870,10 +870,10 @@ ua_web_refresh() {
     ua_web_probe "$name"
     case "$UA_W_BASE" in
         https://*|file://*) ;;
-        *) ua_err "$name: releases ungültig – übersprungen"; return 0 ;;
+        *) ua_err "$name: invalid releases – skipped"; return 0 ;;
     esac
     if ! tag="$(ua_web_latest "$UA_W_BASE")"; then
-        ua_set_last_error "$name" "Abgleich mit $UA_W_BASE fehlgeschlagen"
+        ua_set_last_error "$name" "fetch from $UA_W_BASE failed"
         return 1
     fi
     printf 'version=%s\ntime=%s\n' "$tag" "$(date +%s)" | ua_write_atomic "$(ua_state_file "$name" remote)" || return 1
@@ -882,7 +882,7 @@ ua_web_refresh() {
 
 ua_fetch() {
     local url="$1" dst="$2"
-    command -v curl >/dev/null 2>&1 || { ua_say "FEHLER: curl fehlt"; return 1; }
+    command -v curl >/dev/null 2>&1 || { ua_say "ERROR: curl is missing"; return 1; }
     curl -fsSL --proto '=https,file' --proto-redir '=https' --connect-timeout 20 --max-time 600 \
         -o "$dst" "$url"
 }
@@ -895,8 +895,8 @@ ua_sha256() {
     fi
 }
 
-# Weist Archive mit absoluten Pfaden, '..', symbolischen Links oder
-# Sonderdateien zurück (nur reguläre Dateien und Verzeichnisse).
+# Rejects archives with absolute paths, '..', symbolic links or special
+# files (regular files and directories only).
 ua_zip_safe() {
     local entry
     while IFS= read -r entry; do
@@ -904,7 +904,7 @@ ua_zip_safe() {
             /*|..|../*|*/../*|*/..) return 1 ;;
         esac
     done < <(unzip -Z1 "$1" 2>/dev/null)
-    # Langformat: erstes Zeichen der Rechte ist der Typ (- Datei, d Verzeichnis).
+    # Long format: the first character of the mode is the type (- file, d directory).
     while IFS= read -r entry; do
         case "$entry" in
             -*|d*) ;;
@@ -914,7 +914,7 @@ ua_zip_safe() {
     return 0
 }
 
-# Nach dem Entpacken: nur reguläre Dateien und Verzeichnisse.
+# After extraction: regular files and directories only.
 ua_tree_plain() {
     [[ -z "$(find "$1" \( ! -type f ! -type d \) -print 2>/dev/null | head -n 1)" ]]
 }
@@ -923,15 +923,15 @@ ua_web_upgrade() {
     local name="$1" tag url zip sum expected actual payload parent stale trash
     ua_web_probe "$name"
     if (( ! UA_W_VALID )); then
-        ua_say "FEHLER: $name: ${UA_W_REASON:-ungültig}"
+        ua_say "ERROR: $name: ${UA_W_REASON:-invalid}"
         return 1
     fi
-    command -v unzip >/dev/null 2>&1 || { ua_say "FEHLER: $name: unzip fehlt"; return 1; }
+    command -v unzip >/dev/null 2>&1 || { ua_say "ERROR: $name: unzip is missing"; return 1; }
     parent="$(dirname "$UA_W_PATH")"
     ua_writable "$parent" || return 1
     ua_web_recover "$name" || return 1
     if [[ -e "$UA_W_OLD" ]] && ! ua_web_managed "$UA_W_OLD"; then
-        ua_say "FEHLER: $name: $UA_W_OLD existiert, ist aber kein verwaltetes Bündel – verweigert"
+        ua_say "ERROR: $name: $UA_W_OLD exists but is not a managed bundle – refused"
         return 1
     fi
     if [[ -n "$_UA_STAGE" && -d "$_UA_STAGE" ]]; then rm -rf "$_UA_STAGE"; fi
@@ -939,38 +939,38 @@ ua_web_upgrade() {
     for stale in "$parent"/."$(basename "$UA_W_PATH")".katana-stage.*; do
         [[ -d "$stale" ]] && rm -rf "$stale"
     done
-    ua_say "$name: Abgleich mit $UA_W_BASE"
-    ua_web_refresh "$name" || { ua_say "FEHLER: $name: Abgleich fehlgeschlagen"; return 1; }
+    ua_say "$name: fetching from $UA_W_BASE"
+    ua_web_refresh "$name" || { ua_say "ERROR: $name: fetch failed"; return 1; }
     tag="$(ua_state_get "$(ua_state_file "$name" remote)" version)"
     if [[ "$tag" == "$UA_W_VERSION" ]]; then
-        ua_say "$name: bereits aktuell ($tag)"
+        ua_say "$name: already up to date ($tag)"
         return 0
     fi
     _UA_STAGE="$(mktemp -d "$parent/.$(basename "$UA_W_PATH").katana-stage.XXXXXX")" || return 1
     zip="$_UA_STAGE/$UA_W_ASSET"; sum="$_UA_STAGE/$UA_W_ASSET.sha256"; payload="$_UA_STAGE/payload"
     url="$UA_W_BASE/download/$tag/$UA_W_ASSET"
-    ua_say "$name: lade $url"
+    ua_say "$name: downloading $url"
     if ! ua_fetch "$url" "$zip" || [[ ! -s "$zip" ]]; then
-        ua_say "FEHLER: $name: Download fehlgeschlagen"
+        ua_say "ERROR: $name: download failed"
         return 1
     fi
     if ! ua_fetch "$url.sha256" "$sum"; then
-        ua_say "FEHLER: $name: Prüfsumme $url.sha256 nicht abrufbar – unverifiziertes Bündel wird nicht installiert"
+        ua_say "ERROR: $name: cannot retrieve checksum $url.sha256 – an unverified bundle is not installed"
         return 1
     fi
     expected="$(head -n 1 "$sum" | cut -d' ' -f1 | tr 'A-F' 'a-f')"
     actual="$(ua_sha256 "$zip")"
     if [[ ! "$expected" =~ ^[0-9a-f]{64}$ || "$expected" != "$actual" ]]; then
-        ua_say "FEHLER: $name: SHA-256 stimmt nicht (erwartet ${expected:-?}, erhalten $actual)"
+        ua_say "ERROR: $name: SHA-256 mismatch (expected ${expected:-?}, got $actual)"
         return 1
     fi
     if ! unzip -tqq "$zip" >/dev/null 2>&1 || ! ua_zip_safe "$zip"; then
-        ua_say "FEHLER: $name: Archiv beschädigt oder mit unzulässigen Pfaden"
+        ua_say "ERROR: $name: archive corrupt or containing disallowed paths"
         return 1
     fi
     mkdir -p "$payload"
     if ! unzip -qq "$zip" -d "$payload" || ! ua_tree_plain "$payload" || [[ ! -f "$payload/index.html" ]]; then
-        ua_say "FEHLER: $name: Entpacken fehlgeschlagen, unzulässige Einträge oder index.html fehlt"
+        ua_say "ERROR: $name: extraction failed, disallowed entries or index.html missing"
         return 1
     fi
     if [[ ! -f "$payload/.version" ]]; then
@@ -982,28 +982,28 @@ ua_web_upgrade() {
     trash=""
     if [[ -e "$UA_W_OLD" ]]; then
         trash="$_UA_STAGE/previous-old"
-        mv "$UA_W_OLD" "$trash" || { ua_say "FEHLER: $name: $UA_W_OLD nicht verschiebbar"; return 1; }
+        mv "$UA_W_OLD" "$trash" || { ua_say "ERROR: $name: cannot move $UA_W_OLD"; return 1; }
     fi
     if ! mv "$UA_W_PATH" "$UA_W_OLD"; then
         [[ -n "$trash" ]] && mv "$trash" "$UA_W_OLD"
-        ua_say "FEHLER: $name: Austausch fehlgeschlagen, nichts verändert"
+        ua_say "ERROR: $name: swap failed, nothing changed"
         return 1
     fi
     if ! mv "$payload" "$UA_W_PATH"; then
         mv "$UA_W_OLD" "$UA_W_PATH" || true
         [[ -n "$trash" ]] && mv "$trash" "$UA_W_OLD"
-        ua_say "FEHLER: $name: Austausch fehlgeschlagen, vorheriger Stand wiederhergestellt"
+        ua_say "ERROR: $name: swap failed, previous state restored"
         return 1
     fi
     rm -rf "$_UA_STAGE"; _UA_STAGE=""
     ua_queue_restart "$name"
-    ua_say "$name: aktualisiert auf $tag (vorheriger Stand in $UA_W_OLD)"
+    ua_say "$name: updated to $tag (previous state in $UA_W_OLD)"
     return 0
 }
 
-# Ein Rückweg-Tausch schreibt vorher ein Journal (<name>.webswap). Bricht er ab,
-# stellt der nächste Lauf aus Journal und Verzeichnislage einen eindeutigen
-# Zustand her: Tausch vollenden oder zurücknehmen.
+# A rollback swap writes a journal first (<name>.webswap). If it is interrupted,
+# the next run derives an unambiguous state from the journal and the directory
+# layout: finish the swap or undo it.
 ua_web_recover() {
     local name="$1" quiet="${2:-}" journal swap bundle
     UA_W_RECOVERED=""
@@ -1012,19 +1012,19 @@ ua_web_recover() {
     swap="$(ua_state_get "$journal" swap)"
     case "$swap" in
         "$(dirname "$UA_W_PATH")/.$(basename "$UA_W_PATH").katana-swap."*) ;;
-        *) ua_say "FEHLER: $name: Journal $journal nennt einen fremden Pfad – von Hand prüfen"; return 1 ;;
+        *) ua_say "ERROR: $name: journal $journal names a foreign path – check by hand"; return 1 ;;
     esac
     bundle="$swap/bundle"
     if [[ -d "$bundle" && ! -L "$bundle" ]]; then
         if [[ -e "$UA_W_PATH" && ! -e "$UA_W_OLD" ]]; then
             mv "$bundle" "$UA_W_OLD" || return 1
             UA_W_RECOVERED="finished"
-            [[ -n "$quiet" ]] || ua_say "$name: abgebrochenen Rückweg vollendet"
+            [[ -n "$quiet" ]] || ua_say "$name: completed interrupted rollback"
         elif [[ ! -e "$UA_W_PATH" ]]; then
             mv "$bundle" "$UA_W_PATH" || return 1
-            [[ -n "$quiet" ]] || ua_say "$name: abgebrochenen Rückweg zurückgenommen"
+            [[ -n "$quiet" ]] || ua_say "$name: undid interrupted rollback"
         else
-            ua_say "FEHLER: $name: $bundle, $UA_W_PATH und $UA_W_OLD existieren – Lage uneindeutig, von Hand prüfen"
+            ua_say "ERROR: $name: $bundle, $UA_W_PATH and $UA_W_OLD all exist – ambiguous state, check by hand"
             return 1
         fi
     fi
@@ -1040,48 +1040,48 @@ ua_web_rollback() {
     ua_writable "$parent" || return 1
     ua_web_recover "$name" || return 1
     if [[ "$UA_W_RECOVERED" == "finished" ]]; then
-        # Der abgebrochene Rückweg ist jetzt vollständig – kein zweiter Tausch.
-        ua_say "$name: Rückweg abgeschlossen ($(ua_web_version_of "$UA_W_PATH"))"
+        # The interrupted rollback is now complete – no second swap.
+        ua_say "$name: rollback complete ($(ua_web_version_of "$UA_W_PATH"))"
         ua_queue_restart "$name"
         return 0
     fi
     if ! ua_web_managed "$UA_W_OLD"; then
-        ua_say "FEHLER: $name: kein vorheriger Stand ($UA_W_OLD fehlt)"
+        ua_say "ERROR: $name: no previous state ($UA_W_OLD is missing)"
         return 1
     fi
     if [[ -L "$UA_W_PATH" ]] || { [[ -e "$UA_W_PATH" ]] && ! ua_web_managed "$UA_W_PATH"; }; then
-        ua_say "FEHLER: $name: $UA_W_PATH ist kein verwaltetes Bündel – verweigert"
+        ua_say "ERROR: $name: $UA_W_PATH is not a managed bundle – refused"
         return 1
     fi
     if [[ ! -e "$UA_W_PATH" ]]; then
-        # Austausch eines Upgrades wurde zwischen den beiden Umbenennungen abgebrochen.
+        # An upgrade swap was interrupted between the two renames.
         mv "$UA_W_OLD" "$UA_W_PATH" || return 1
-        ua_say "$name: unterbrochenen Austausch zurückgenommen ($(ua_web_version_of "$UA_W_PATH"))"
+        ua_say "$name: undid interrupted swap ($(ua_web_version_of "$UA_W_PATH"))"
         ua_queue_restart "$name"
         return 0
     fi
     swap="$(mktemp -d "$parent/.$(basename "$UA_W_PATH").katana-swap.XXXXXX")" || return 1
     if ! printf 'swap=%s\n' "$swap" | ua_write_atomic "$(ua_state_file "$name" webswap)"; then
         rmdir "$swap"
-        ua_say "FEHLER: $name: Journal nicht schreibbar – nichts verändert"
+        ua_say "ERROR: $name: journal not writable – nothing changed"
         return 1
     fi
     from_v="$UA_W_VERSION"; to_v="$UA_W_ROLLBACK"
-    ua_say "$name: $from_v → $to_v (Rückweg)"
+    ua_say "$name: $from_v → $to_v (rollback)"
     mv "$UA_W_PATH" "$swap/bundle" || { ua_web_recover "$name" quiet; return 1; }
     if ! mv "$UA_W_OLD" "$UA_W_PATH"; then
         ua_web_recover "$name" quiet || true
-        ua_say "FEHLER: $name: Rückweg fehlgeschlagen, nichts verändert"
+        ua_say "ERROR: $name: rollback failed, nothing changed"
         return 1
     fi
     ua_web_recover "$name" quiet || return 1
     ua_queue_restart "$name"
-    ua_say "$name: Rückweg abgeschlossen ($to_v, der ersetzte Stand $from_v liegt in $UA_W_OLD)"
+    ua_say "$name: rollback complete ($to_v, the replaced state $from_v is in $UA_W_OLD)"
     return 0
 }
 
 # ------------------------------------------------------------------------------
-# Dispatcher je Typ
+# Dispatch by type
 # ------------------------------------------------------------------------------
 ua_type() { ua_cfg_get "$1" type; }
 
@@ -1090,7 +1090,7 @@ ua_entry_json() {
         git_repo) ua_git_json "$1" ;;
         web)      ua_web_json "$1" ;;
         *) printf '{"configured_type":%s,"is_valid":false,"warnings":[%s]}' \
-               "$(ua_json_str "$(ua_type "$1")")" "$(ua_json_str "unbekannter Typ")" ;;
+               "$(ua_json_str "$(ua_type "$1")")" "$(ua_json_str "unknown type")" ;;
     esac
 }
 
@@ -1107,70 +1107,70 @@ ua_status_json() {
     local out
     out="$(ua_status_build)"
     if (( $(printf '%s' "$out" | wc -c) > UA_MAX_JSON )); then
-        # Zu groß für den Vertrag: ohne Commit-Listen erneut (Anzahl bleibt).
+        # Too large for the contract: retry without commit lists (the count stays).
         UA_MAX_COMMITS=0
         out="$(ua_status_build)"
         if (( $(printf '%s' "$out" | wc -c) > UA_MAX_JSON )); then
-            ua_err "Statusausgabe größer als 1 MiB – zu viele Komponenten in update.conf?"
+            ua_err "status output larger than 1 MiB – too many components in update.conf?"
             return 1
         fi
     fi
     printf '%s\n' "$out"
 }
 
-# Setzt UA_SKIP_REASON, wenn die Komponente nicht aktualisierbar ist.
+# Sets UA_SKIP_REASON if the component cannot be upgraded.
 ua_valid_for_upgrade() {
     UA_SKIP_REASON=""
     case "$(ua_type "$1")" in
         git_repo)
             ua_git_probe "$1"
             (( UA_G_VALID )) && return 0
-            UA_SKIP_REASON="${UA_G_REASON:-ungültig}"
+            UA_SKIP_REASON="${UA_G_REASON:-invalid}"
             ;;
         web)
             ua_web_probe "$1"
             (( UA_W_VALID )) && return 0
-            UA_SKIP_REASON="${UA_W_REASON:-ungültig}"
+            UA_SKIP_REASON="${UA_W_REASON:-invalid}"
             ;;
-        *) UA_SKIP_REASON="unbekannter Typ" ;;
+        *) UA_SKIP_REASON="unknown type" ;;
     esac
     return 1
 }
 
-# Ein einziger systemctl-Aufruf reiht alle Neustarts ein, bevor einer davon
-# greift: ein Neustart von klipper zieht FLUXRAKER mit (PartOf) und damit
-# diesen Prozess. Deshalb ist das der letzte Schritt, ohne Warten (--no-block).
+# A single systemctl call queues all restarts before any of them takes effect:
+# restarting klipper takes FLUXRAKER down with it (PartOf), and with it this
+# process. That is why this is the last step, without waiting (--no-block).
 ua_restart_services() {
     local svcs
     [[ -n "$_UA_RESTART" ]] || return 0
     if ! command -v systemctl >/dev/null 2>&1; then
-        ua_say "HINWEIS: kein systemctl – Dienste von Hand neu starten: $_UA_RESTART"
+        ua_say "NOTE: no systemctl – restart these services by hand: $_UA_RESTART"
         return 0
     fi
     local svc first="" last=""
-    # klipper (zieht FLUXRAKER per PartOf mit) und FLUXRAKER selbst zuletzt:
-    # systemctl reiht die Aufträge nacheinander ein.
+    # klipper (takes FLUXRAKER with it via PartOf) and FLUXRAKER itself last:
+    # systemctl queues the jobs in order.
     for svc in $_UA_RESTART; do
         case "$svc" in
             klipper|klipper.service|fluxraker|fluxraker@*) last+="$svc " ;;
             *) first+="$svc " ;;
         esac
     done
-    # shellcheck disable=SC2206  # Dienstnamen sind durch Leerzeichen getrennt
+    # shellcheck disable=SC2206  # service names are space-separated
     svcs=($first $last)
-    ua_say "Dienste neu starten (ohne Warten): $_UA_RESTART"
+    ua_say "restarting services (without waiting): $_UA_RESTART"
     if systemctl --no-ask-password --no-block restart "${svcs[@]}" 2>/dev/null; then
         return 0
     fi
     if command -v sudo >/dev/null 2>&1 && sudo -n systemctl --no-block restart "${svcs[@]}" 2>/dev/null; then
         return 0
     fi
-    ua_say "FEHLER: Dienste nicht neu startbar (polkit-Regel oder sudo ohne Passwort fehlt) – von Hand: sudo systemctl restart $_UA_RESTART"
+    ua_say "ERROR: could not restart services (polkit rule or passwordless sudo missing) – by hand: sudo systemctl restart $_UA_RESTART"
     return 1
 }
 
 # ------------------------------------------------------------------------------
-# Unterbefehle
+# Subcommands
 # ------------------------------------------------------------------------------
 ua_cmd_refresh() {
     local only="$1" name rc=0
@@ -1192,7 +1192,7 @@ ua_cmd_upgrade() {
     if [[ -n "$only" ]]; then
         list="$only"
     else
-        # KATANA zuletzt: es aktualisiert die Dateien, aus denen dieser Lauf stammt.
+        # KATANA last: it updates the very files this run was started from.
         for name in $(ua_components); do
             [[ "$name" == "katana" ]] || list+="$name "
         done
@@ -1200,22 +1200,22 @@ ua_cmd_upgrade() {
     fi
     for name in $list; do
         if [[ -z "$only" ]] && ! ua_valid_for_upgrade "$name"; then
-            ua_say "$name: übersprungen ($UA_SKIP_REASON)"
+            ua_say "$name: skipped ($UA_SKIP_REASON)"
             continue
         fi
         done_any=1
         case "$(ua_type "$name")" in
             git_repo) ua_git_upgrade "$name" || rc=1 ;;
             web)      ua_web_upgrade "$name" || rc=1 ;;
-            *) ua_say "FEHLER: $name: unbekannter Typ"; rc=1 ;;
+            *) ua_say "ERROR: $name: unknown type"; rc=1 ;;
         esac
     done
-    (( done_any )) || ua_say "keine aktualisierbare Komponente gefunden"
+    (( done_any )) || ua_say "no upgradable component found"
     ua_restart_services || rc=1
     if (( rc == 0 )); then
-        ua_say "upgrade: fertig"
+        ua_say "upgrade: done"
     else
-        ua_say "upgrade: mit Fehlern beendet – Rückweg je Komponente: katanaos.sh update-api rollback -- NAME"
+        ua_say "upgrade: finished with errors – rollback per component: katanaos.sh update-api rollback -- NAME"
     fi
     return "$rc"
 }
@@ -1226,10 +1226,10 @@ ua_cmd_rollback() {
     case "$(ua_type "$name")" in
         git_repo) ua_git_rollback "$name" || rc=1 ;;
         web)      ua_web_rollback "$name" || rc=1 ;;
-        *) ua_say "FEHLER: $name: unbekannter Typ"; rc=1 ;;
+        *) ua_say "ERROR: $name: unknown type"; rc=1 ;;
     esac
     ua_restart_services || rc=1
-    if (( rc == 0 )); then ua_say "rollback: fertig"; else ua_say "rollback: fehlgeschlagen"; fi
+    if (( rc == 0 )); then ua_say "rollback: done"; else ua_say "rollback: failed"; fi
     return "$rc"
 }
 
@@ -1243,25 +1243,25 @@ ua_main() {
     case "$sub" in
         help|-h|--help) ua_usage; return 0 ;;
         contract|status|refresh|upgrade|rollback) ;;
-        *) ua_err "unbekannter Unterbefehl '$sub'"; ua_usage; return 2 ;;
+        *) ua_err "unknown subcommand '$sub'"; ua_usage; return 2 ;;
     esac
     if [[ $# -gt 0 ]]; then
         if [[ "$1" != "--" || $# -ne 2 ]]; then
-            ua_err "Aufruf: $sub [-- NAME] (der Name steht hinter --)"
+            ua_err "usage: $sub [-- NAME] (the name goes after --)"
             return 2
         fi
         name="$2"
         if ! ua_valid_name "$name"; then
-            ua_err "ungültiger Komponentenname '$name'"
+            ua_err "invalid component name '$name'"
             return 2
         fi
     fi
     case "$sub" in
         contract|status)
-            if [[ -n "$name" ]]; then ua_err "$sub nimmt keinen Namen"; return 2; fi
+            if [[ -n "$name" ]]; then ua_err "$sub takes no name"; return 2; fi
             ;;
         rollback)
-            if [[ -z "$name" ]]; then ua_err "rollback braucht einen Namen: rollback -- NAME"; return 2; fi
+            if [[ -z "$name" ]]; then ua_err "rollback needs a name: rollback -- NAME"; return 2; fi
             ;;
     esac
     if [[ "$sub" == "contract" ]]; then
@@ -1272,7 +1272,7 @@ ua_main() {
     ua_load_defaults
     ua_load_conf
     if [[ -n "$name" ]] && ! ua_known "$name"; then
-        ua_err "unbekannte Komponente '$name' (bekannt: $(ua_components))"
+        ua_err "unknown component '$name' (known: $(ua_components))"
         return 2
     fi
 
@@ -1287,8 +1287,8 @@ ua_main() {
     esac
 }
 
-# Die ganze Datei ist gelesen, bevor ua_main läuft – ein Upgrade von KATANA
-# selbst kann den laufenden Prozess deshalb nicht mitten im Text treffen.
+# The whole file is read before ua_main runs – so an upgrade of KATANA itself
+# cannot hit the running process in the middle of the script text.
 if [[ "${BASH_SOURCE[0]}" == "$0" ]]; then
     { ua_main "$@"; exit $?; }
 fi

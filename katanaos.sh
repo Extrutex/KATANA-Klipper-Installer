@@ -32,10 +32,10 @@ export MODULES_DIR="$KATANA_ROOT/modules"
 export CONFIGS_DIR="$KATANA_ROOT/configs"
 export LOG_FILE="$KATANA_ROOT/katana.log"
 
-# --- MASCHINENSCHNITTSTELLE: update-api (Vertrag fluxraker-update/1) ---
-# Steht vor dem Laden der Module und vor dem ERR-Trap: stdout darf nur die
-# Vertragsausgabe tragen (status/refresh: reines JSON). Die Logik liegt in
-# modules/system/update_api.sh; hier nur der Einstieg, den der Vertrag nennt
+# --- MACHINE INTERFACE: update-api (contract fluxraker-update/1) ---
+# Sits before module loading and before the ERR trap: stdout must carry only
+# the contract output (status/refresh: pure JSON). The logic lives in
+# modules/system/update_api.sh; this is only the entry point the contract names
 # (docs/UPDATE_API.md).
 case "${1:-}" in
     update-api|update)
@@ -43,7 +43,7 @@ case "${1:-}" in
         exec "${BASH:-bash}" "$MODULES_DIR/system/update_api.sh" "$@"
         ;;
     update-service)
-        # Unit katana-update@.service + polkit-Regel für FLUXRAKER (docs/UPDATE_SERVICE.md)
+        # Unit katana-update@.service + polkit rule for FLUXRAKER (docs/UPDATE_SERVICE.md)
         shift
         exec "${BASH:-bash}" "$MODULES_DIR/system/update_service.sh" "$@"
         ;;
@@ -112,8 +112,8 @@ show_help() {
     echo ""
     echo "  ./katanaos.sh                     Startet das interaktive Menü"
     echo "  ./katanaos.sh install [OPTIONEN]  Unbeaufsichtigte Installation"
-    echo "  ./katanaos.sh update-api <befehl> Update-Schnittstelle (contract|status|refresh|upgrade|rollback)"
-    echo "  ./katanaos.sh update-service <b>  Update-Dienst für FLUXRAKER (install|uninstall|check)"
+    echo "  ./katanaos.sh update-api <cmd>    Update interface (contract|status|refresh|upgrade|rollback)"
+    echo "  ./katanaos.sh update-service <c>  Update service for FLUXRAKER (install|uninstall|check)"
     echo "  ./katanaos.sh --version           Zeigt die Version an"
     echo "  ./katanaos.sh --help              Zeigt diese Hilfe an"
     echo ""

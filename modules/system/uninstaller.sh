@@ -32,8 +32,8 @@ function run_uninstaller() {
 }
 
 function uninstall_update_service() {
-    # Unit katana-update@.service + polkit-Regel (docs/UPDATE_SERVICE.md).
-    # Entfernt nur, was KATANA selbst angelegt hat.
+    # Unit katana-update@.service + polkit rule (docs/UPDATE_SERVICE.md).
+    # Removes only what KATANA created itself.
     local svc="$KATANA_ROOT/modules/system/update_service.sh"
     [ -f "$svc" ] || return 0
     if ! bash "$svc" uninstall --yes; then

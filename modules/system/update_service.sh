@@ -1,25 +1,25 @@
 #!/usr/bin/env bash
 # ==============================================================================
-# KATANA update-service – update-api als eigener systemd-Dienst
+# KATANA update-service – update-api as its own systemd service
 # ------------------------------------------------------------------------------
-# FLUXRAKER läuft gehärtet (ProtectHome=read-only, NoNewPrivileges) und darf
-# selbst nichts schreiben. refresh/upgrade/rollback laufen deshalb in der
-# Vorlage katana-update@.service; FLUXRAKER startet sie über eine enge
-# polkit-Regel und liest Fortschritt und Ergebnis aus dem Statusverzeichnis.
+# FLUXRAKER runs hardened (ProtectHome=read-only, NoNewPrivileges) and must not
+# write anything itself. refresh/upgrade/rollback therefore run in the template
+# unit katana-update@.service; FLUXRAKER starts them through a narrow polkit
+# rule and reads progress and result from the status directory.
 #
 #   katanaos.sh update-service install [--user NAME] [--yes] [--dry-run]
 #   katanaos.sh update-service uninstall [--yes] [--dry-run]
 #   katanaos.sh update-service check
-#   update_service.sh run INSTANZ          (nur ExecStart der Unit)
+#   update_service.sh run INSTANCE         (the unit's ExecStart only)
 #
-# Instanz: refresh | upgrade | refresh-NAME | upgrade-NAME | rollback-NAME
-# NAME wie im Vertrag fluxraker-update/1: [A-Za-z0-9][A-Za-z0-9_.-]{0,63}.
+# Instance: refresh | upgrade | refresh-NAME | upgrade-NAME | rollback-NAME
+# NAME as in the fluxraker-update/1 contract: [A-Za-z0-9][A-Za-z0-9_.-]{0,63}.
 #
-# Exit-Codes: 0 ok · 1 Schritt fehlgeschlagen · 2 Aufruf falsch · 3 --yes fehlt.
-# Bei "run" ist der Exit-Code der von update-api (bzw. 2 bei falscher Instanz).
-# Beschreibung, Statusformat und Grenzen: docs/UPDATE_SERVICE.md.
+# Exit codes: 0 ok · 1 a step failed · 2 bad invocation · 3 --yes missing.
+# For "run" the exit code is that of update-api (or 2 for a bad instance).
+# Description, status format and limits: docs/UPDATE_SERVICE.md.
 #
-# Diese Datei wird ausgeführt, nicht vom Menü-Lader eingebunden.
+# This file is executed, not sourced by the menu loader.
 # ==============================================================================
 set -euo pipefail
 
@@ -28,7 +28,7 @@ readonly US_MARKER="katana-update-service/1 – installed by"
 readonly US_UNIT_NAME="katana-update@.service"
 readonly US_RULES_NAME="50-katana-update.rules"
 readonly US_KEEP_LOGS=20
-# Höchstens so viel Protokoll je Lauf (Rest wird verworfen, der Lauf geht weiter).
+# At most this much log per run (the rest is discarded, the run continues).
 readonly US_MAX_LOG_BYTES=$((8 * 1024 * 1024))
 readonly US_INSTANCE_RE='^((refresh|upgrade)(-[A-Za-z0-9][A-Za-z0-9_.-]{0,63})?|rollback-[A-Za-z0-9][A-Za-z0-9_.-]{0,63})$'
 
@@ -36,7 +36,7 @@ US_SELF_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd -P)"
 US_KATANA_ROOT="$(cd "$US_SELF_DIR/../.." && pwd -P)"
 US_STATE_BASE="${KATANA_UPDATE_STATE_DIR:-${HOME:-/nonexistent}/.local/state/katana/update}"
 US_DIR="$US_STATE_BASE/service"
-# Nur für Tests: Präfix vor /etc (z. B. ein Temp-Verzeichnis).
+# Tests only: prefix in front of /etc (e.g. a temp directory).
 US_ROOT="${KATANA_UPDATE_SERVICE_ROOT:-}"
 US_UNIT_PATH="$US_ROOT/etc/systemd/system/$US_UNIT_NAME"
 US_RULES_PATH="$US_ROOT/etc/polkit-1/rules.d/$US_RULES_NAME"
@@ -45,27 +45,27 @@ us_say() { printf '%s\n' "$*"; }
 us_err() { printf 'update-service: %s\n' "$*" >&2; }
 us_usage() {
     cat >&2 <<'EOF'
-Aufruf: katanaos.sh update-service <unterbefehl>
+Usage: katanaos.sh update-service <subcommand>
 
   install [--user NAME] [--yes] [--dry-run]
-                 Unit katana-update@.service und polkit-Regel einrichten.
-                 NAME = Benutzer, unter dem FLUXRAKER und der Update-Dienst laufen
-                 (Vorgabe: der aufrufende Benutzer).
+                 install the unit katana-update@.service and the polkit rule.
+                 NAME = user that FLUXRAKER and the update service run as
+                 (default: the calling user).
   uninstall [--yes] [--dry-run]
-                 beides wieder entfernen (nur von KATANA angelegte Dateien)
-  check          prüfen, ob beides eingerichtet ist (Exit 0) oder nicht (Exit 1)
+                 remove both again (only files created by KATANA)
+  check          check whether both are installed (exit 0) or not (exit 1)
 
-Exit-Codes: 0 ok | 1 Schritt fehlgeschlagen | 2 Aufruf falsch | 3 --yes fehlt
+Exit codes: 0 ok | 1 a step failed | 2 bad invocation | 3 --yes missing
 EOF
 }
 
 # ------------------------------------------------------------------------------
-# Instanzname
+# Instance name
 # ------------------------------------------------------------------------------
 US_ACTION=""
 US_NAME=""
-# Zerlegt $1 in US_ACTION/US_NAME. Alles außerhalb des Musters ist ungültig –
-# auch systemd-Escapes wie "\x2d", Schrägstriche oder Leerzeichen.
+# Splits $1 into US_ACTION/US_NAME. Anything outside the pattern is invalid –
+# including systemd escapes like "\x2d", slashes or spaces.
 us_parse_instance() {
     local inst="$1"
     (( ${#inst} <= 73 )) || return 1
@@ -80,13 +80,13 @@ us_parse_instance() {
 }
 
 # ------------------------------------------------------------------------------
-# Statusverzeichnis
+# Status directory
 # ------------------------------------------------------------------------------
-# Prüft ein Verzeichnis der Kette: kein Symlink, Besitz dieser Benutzer oder
-# root, nicht für Gruppe/andere beschreibbar – außer root-eigen mit Sticky-Bit
-# (wie /tmp). So kann niemand sonst einen Teil des Pfads austauschen.
-# Numerische UID des Besitzers (bei Links: des Links selbst). stat ist zwischen
-# GNU und BSD verschieden, ls -ldn ist überall gleich; die Pfade sind unsere.
+# Checks one directory of the chain: no symlink, owned by this user or root,
+# not writable by group/others – unless root-owned with the sticky bit (like
+# /tmp). That way nobody else can swap out any part of the path.
+# Numeric UID of the owner (for links: of the link itself). stat differs between
+# GNU and BSD, ls -ldn is the same everywhere; the paths are our own.
 us_owner() {
     # shellcheck disable=SC2012
     ls -ldn "$1" | awk '{print $3}'
@@ -95,52 +95,52 @@ us_owner() {
 us_dir_safe() {
     local d="$1" owner
     if [[ -L "$d" ]]; then
-        # Nur root-eigene Links der Systempfade (macOS: /var -> private/var),
-        # nie für Status- und Zustandsverzeichnis selbst.
+        # Only root-owned links of system paths (macOS: /var -> private/var),
+        # never for the status and state directories themselves.
         if [[ "$d" != "$US_DIR" && "$d" != "$US_STATE_BASE" && "$(us_owner "$d")" == "0" ]]; then
             return 0
         fi
-        us_err "$d ist ein symbolischer Link – abgebrochen"
+        us_err "$d is a symbolic link – aborted"
         return 1
     fi
     [[ -e "$d" ]] || return 0
     if [[ ! -d "$d" ]]; then
-        us_err "$d ist kein Verzeichnis – abgebrochen"
+        us_err "$d is not a directory – aborted"
         return 1
     fi
     owner="$(us_owner "$d")"
     if [[ "$owner" != "$(id -u)" && "$owner" != "0" ]]; then
-        us_err "$d gehört einem anderen Benutzer – abgebrochen"
+        us_err "$d belongs to another user – aborted"
         return 1
     fi
     if [[ -n "$(find "$d" -maxdepth 0 \( -perm -0020 -o -perm -0002 \) 2>/dev/null)" ]]; then
         if [[ "$owner" != "0" || -z "$(find "$d" -maxdepth 0 -perm -1000 2>/dev/null)" ]]; then
-            us_err "$d ist für Gruppe/andere beschreibbar – abgebrochen"
+            us_err "$d is writable by group/others – aborted"
             return 1
         fi
     fi
 }
 
-# Legt $US_DIR (0700, eigener Besitz, kein Symlink) an. FLUXRAKER prüft dasselbe
-# beim Lesen; ein fremdes oder umgebogenes Verzeichnis wird nie benutzt.
+# Creates $US_DIR (0700, own ownership, no symlink). FLUXRAKER checks the same
+# when reading; a foreign or redirected directory is never used.
 us_prepare_dir() {
     local d
-    (umask 077 && mkdir -p "$US_DIR") || { us_err "$US_DIR nicht anlegbar"; return 1; }
-    # Die ganze Kette bis HOME (bzw. /) prüfen, nicht nur das letzte Glied.
+    (umask 077 && mkdir -p "$US_DIR") || { us_err "cannot create $US_DIR"; return 1; }
+    # Check the whole chain up to HOME (or /), not just the last element.
     d="$US_DIR"
     while [[ -n "$d" && "$d" != "/" && "$d" != "$HOME" ]]; do
         us_dir_safe "$d" || return 1
         d="${d%/*}"
     done
     if [[ ! -O "$US_DIR" ]]; then
-        us_err "$US_DIR gehört nicht diesem Benutzer – abgebrochen"
+        us_err "$US_DIR does not belong to this user – aborted"
         return 1
     fi
     chmod 0700 "$US_DIR"
 }
 
-# Schreibt stdin atomar nach $US_DIR/$1 (mktemp + rename: ein dort liegender
-# Symlink wird ersetzt, nie verfolgt).
+# Writes stdin atomically to $US_DIR/$1 (mktemp + rename: a symlink at that
+# path is replaced, never followed).
 us_write_atomic() {
     local dst="$US_DIR/$1" tmp
     tmp="$(mktemp "$US_DIR/.tmp.XXXXXX")" || return 1
@@ -171,10 +171,10 @@ us_status_json() {
         "$US_STARTED" "$3" "$US_LOG_NAME" "$$"
 }
 
-# Entfernt alte Protokolle; die neuesten US_KEEP_LOGS bleiben.
+# Removes old logs; the newest US_KEEP_LOGS are kept.
 us_prune_logs() {
     local f n=0
-    # Namen sind von uns erzeugt (run.<32 hex>.<6 Zeichen>), ohne Leerzeichen.
+    # Names are generated by us (run.<32 hex>.<6 chars>), without spaces.
     # shellcheck disable=SC2012
     ls -1t "$US_DIR" 2>/dev/null | while IFS= read -r f; do
         [[ "$f" =~ ^run\.[0-9a-f]{32}\.[A-Za-z0-9]+$ ]] || continue
@@ -186,7 +186,7 @@ us_prune_logs() {
 }
 
 # ------------------------------------------------------------------------------
-# run – ExecStart der Unit
+# run – the unit's ExecStart
 # ------------------------------------------------------------------------------
 US_INSTANCE=""
 US_INV=""
@@ -194,10 +194,10 @@ US_STARTED=0
 US_LOG_NAME=""
 _US_CHILD=""
 _US_CANCELLED=0
-_US_FINAL=0     # 1, sobald der Endstatus geschrieben ist
+_US_FINAL=0     # 1 once the final status has been written
 
-# Endet "run" unerwartet (Fehler unter set -e o. Ä.), nachdem "running"
-# geschrieben ist, bleibt kein ewiges "running" stehen.
+# If "run" ends unexpectedly (an error under set -e or similar) after "running"
+# was written, no "running" is left behind forever.
 us_on_exit() {
     local rc=$?
     if [[ -n "$US_INV" && "$_US_FINAL" != "1" ]]; then
@@ -215,16 +215,16 @@ us_on_signal() {
 
 us_run() {
     if [[ $# -ne 1 ]]; then
-        us_err "Aufruf: run INSTANZ"
+        us_err "usage: run INSTANCE"
         return 2
     fi
     US_INSTANCE="$1"
     if ! us_parse_instance "$US_INSTANCE"; then
-        us_err "ungültige Instanz '$(printf '%s' "$US_INSTANCE" | LC_ALL=C tr -cd 'A-Za-z0-9_.@\\-' | cut -c1-80)' – erlaubt: refresh|upgrade[-NAME], rollback-NAME"
+        us_err "invalid instance '$(printf '%s' "$US_INSTANCE" | LC_ALL=C tr -cd 'A-Za-z0-9_.@\\-' | cut -c1-80)' – allowed: refresh|upgrade[-NAME], rollback-NAME"
         return 2
     fi
     if [[ -z "${HOME:-}" || ! -d "$HOME" ]]; then
-        us_err "HOME fehlt – die Unit setzt es über User="
+        us_err "HOME is missing – the unit sets it through User="
         return 1
     fi
     us_prepare_dir || return 1
@@ -233,14 +233,14 @@ us_run() {
     [[ "$US_INV" =~ ^[0-9a-f]{32}$ ]] || US_INV="$(us_new_id)"
     US_STARTED="$(date +%s)"
     local log
-    log="$(umask 077 && mktemp "$US_DIR/run.$US_INV.XXXXXX")" || { us_err "Protokoll nicht anlegbar"; return 1; }
+    log="$(umask 077 && mktemp "$US_DIR/run.$US_INV.XXXXXX")" || { us_err "cannot create log"; return 1; }
     US_LOG_NAME="${log##*/}"
     us_status_json running null null false | us_write_atomic "$US_INSTANCE.json" \
-        || { us_err "Status nicht schreibbar"; return 1; }
+        || { us_err "status not writable"; return 1; }
     trap us_on_exit EXIT
-    us_say "katana-update: $US_INSTANCE gestartet (Protokoll $log)"
+    us_say "katana-update: $US_INSTANCE started (log $log)"
 
-    # Wie der Vertrag: leere Umgebung bis auf PATH/HOME/LANG, kein stdin.
+    # As in the contract: empty environment except PATH/HOME/LANG, no stdin.
     local -a envv=(PATH="${PATH:-/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin}"
                    HOME="$HOME" LANG=C.UTF-8 FLUXRAKER_UPDATE_CONTRACT=fluxraker-update/1)
     [[ -n "${KATANA_UPDATE_CONF:-}" ]] && envv+=(KATANA_UPDATE_CONF="$KATANA_UPDATE_CONF")
@@ -248,21 +248,21 @@ us_run() {
     local -a args=("$US_ACTION")
     [[ -n "$US_NAME" ]] && args+=(-- "$US_NAME")
 
-    # Das Protokoll wird genau einmal geöffnet (fd 3, eben per mktemp angelegt)
-    # und nie wieder über den Pfad; ein Begrenzer (fd 4) lässt höchstens
-    # US_MAX_LOG_BYTES durch und liest danach weiter, damit update-api nie an
-    # einer vollen Pipe hängt oder per SIGPIPE abbricht.
+    # The log is opened exactly once (fd 3, just created by mktemp) and never
+    # again through its path; a limiter (fd 4) passes at most US_MAX_LOG_BYTES
+    # and keeps reading after that, so update-api never blocks on a full pipe
+    # or dies from SIGPIPE.
     exec 3>>"$log"
     exec 4> >(LC_ALL=C awk -v max="$US_MAX_LOG_BYTES" '
         { n += length($0) + 1
           if (n <= max) { print; fflush() }
-          else if (!cut) { print "katana-update: Protokoll gekürzt (mehr als " max " Bytes)"; fflush(); cut = 1 } }' >&3)
+          else if (!cut) { print "katana-update: log truncated (more than " max " bytes)"; fflush(); cut = 1 } }' >&3)
     local limiter=$!
 
     trap us_on_signal TERM INT HUP
     if [[ "$US_ACTION" == "refresh" ]]; then
-        # refresh schreibt den Stand als JSON nach stdout; der Aufrufer liest
-        # ihn danach mit "status". Ins Protokoll gehören nur die Meldungen.
+        # refresh writes the state as JSON to stdout; the caller reads it
+        # afterwards with "status". Only the messages belong in the log.
         env -i "${envv[@]}" bash "$US_SELF_DIR/update_api.sh" "${args[@]}" \
             </dev/null >/dev/null 2>&4 &
     else
@@ -274,8 +274,8 @@ us_run() {
     while :; do
         rc=0
         wait "$_US_CHILD" || rc=$?
-        # wait kehrt bei einem gefangenen Signal mit >128 zurück, das Kind läuft
-        # dann evtl. noch – erst aufhören, wenn es wirklich beendet ist.
+        # wait returns >128 on a trapped signal while the child may still be
+        # running – only stop once it has really exited.
         if kill -0 "$_US_CHILD" 2>/dev/null; then
             continue
         fi
@@ -283,10 +283,10 @@ us_run() {
     done
     _US_CHILD=""
     trap - TERM INT HUP
-    # Begrenzer schließen und auf seine letzten Zeilen warten (bash 3.2 kann
-    # eine Prozess-Substitution nicht per wait abwarten), höchstens 10 s.
-    # Nach einem Abbruch können Enkel (ohne systemd) die Pipe noch offen halten:
-    # dann nur kurz warten und den Begrenzer beenden.
+    # Close the limiter and wait for its last lines (bash 3.2 cannot wait for
+    # a process substitution), at most 10 s. After a cancellation, grandchildren
+    # (without systemd) may still hold the pipe open: then wait only briefly
+    # and terminate the limiter.
     exec 4>&-
     local t0=$SECONDS grace=10
     (( _US_CANCELLED )) && grace=2
@@ -300,16 +300,16 @@ us_run() {
     if (( _US_CANCELLED )); then
         state="failed"
         cancelled=true
-        printf 'katana-update: abgebrochen (Dienst gestoppt)\n' >&3
+        printf 'katana-update: cancelled (service stopped)\n' >&3
     fi
     exec 3>&-
     if us_status_json "$state" "$rc" "$(date +%s)" "$cancelled" | us_write_atomic "$US_INSTANCE.json"; then
         _US_FINAL=1
     else
-        us_err "Endstatus nicht schreibbar"
+        us_err "final status not writable"
     fi
     us_prune_logs || true
-    us_say "katana-update: $US_INSTANCE beendet, Exit $rc"
+    us_say "katana-update: $US_INSTANCE finished, exit $rc"
     return "$rc"
 }
 
@@ -338,7 +338,7 @@ us_parse_opts() {
         case "$1" in
             --user)
                 if [[ "$allow_user" != "1" || $# -lt 2 ]]; then
-                    us_err "--user braucht einen Namen (nur bei install)"
+                    us_err "--user needs a name (install only)"
                     return 2
                 fi
                 US_USER="$2"
@@ -346,73 +346,73 @@ us_parse_opts() {
                 ;;
             --yes|-y) US_YES=1; shift ;;
             --dry-run) US_DRY=1; shift ;;
-            *) us_err "unbekannte Option '$1'"; us_usage; return 2 ;;
+            *) us_err "unknown option '$1'"; us_usage; return 2 ;;
         esac
     done
 }
 
-# Prüft Werkzeuge und Versionen. polkit < 0.106 kennt keine JavaScript-Regeln;
-# die alten .pkla-Dateien können nicht nach Unit-Namen unterscheiden – dann
-# lieber gar keine Regel als eine zu weite.
+# Checks tools and versions. polkit < 0.106 has no JavaScript rules; the old
+# .pkla files cannot tell units apart by name – better no rule at all than one
+# that is too broad.
 us_check_platform() {
     local v
     if ! command -v systemctl >/dev/null 2>&1; then
-        us_err "kein systemctl – der Update-Dienst braucht systemd"
+        us_err "no systemctl – the update service needs systemd"
         return 1
     fi
     v="$(systemctl --version 2>/dev/null | head -n 1 | awk '{print $2}')"
     if [[ ! "$v" =~ ^[0-9]+$ ]] || (( v < 236 )); then
-        us_err "systemd ${v:-?} ist zu alt (nötig: 236 für CollectMode und polkit-Details unit/verb)"
+        us_err "systemd ${v:-?} is too old (required: 236 for CollectMode and the polkit details unit/verb)"
         return 1
     fi
     if ! command -v pkaction >/dev/null 2>&1; then
-        us_err "polkit fehlt (pkaction nicht gefunden) – sudo apt install polkitd pkexec"
+        us_err "polkit is missing (pkaction not found) – sudo apt install polkitd pkexec"
         return 1
     fi
     v="$(pkaction --version 2>/dev/null | awk '{print $NF}')"
     local major="${v%%.*}" minor="${v#*.}"
     minor="${minor%%.*}"
     if [[ ! "$major" =~ ^[0-9]+$ ]]; then
-        us_err "polkit-Version '$v' nicht lesbar"
+        us_err "cannot read polkit version '$v'"
         return 1
     fi
     if (( major == 0 )) && [[ "$minor" =~ ^[0-9]+$ ]] && (( minor < 106 )); then
-        us_err "polkit $v kennt keine JavaScript-Regeln (nötig: 0.106 oder neuer, z. B. Debian bookworm)"
+        us_err "polkit $v does not support JavaScript rules (required: 0.106 or newer, e.g. Debian bookworm)"
         return 1
     fi
 }
 
-# Werte, die in Unit und Regel landen, müssen harmlos sein: keine Leerzeichen,
-# keine Anführungszeichen, kein % (systemd-Spezifizierer).
+# Values that end up in the unit and the rule must be harmless: no spaces,
+# no quotes, no % (systemd specifiers).
 us_check_values() {
     if [[ ! "$US_USER" =~ ^[a-z_][a-z0-9_-]{0,31}$ ]]; then
-        us_err "ungültiger Benutzername '$US_USER'"
+        us_err "invalid user name '$US_USER'"
         return 2
     fi
     if [[ "$US_USER" == "root" ]]; then
-        us_err "nicht als root: der Update-Dienst läuft als der Benutzer von FLUXRAKER"
+        us_err "not as root: the update service runs as FLUXRAKER's user"
         return 2
     fi
     if ! id -u "$US_USER" >/dev/null 2>&1; then
-        us_err "Benutzer '$US_USER' gibt es nicht"
+        us_err "user '$US_USER' does not exist"
         return 2
     fi
     US_GROUP="$(id -gn "$US_USER")"
     if [[ ! "$US_GROUP" =~ ^[a-z_][a-z0-9_-]{0,31}$ ]]; then
-        us_err "ungültiger Gruppenname '$US_GROUP'"
+        us_err "invalid group name '$US_GROUP'"
         return 2
     fi
     if [[ ! "$US_KATANA_ROOT" =~ ^/[A-Za-z0-9_./-]+$ || "$US_KATANA_ROOT" == *..* ]]; then
-        us_err "KATANA-Pfad '$US_KATANA_ROOT' enthält Zeichen, die in einer Unit nicht sicher sind"
+        us_err "KATANA path '$US_KATANA_ROOT' contains characters that are not safe in a unit"
         return 1
     fi
-    # Die Unit führt Dateien aus diesem Verzeichnis aus: niemand außer dem
-    # Besitzer darf dort schreiben.
+    # The unit executes files from this directory: nobody but the owner may
+    # write there.
     local p
     for p in "$US_KATANA_ROOT" "$US_KATANA_ROOT/modules" "$US_KATANA_ROOT/modules/system" \
              "$US_SELF_DIR/update_service.sh" "$US_SELF_DIR/update_api.sh"; do
         if [[ -n "$(find "$p" -maxdepth 0 -perm -0002 2>/dev/null)" || -n "$(find "$p" -maxdepth 0 -perm -0020 2>/dev/null)" ]]; then
-            us_err "$p ist für Gruppe/andere beschreibbar – erst korrigieren: chmod go-w $p"
+            us_err "$p is writable by group/others – fix it first: chmod go-w $p"
             return 1
         fi
     done
@@ -427,8 +427,8 @@ us_render() {
     printf '%s\n' "$out"
 }
 
-# Gehört die Datei uns? Fremde Dateien gleichen Namens werden nie ersetzt
-# oder entfernt.
+# Is the file ours? Foreign files with the same name are never replaced or
+# removed.
 us_ours() {
     [[ -f "$1" && ! -L "$1" ]] && grep -qF "$US_MARKER" "$1"
 }
@@ -439,7 +439,7 @@ us_templates() {
     US_TPL_UNIT="$US_KATANA_ROOT/configs/templates/services/katana-update@.service.template"
     US_TPL_RULES="$US_KATANA_ROOT/configs/templates/polkit/katana-update.rules.template"
     if [[ ! -f "$US_TPL_UNIT" || ! -f "$US_TPL_RULES" ]]; then
-        us_err "Vorlagen fehlen unter $US_KATANA_ROOT/configs/templates"
+        us_err "templates missing under $US_KATANA_ROOT/configs/templates"
         return 1
     fi
 }
@@ -447,18 +447,18 @@ us_templates() {
 us_install_file() {
     local content="$1" dst="$2" tmp
     if [[ -e "$dst" || -L "$dst" ]] && ! us_ours "$dst"; then
-        us_err "$dst gibt es schon und stammt nicht von KATANA – nicht überschrieben"
+        us_err "$dst already exists and was not created by KATANA – not overwritten"
         return 1
     fi
     tmp="$(mktemp "${TMPDIR:-/tmp}/katana-update-service.XXXXXX")" || return 1
     printf '%s' "$content" >"$tmp"
     if ! us_as_root mkdir -p "${dst%/*}" || ! us_as_root install -m 0644 "$tmp" "$dst"; then
         rm -f "$tmp"
-        us_err "$dst nicht schreibbar"
+        us_err "$dst not writable"
         return 1
     fi
     rm -f "$tmp"
-    us_say "geschrieben: $dst"
+    us_say "written: $dst"
 }
 
 us_install() {
@@ -472,9 +472,9 @@ us_install() {
     unit="$(us_render "$US_TPL_UNIT")" || return 1
     rules="$(us_render "$US_TPL_RULES")" || return 1
     if (( US_DRY )); then
-        us_say "Plan (nichts wird geändert):"
-        us_say "  $US_UNIT_PATH   (Unit-Vorlage, User=$US_USER)"
-        us_say "  $US_RULES_PATH   (polkit: nur $US_USER, nur start/stop von katana-update@…)"
+        us_say "Plan (nothing is changed):"
+        us_say "  $US_UNIT_PATH   (template unit, User=$US_USER)"
+        us_say "  $US_RULES_PATH   (polkit: only $US_USER, only start/stop of katana-update@…)"
         us_say "  systemctl daemon-reload"
         us_say "--- $US_UNIT_PATH"
         printf '%s\n' "$unit"
@@ -483,17 +483,17 @@ us_install() {
         return 0
     fi
     if (( ! US_YES )); then
-        us_err "richtet systemd-Unit und polkit-Regel ein – erst ansehen mit --dry-run, dann mit --yes"
+        us_err "installs a systemd unit and a polkit rule – review with --dry-run first, then run with --yes"
         return 3
     fi
     us_install_file "$unit" "$US_UNIT_PATH" || return 1
     us_install_file "$rules" "$US_RULES_PATH" || return 1
     if ! us_as_root systemctl daemon-reload; then
-        us_err "systemctl daemon-reload fehlgeschlagen"
+        us_err "systemctl daemon-reload failed"
         return 1
     fi
-    us_say "Update-Dienst eingerichtet für Benutzer $US_USER."
-    us_say "FLUXRAKER: [update_manager] mode = \"service\" (Vorgabe), siehe docs/UPDATE_SERVICE.md"
+    us_say "Update service installed for user $US_USER."
+    us_say "FLUXRAKER: [update_manager] mode = \"service\" (default), see docs/UPDATE_SERVICE.md"
 }
 
 us_active_jobs() {
@@ -507,14 +507,14 @@ us_uninstall() {
     for f in "$US_UNIT_PATH" "$US_RULES_PATH"; do
         if [[ -e "$f" || -L "$f" ]]; then
             if ! us_ours "$f"; then
-                us_err "$f stammt nicht von KATANA – bleibt"
+                us_err "$f was not created by KATANA – kept"
                 return 1
             fi
             found=1
         fi
     done
     if (( ! found )); then
-        us_say "Update-Dienst ist nicht eingerichtet – nichts zu tun."
+        us_say "Update service is not installed – nothing to do."
         return 0
     fi
     local active=""
@@ -522,55 +522,55 @@ us_uninstall() {
         active="$(us_active_jobs || true)"
     fi
     if (( US_DRY )); then
-        us_say "Plan (nichts wird geändert):"
-        [[ -e "$US_UNIT_PATH" ]] && us_say "  entfernen: $US_UNIT_PATH"
-        [[ -e "$US_RULES_PATH" ]] && us_say "  entfernen: $US_RULES_PATH"
+        us_say "Plan (nothing is changed):"
+        [[ -e "$US_UNIT_PATH" ]] && us_say "  remove: $US_UNIT_PATH"
+        [[ -e "$US_RULES_PATH" ]] && us_say "  remove: $US_RULES_PATH"
         us_say "  systemctl daemon-reload"
-        [[ -n "$active" ]] && us_say "  ABBRUCH, solange ein Lauf aktiv ist: $active"
+        [[ -n "$active" ]] && us_say "  ABORT while a run is active: $active"
         return 0
     fi
     if [[ -n "$active" ]]; then
-        us_err "ein Update-Lauf ist aktiv ($active) – erst abwarten, dann erneut"
+        us_err "an update run is active ($active) – wait for it to finish, then try again"
         return 1
     fi
     if (( ! US_YES )); then
-        us_err "entfernt systemd-Unit und polkit-Regel – erst ansehen mit --dry-run, dann mit --yes"
+        us_err "removes the systemd unit and the polkit rule – review with --dry-run first, then run with --yes"
         return 3
     fi
-    # Erst die Regel (dann kann niemand mehr starten), dann die Unit.
+    # The rule first (then nobody can start a job any more), then the unit.
     for f in "$US_RULES_PATH" "$US_UNIT_PATH"; do
         if [[ -e "$f" ]]; then
-            us_as_root rm -f "$f" || { us_err "$f nicht entfernbar"; return 1; }
-            us_say "entfernt: $f"
+            us_as_root rm -f "$f" || { us_err "cannot remove $f"; return 1; }
+            us_say "removed: $f"
         fi
     done
     if command -v systemctl >/dev/null 2>&1; then
-        us_as_root systemctl daemon-reload || { us_err "systemctl daemon-reload fehlgeschlagen"; return 1; }
+        us_as_root systemctl daemon-reload || { us_err "systemctl daemon-reload failed"; return 1; }
     fi
-    us_say "Update-Dienst entfernt. FLUXRAKER kann jetzt nur noch den Stand lesen."
+    us_say "Update service removed. FLUXRAKER can now only read the state."
 }
 
 us_check() {
     if [[ $# -gt 0 ]]; then
-        us_err "check nimmt keine Optionen"
+        us_err "check takes no options"
         return 2
     fi
     local ok=1
     if us_ours "$US_UNIT_PATH"; then
-        us_say "Unit:   $US_UNIT_PATH (von KATANA)"
+        us_say "Unit:   $US_UNIT_PATH (by KATANA)"
         if ! grep -qF "update_service.sh run %i" "$US_UNIT_PATH" \
            || ! grep -qF "$US_KATANA_ROOT/modules/system/" "$US_UNIT_PATH"; then
-            us_say "        zeigt auf ein anderes KATANA-Verzeichnis – neu einrichten: katanaos.sh update-service install --yes"
+            us_say "        points to a different KATANA directory – reinstall: katanaos.sh update-service install --yes"
             ok=0
         fi
     else
-        us_say "Unit:   fehlt ($US_UNIT_PATH)"
+        us_say "Unit:   missing ($US_UNIT_PATH)"
         ok=0
     fi
     if us_ours "$US_RULES_PATH"; then
-        us_say "polkit: $US_RULES_PATH (von KATANA)"
+        us_say "polkit: $US_RULES_PATH (by KATANA)"
     else
-        us_say "polkit: fehlt ($US_RULES_PATH)"
+        us_say "polkit: missing ($US_RULES_PATH)"
         ok=0
     fi
     us_say "Status: $US_DIR"
@@ -590,12 +590,12 @@ us_main() {
         uninstall) us_uninstall "$@" ;;
         check)     us_check "$@" ;;
         help|-h|--help) us_usage; return 0 ;;
-        *) us_err "unbekannter Unterbefehl '$sub'"; us_usage; return 2 ;;
+        *) us_err "unknown subcommand '$sub'"; us_usage; return 2 ;;
     esac
 }
 
-# Die ganze Datei ist gelesen, bevor us_main läuft – ein Upgrade von KATANA
-# selbst (mitten in "run") kann den laufenden Prozess nicht im Text treffen.
+# The whole file is read before us_main runs – so an upgrade of KATANA itself
+# (in the middle of "run") cannot hit the running process in the script text.
 if [[ "${BASH_SOURCE[0]}" == "$0" ]]; then
     { us_main "$@"; exit $?; }
 fi

@@ -1,9 +1,9 @@
-# update-api – Update-Schnittstelle nach `fluxraker-update/1`
+# update-api – update interface for `fluxraker-update/1`
 
-KATANA ist die Quelle der Wahrheit für Updates auf dem Druckerrechner. FLUXRAKER
-(oder jedes andere Programm) ruft dafür `katanaos.sh update-api …` auf und reicht
-die Antworten in Moonrakers Form (`machine.update.*`) weiter. Der Vertrag selbst
-steht im FLUXRAKER-Repository unter `docs/update-contract.md`.
+KATANA is the source of truth for updates on the printer host. FLUXRAKER (or any
+other program) calls `katanaos.sh update-api …` for this and passes the answers on
+in Moonraker's shape (`machine.update.*`). The contract itself lives in the
+FLUXRAKER repository under `docs/update-contract.md`.
 
 ```toml
 # fluxraker.toml
@@ -12,106 +12,105 @@ command = "/home/pi/KATANA/katanaos.sh"
 args = ["update-api"]
 ```
 
-## Aufrufe
+## Invocations
 
-| Aufruf | stdout | Exit-Code |
+| Invocation | stdout | Exit code |
 |---|---|---|
-| `update-api contract` | erste Zeile genau `fluxraker-update/1` | 0 |
-| `update-api status` | JSON `{"version_info": {…}}`, ohne Netzabruf, nur lesend | 0 |
-| `update-api refresh [-- NAME]` | wie `status`, nach `git fetch` bzw. Abfrage der neuesten Release | 0, 1 wenn ein Abgleich scheitert |
-| `update-api upgrade [-- NAME]` | Fortschritt zeilenweise; ohne NAME alle gültigen Komponenten | 0 = ok |
-| `update-api rollback -- NAME` | Fortschritt zeilenweise; Stand vor dem letzten `upgrade` | 0 = ok |
+| `update-api contract` | first line exactly `fluxraker-update/1` | 0 |
+| `update-api status` | JSON `{"version_info": {…}}`, no network access, read-only | 0 |
+| `update-api refresh [-- NAME]` | like `status`, after `git fetch` or a lookup of the latest release | 0, 1 if a sync fails |
+| `update-api upgrade [-- NAME]` | progress line by line; without NAME all valid components | 0 = ok |
+| `update-api rollback -- NAME` | progress line by line; state before the last `upgrade` | 0 = ok |
 
-Exit-Codes: `0` ok · `1` Schritt fehlgeschlagen oder ein anderer Lauf ist aktiv ·
-`2` Aufruf falsch (unbekannter Unterbefehl, Name ohne `--`, unzulässiger oder
-unbekannter Name, `rollback` ohne Name). Ein Name besteht nur aus
-`[A-Za-z0-9_.-]`, beginnt alphanumerisch und hat höchstens 64 Zeichen.
-Meldungen für Menschen gehen nach stderr; `katanaos.sh update` ist ein Alias.
+Exit codes: `0` ok · `1` a step failed or another run is active ·
+`2` bad invocation (unknown subcommand, name without `--`, disallowed or
+unknown name, `rollback` without a name). A name consists only of
+`[A-Za-z0-9_.-]`, starts with an alphanumeric character and has at most 64 characters.
+Messages for humans go to stderr; `katanaos.sh update` is an alias.
 
-`refresh`, `upgrade` und `rollback` nehmen eine Sperre: den symbolischen Link
-`~/.local/state/katana/update/lock`, dessen Ziel die PID ist (`ln -s` legt beides
-atomar an). Eine Sperre, deren Prozess nicht mehr lebt (z. B. nach SIGKILL durch
-ein Zeitlimit), wird beim nächsten Lauf unter einem zweiten Mutex `lock.reclaim`
-entfernt – nur wenn sie noch dieselbe tote PID trägt. Ein toter Aufräum-Mutex
-wird nach einer Minute entfernt. Aufgeräumt wird nur die eigene Sperre.
+`refresh`, `upgrade` and `rollback` take a lock: the symbolic link
+`~/.local/state/katana/update/lock`, whose target is the PID (`ln -s` creates both
+atomically). A lock whose process is no longer alive (e.g. after SIGKILL from a
+timeout) is removed by the next run while holding a second mutex `lock.reclaim` –
+only if it still carries the same dead PID. A dead reclaim mutex is removed after
+one minute. A run only ever cleans up its own lock.
 
-## Komponenten
+## Components
 
-Ohne Konfiguration meldet `status` jede dieser Komponenten, deren Verzeichnis existiert:
+Without configuration, `status` reports each of these components whose directory exists:
 
-| Name | Typ | Ort | nach Wechsel |
+| Name | Type | Location | after a change |
 |---|---|---|---|
-| `klipper` | `git_repo` | `~/klipper` (auch Symlink auf `kalico_repo`/`ratos_repo`; Feld `engine`) | `pip install -r scripts/klippy-requirements.txt` in `~/klippy-env`, wenn die Datei sich geändert hat; Dienst `klipper` |
-| `fluxraker` | `git_repo` | `~/FLUXRAKER` | Upgrade gesperrt, bis `build` gesetzt ist (siehe unten) |
-| `horizon` | `web` | `~/horizon` (+ `~/horizon.old`) | – (nginx liefert das Verzeichnis direkt aus) |
-| `katana` | `git_repo` | das Repository, aus dem `katanaos.sh` läuft | – |
+| `klipper` | `git_repo` | `~/klipper` (also a symlink to `kalico_repo`/`ratos_repo`; field `engine`) | `pip install -r scripts/klippy-requirements.txt` in `~/klippy-env` if the file changed; service `klipper` |
+| `fluxraker` | `git_repo` | `~/FLUXRAKER` | upgrade blocked until `build` is set (see below) |
+| `horizon` | `web` | `~/horizon` (+ `~/horizon.old`) | – (nginx serves the directory directly) |
+| `katana` | `git_repo` | the repository `katanaos.sh` runs from | – |
 
-`upgrade` ohne Namen arbeitet in dieser Reihenfolge, KATANA immer zuletzt.
-Ungültige Komponenten (kein Repository, kein Upstream, kein Bauschritt) werden mit
-Grund übersprungen; lokale Änderungen oder fehlender Fast-Forward sind dagegen ein
-Fehler (Exit 1).
+`upgrade` without a name works in this order, KATANA always last.
+Invalid components (no repository, no upstream, no build step) are skipped with a
+reason; local changes or a missing fast-forward, on the other hand, are an
+error (exit 1).
 
 ### git_repo
 
-- **status** liest nur (`git --no-optional-locks`), funktioniert auch auf
-  schreibgeschützten Repositories. Felder wie Moonraker: `version`,
+- **status** only reads (`git --no-optional-locks`) and also works on
+  read-only repositories. Fields as in Moonraker: `version`,
   `remote_version`, `rollback_version`, `current_hash`, `remote_hash`,
-  `commits_behind_count`, `commits_behind` (höchstens 30), `is_valid`, `is_dirty`,
+  `commits_behind_count`, `commits_behind` (at most 30), `is_valid`, `is_dirty`,
   `corrupt`, `detached`, `branch`, `remote_alias`, `owner`, `repo_name`,
-  `remote_url` (Zugangsdaten entfernt), `warnings`, `anomalies`.
-- **upgrade**: verweigert bei lokalen Änderungen an versionierten Dateien und bei
-  lokalen Commits ohne Fast-Forward. Sichert vor jeder Änderung den Rückweg
-  (`~/.local/state/katana/update/<name>.rollback` und `refs/katana/rollback` im
-  Repository), dann `git fetch` und `git merge --ff-only`. Scheitert danach ein
-  Folgeschritt (pip, `build`), wird der vorherige Commit automatisch wiederhergestellt
-  und neu gebaut; Exit 1.
-- **rollback**: `git reset --keep` auf den gesicherten Commit, danach dieselben
-  Folgeschritte (gerechnet gegen den Stand des letzten Upgrades), danach Phase
-  `rolled_back`. „Bereits erledigt“ gilt nur bei dieser Phase und sauberem
-  Arbeitsbaum, nicht schon, wenn HEAD stimmt.
-- **abgebrochener Lauf** (Phase `started` oder `rolling_back`, z. B. Zeitlimit von
-  FLUXRAKER) und automatischer Rückweg nach gescheitertem Folgeschritt: vor jedem
-  harten Zurücksetzen wird gesichert, was es überschreiben würde, in
-  `~/.local/state/katana/update/<name>.offen-<zeit>/` (`staged.patch`,
-  `worktree.patch`, `untracked/` für unversionierte Dateien an Pfaden, die der
-  Zielstand versioniert). Danach laufen alle Folgeschritte erneut. Eine
-  zurückgebliebene `index.lock` wird nur beiseitegelegt (nie gelöscht) und nur,
-  wenn sie älter als zwei Minuten ist und kein git-Prozess läuft (`pgrep`; ohne
-  `pgrep` wird verweigert).
-- Ein erneuter `rollback` auf einem bereits erledigten Rückweg stößt den
-  Dienst-Neustart noch einmal an (holt einen abgebrochenen Neustart nach).
+  `remote_url` (credentials stripped), `warnings`, `anomalies`.
+- **upgrade**: refuses on local changes to tracked files and on local commits
+  without a fast-forward. Saves the rollback point before any change
+  (`~/.local/state/katana/update/<name>.rollback` and `refs/katana/rollback` in the
+  repository), then `git fetch` and `git merge --ff-only`. If a follow-up step
+  (pip, `build`) fails afterwards, the previous commit is restored automatically
+  and rebuilt; exit 1.
+- **rollback**: `git reset --keep` to the saved commit, then the same
+  follow-up steps (computed against the state of the last upgrade), then phase
+  `rolled_back`. "Already done" only applies in this phase with a clean
+  working tree, not merely when HEAD matches.
+- **interrupted run** (phase `started` or `rolling_back`, e.g. a FLUXRAKER
+  timeout) and the automatic rollback after a failed follow-up step: before every
+  hard reset, whatever it would overwrite is saved to
+  `~/.local/state/katana/update/<name>.preserved-<time>/` (`staged.patch`,
+  `worktree.patch`, `untracked/` for untracked files at paths that the
+  target state tracks). All follow-up steps then run again. A leftover
+  `index.lock` is only moved aside (never deleted), and only if it is older than
+  two minutes and no git process is running (`pgrep`; without `pgrep` the run
+  refuses).
+- Running `rollback` again on a rollback that is already done triggers the
+  service restart once more (catches up on an interrupted restart).
 
-### web (HORIZON-Bündel)
+### web (HORIZON bundle)
 
-Gleiches Layout wie `scripts/install.sh` von HORIZON: aktives Bündel in `DIR`,
-vorheriges in `DIR.old`, Version in `DIR/.version`.
+Same layout as HORIZON's `scripts/install.sh`: active bundle in `DIR`,
+previous one in `DIR.old`, version in `DIR/.version`.
 
-- **refresh** ermittelt die neueste Release über die Weiterleitung von
-  `<releases>/latest` (nur https). Für einen lokalen Spiegel ist `releases =
-  file:///pfad` erlaubt; dann steht der Tag in `<pfad>/LATEST`.
-- **upgrade** lädt `<releases>/download/<tag>/<asset>` und `<asset>.sha256`, prüft
-  SHA-256, `unzip -t` und die Einträge (keine absoluten Pfade, kein `..`, nur
-  reguläre Dateien und Verzeichnisse – keine symbolischen Links), entpackt neben
-  `DIR`, prüft den entpackten Baum erneut und tauscht mit zwei Umbenennungen.
-  Ohne passende Prüfsumme wird nichts installiert.
-- **rollback** tauscht `DIR` und `DIR.old` über ein exklusives Temp-Verzeichnis
-  und ein Journal (`<name>.webswap`); ein abgebrochener Tausch wird beim nächsten
-  `rollback`/`upgrade` vollendet oder zurückgenommen; ein vollendeter Rückweg gilt
-  als erledigt (kein zweiter Tausch). Nach einem zwischen den
-  Umbenennungen abgebrochenen Upgrade stellt er `DIR` aus `DIR.old` her. Ersetzt oder entfernt
-  wird nur ein Verzeichnis, das als Bündel erkennbar ist (`.horizon-install` oder
-  `index.html` + `.version`), nie ein Symlink.
+- **refresh** determines the latest release from the redirect of
+  `<releases>/latest` (https only). For a local mirror, `releases =
+  file:///path` is allowed; the tag is then read from `<path>/LATEST`.
+- **upgrade** downloads `<releases>/download/<tag>/<asset>` and `<asset>.sha256`,
+  checks SHA-256, `unzip -t` and the entries (no absolute paths, no `..`, only
+  regular files and directories – no symbolic links), extracts next to
+  `DIR`, checks the extracted tree again and swaps with two renames.
+  Without a matching checksum nothing is installed.
+- **rollback** swaps `DIR` and `DIR.old` through an exclusive temp directory
+  and a journal (`<name>.webswap`); an interrupted swap is finished or undone on
+  the next `rollback`/`upgrade`; a completed rollback counts as done (no second
+  swap). After an upgrade interrupted between the two renames, it restores `DIR`
+  from `DIR.old`. Only a directory recognisable as a bundle (`.horizon-install`
+  or `index.html` + `.version`) is ever replaced or removed, never a symlink.
 
-## Konfiguration `~/.config/katana/update.conf`
+## Configuration `~/.config/katana/update.conf`
 
-INI-artig, wird nur gelesen, nie ausgeführt. Ein Abschnitt ergänzt oder
-überschreibt die Standardwerte gleichnamiger Komponenten; neue Abschnitte fügen
-Komponenten hinzu (sie werden immer gemeldet, auch wenn das Verzeichnis fehlt).
+INI-style, only read, never executed. A section extends or overrides the
+defaults of the component with the same name; new sections add components
+(they are always reported, even if the directory is missing).
 
 ```ini
 [fluxraker]
 path = ~/FLUXRAKER
-# läuft im Repository nach jedem Wechsel (auch beim Rückweg), über bash -c
+# runs in the repository after every change (including rollback), via bash -c
 build = cargo build --release --locked && sudo -n install -m 0755 target/release/fluxraker /usr/local/bin/fluxraker
 service = fluxraker@pi
 
@@ -127,45 +126,46 @@ service = crowsnest
 enabled = no
 ```
 
-Schlüssel: `type` (`git_repo` | `web`), `path`, `service` (Dienste, durch
-Leerzeichen getrennt), `venv` und `requirements` (git_repo), `build`,
-`needs_build` (`yes` sperrt das Upgrade ohne `build`), `releases` und `asset`
-(web), `enabled` (`no` blendet aus). Für Tests: `KATANA_UPDATE_CONF`,
+Keys: `type` (`git_repo` | `web`), `path`, `service` (services, separated by
+spaces), `venv` and `requirements` (git_repo), `build`, `needs_build` (`yes`
+blocks the upgrade without `build`), `releases` and `asset` (web), `enabled`
+(`no` hides the component). For tests: `KATANA_UPDATE_CONF`,
 `KATANA_UPDATE_STATE_DIR`.
 
-## Dienste neu starten
+## Restarting services
 
-Nach allen Komponenten, als letzter Schritt, alle Dienste in **einem** Aufruf und
-ohne Warten: `systemctl --no-ask-password --no-block restart <dienste…>` (polkit),
-sonst `sudo -n systemctl --no-block restart <dienste…>`. `klipper` und
-`fluxraker*` stehen am Ende der Liste, weil systemctl die Aufträge nacheinander
-einreiht. Klappt beides nicht: Exit 1 mit
-dem Befehl für die Hand. Ohne `systemctl` (kein systemd) nur ein Hinweis.
+After all components, as the last step, all services in **one** call and
+without waiting: `systemctl --no-ask-password --no-block restart <services…>` (polkit),
+otherwise `sudo -n systemctl --no-block restart <services…>`. `klipper` and
+`fluxraker*` go to the end of the list because systemctl queues the jobs in
+order. If neither works: exit 1 with the command to run by hand. Without
+`systemctl` (no systemd) only a note.
 
-Warum ohne Warten: `fluxraker@.service` hat `PartOf=klipper.service`. Ein Neustart
-von Klipper startet FLUXRAKER neu. Im Update-Dienst (`katana-update@…`) läuft dieser
-Prozess in einer eigenen Gruppe und überlebt das; als Kindprozess von FLUXRAKER
-(Entwicklung) würde er mit beendet. Alles andere ist deshalb vorher erledigt.
+Why without waiting: `fluxraker@.service` has `PartOf=klipper.service`. Restarting
+Klipper restarts FLUXRAKER. In the update service (`katana-update@…`) this process
+runs in its own group and survives that; as a child process of FLUXRAKER
+(development) it would be terminated along with it. That is why everything else is
+done before.
 
-## Grenzen (Stand dieses Branches)
+## Limits (state of this branch)
 
-- **FLUXRAKERs Dienst-Härtung** (`ProtectHome=read-only`, `ProtectSystem=strict`,
-  `NoNewPrivileges=true`) bleibt. Als Kindprozess von FLUXRAKER kann update-api nur
-  `status`; `refresh`, `upgrade` und `rollback` laufen deshalb im eigenen Dienst
+- **FLUXRAKER's service hardening** (`ProtectHome=read-only`, `ProtectSystem=strict`,
+  `NoNewPrivileges=true`) stays. As a child process of FLUXRAKER, update-api can only
+  do `status`; `refresh`, `upgrade` and `rollback` therefore run in their own service
   `katana-update@.service` (`katanaos.sh update-service install`, docs/UPDATE_SERVICE.md).
-  Von Hand im Terminal funktioniert alles wie bisher.
-- **MCU-Firmware** wird nach einem Klipper-Update nicht gebaut oder geflasht
-  (destruktiv, bleibt im Menü „Forge“). Meldet Klipper danach eine
-  Versionsabweichung, muss die Firmware dort neu gebaut werden.
-- **FLUXRAKER** wird als Binary installiert (`/usr/local/bin/fluxraker`, cross-gebaut).
-  Ohne `build` meldet update-api den Quelltextstand, aktualisiert ihn aber nicht.
-- `pip install -r` braucht Netz; ein Fehler dort führt zum automatischen Rückweg.
-- `status` bleibt unter 1 MiB: Betreff höchstens 200, Autor 100 Zeichen, höchstens
-  30 Commits je Komponente; wäre es trotzdem größer, entfallen die Commit-Listen
-  (die Anzahl bleibt); bleibt sie zu groß, Exit 1. Ungültiges UTF-8 aus Commit-Texten wird durchgereicht;
-  FLUXRAKER liest es verlustbehaftet (`from_utf8_lossy`); streng genommen ist die
-  Ausgabe dann kein gültiges UTF-8-JSON.
-- Die Neustarts sind nicht atomar eingereiht: endet FLUXRAKER mitten im
-  systemctl-Aufruf, fehlen spätere Neustarts; ein erneuter `rollback` bzw. ein
-  Neustart von Hand holt sie nach. Ein unabhängiger Auftrag (`systemd-run`)
-  bräuchte Rechte, die der Aufrufer nicht hat.
+  By hand in a terminal everything works as before.
+- **MCU firmware** is not built or flashed after a Klipper update
+  (destructive, stays in the "Forge" menu). If Klipper then reports a version
+  mismatch, the firmware has to be rebuilt there.
+- **FLUXRAKER** is installed as a binary (`/usr/local/bin/fluxraker`, cross-built).
+  Without `build`, update-api reports the source state but does not update it.
+- `pip install -r` needs network access; a failure there triggers the automatic rollback.
+- `status` stays below 1 MiB: subject at most 200, author 100 characters, at most
+  30 commits per component; should it still be larger, the commit lists are dropped
+  (the count stays); if it is still too large, exit 1. Invalid UTF-8 from commit
+  texts is passed through; FLUXRAKER reads it lossily (`from_utf8_lossy`); strictly
+  speaking the output is then not valid UTF-8 JSON.
+- The restarts are not queued atomically: if FLUXRAKER ends in the middle of the
+  systemctl call, later restarts are missing; running `rollback` again or a
+  restart by hand catches up on them. An independent job (`systemd-run`) would
+  need privileges the caller does not have.
