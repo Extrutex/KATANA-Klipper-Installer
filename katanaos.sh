@@ -42,6 +42,11 @@ case "${1:-}" in
         shift
         exec "${BASH:-bash}" "$MODULES_DIR/system/update_api.sh" "$@"
         ;;
+    update-service)
+        # Unit katana-update@.service + polkit-Regel für FLUXRAKER (docs/UPDATE_SERVICE.md)
+        shift
+        exec "${BASH:-bash}" "$MODULES_DIR/system/update_service.sh" "$@"
+        ;;
 esac
 
 # --- HATCH RESOLUTION (Firmware/Board-Authority — see hatch/README once extracted) ---
@@ -108,6 +113,7 @@ show_help() {
     echo "  ./katanaos.sh                     Startet das interaktive Menü"
     echo "  ./katanaos.sh install [OPTIONEN]  Unbeaufsichtigte Installation"
     echo "  ./katanaos.sh update-api <befehl> Update-Schnittstelle (contract|status|refresh|upgrade|rollback)"
+    echo "  ./katanaos.sh update-service <b>  Update-Dienst für FLUXRAKER (install|uninstall|check)"
     echo "  ./katanaos.sh --version           Zeigt die Version an"
     echo "  ./katanaos.sh --help              Zeigt diese Hilfe an"
     echo ""

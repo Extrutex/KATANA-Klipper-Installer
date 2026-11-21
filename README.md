@@ -171,6 +171,12 @@ and run updates for Klipper/Kalico, FLUXRAKER, HORIZON and KATANA itself.
 Exit codes: `0` ok · `1` a step failed or another run is active · `2` bad
 invocation. Details, configuration and limits: `docs/UPDATE_API.md`.
 
+FLUXRAKER stays sandboxed (`ProtectHome=read-only`, `NoNewPrivileges`), so the
+writing actions run as their own unit: `./katanaos.sh update-service install --yes`
+installs `katana-update@.service` and a polkit rule that lets exactly the
+FLUXRAKER user start/stop exactly these instances (`--dry-run` shows both files
+first; `uninstall`, `check`). Details: `docs/UPDATE_SERVICE.md`.
+
 ## 🚀 First Time Setup
 
 Follow this order for a clean installation:

@@ -24,6 +24,8 @@ jobs:
         run: bash tests/test_modules.sh
       - name: update-api contract tests (fluxraker-update/1, local fixtures only)
         run: bash tests/test_update_api.sh
+      - name: update-service tests (unit, polkit rule, runner; fakes only)
+        run: bash tests/test_update_service.sh
 
   shellcheck:
     name: shellcheck (error severity)

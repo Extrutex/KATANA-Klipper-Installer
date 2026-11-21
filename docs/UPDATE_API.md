@@ -143,18 +143,17 @@ einreiht. Klappt beides nicht: Exit 1 mit
 dem Befehl für die Hand. Ohne `systemctl` (kein systemd) nur ein Hinweis.
 
 Warum ohne Warten: `fluxraker@.service` hat `PartOf=klipper.service`. Ein Neustart
-von Klipper startet FLUXRAKER neu und beendet damit auch diesen Prozess, der in
-FLUXRAKERs Dienstgruppe läuft. Alles andere ist deshalb vorher erledigt.
+von Klipper startet FLUXRAKER neu. Im Update-Dienst (`katana-update@…`) läuft dieser
+Prozess in einer eigenen Gruppe und überlebt das; als Kindprozess von FLUXRAKER
+(Entwicklung) würde er mit beendet. Alles andere ist deshalb vorher erledigt.
 
 ## Grenzen (Stand dieses Branches)
 
-- **FLUXRAKERs Dienst-Härtung verhindert Schreibzugriffe.** `fluxraker@.service`
-  setzt `ProtectHome=read-only`, `ProtectSystem=strict` und `NoNewPrivileges=true`.
-  Als Kindprozess von FLUXRAKER kann update-api dann nur `status` – `refresh`,
-  `upgrade` und `rollback` scheitern mit „nicht beschreibbar“, `sudo` ist gesperrt.
-  Das muss auf FLUXRAKER-Seite gelöst werden (z. B. `ReadWritePaths` für die
-  Komponenten und `~/.local/state/katana` plus polkit-Regel für die Neustarts,
-  oder ein eigener Update-Dienst). Von Hand im Terminal funktioniert alles.
+- **FLUXRAKERs Dienst-Härtung** (`ProtectHome=read-only`, `ProtectSystem=strict`,
+  `NoNewPrivileges=true`) bleibt. Als Kindprozess von FLUXRAKER kann update-api nur
+  `status`; `refresh`, `upgrade` und `rollback` laufen deshalb im eigenen Dienst
+  `katana-update@.service` (`katanaos.sh update-service install`, docs/UPDATE_SERVICE.md).
+  Von Hand im Terminal funktioniert alles wie bisher.
 - **MCU-Firmware** wird nach einem Klipper-Update nicht gebaut oder geflasht
   (destruktiv, bleibt im Menü „Forge“). Meldet Klipper danach eine
   Versionsabweichung, muss die Firmware dort neu gebaut werden.

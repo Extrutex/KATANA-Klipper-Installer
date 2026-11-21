@@ -31,6 +31,17 @@ function run_uninstaller() {
     done
 }
 
+function uninstall_update_service() {
+    # Unit katana-update@.service + polkit-Regel (docs/UPDATE_SERVICE.md).
+    # Entfernt nur, was KATANA selbst angelegt hat.
+    local svc="$KATANA_ROOT/modules/system/update_service.sh"
+    [ -f "$svc" ] || return 0
+    if ! bash "$svc" uninstall --yes; then
+        log_warn "Update service not removed – check: bash $svc check"
+        return 1
+    fi
+}
+
 function full_uninstall() {
     log_warn "This will remove EVERYTHING. Are you sure?"
     echo "  Type 'YES' to confirm: "
@@ -41,6 +52,12 @@ function full_uninstall() {
         return
     fi
     
+    # First, and abort on failure: an update job may be running right now.
+    if ! uninstall_update_service; then
+        log_error "Update service still installed (job running?) – nothing removed."
+        return 1
+    fi
+
     log_info "Stopping all services..."
     sudo systemctl stop klipper moonraker 2>/dev/null
     
@@ -135,6 +152,12 @@ function remove_katana_files() {
     if [ "$KATANA_ROOT" == "$HOME" ] || [ -z "$KATANA_ROOT" ]; then
          log_error "Safety Stop: KATANA_ROOT is set to HOME or empty. Aborting deletion."
          return
+    fi
+
+    # The unit would otherwise point at files that no longer exist.
+    if ! uninstall_update_service; then
+        log_error "Update service still installed – KATANA files kept."
+        return
     fi
 
     rm -rf "$KATANA_ROOT"
