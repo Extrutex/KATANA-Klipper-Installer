@@ -32,6 +32,18 @@ export MODULES_DIR="$KATANA_ROOT/modules"
 export CONFIGS_DIR="$KATANA_ROOT/configs"
 export LOG_FILE="$KATANA_ROOT/katana.log"
 
+# --- MASCHINENSCHNITTSTELLE: update-api (Vertrag fluxraker-update/1) ---
+# Steht vor dem Laden der Module und vor dem ERR-Trap: stdout darf nur die
+# Vertragsausgabe tragen (status/refresh: reines JSON). Die Logik liegt in
+# modules/system/update_api.sh; hier nur der Einstieg, den der Vertrag nennt
+# (docs/UPDATE_API.md).
+case "${1:-}" in
+    update-api|update)
+        shift
+        exec "${BASH:-bash}" "$MODULES_DIR/system/update_api.sh" "$@"
+        ;;
+esac
+
 # --- HATCH RESOLUTION (Firmware/Board-Authority — see hatch/README once extracted) ---
 # HATCH resolution order:
 #   1. Embedded hatch/ (present in this repo, preferred when hatch/hatch.sh exists)
@@ -95,6 +107,7 @@ show_help() {
     echo ""
     echo "  ./katanaos.sh                     Startet das interaktive Menü"
     echo "  ./katanaos.sh install [OPTIONEN]  Unbeaufsichtigte Installation"
+    echo "  ./katanaos.sh update-api <befehl> Update-Schnittstelle (contract|status|refresh|upgrade|rollback)"
     echo "  ./katanaos.sh --version           Zeigt die Version an"
     echo "  ./katanaos.sh --help              Zeigt diese Hilfe an"
     echo ""

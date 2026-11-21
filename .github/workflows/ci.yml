@@ -22,6 +22,8 @@ jobs:
         run: pytest -q
       - name: Module integrity harness
         run: bash tests/test_modules.sh
+      - name: update-api contract tests (fluxraker-update/1, local fixtures only)
+        run: bash tests/test_update_api.sh
 
   shellcheck:
     name: shellcheck (error severity)
