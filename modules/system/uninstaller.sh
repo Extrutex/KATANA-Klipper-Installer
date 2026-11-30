@@ -21,7 +21,7 @@ _KATANA_UNINSTALL_CONFIRMED=0
 _uninstall_gate() {
     local what="$1"
     [[ "${_KATANA_UNINSTALL_CONFIRMED:-0}" == "1" ]] && return 0
-    katana_confirm_destructive "  ${what} wirklich entfernen? [y/N]: " uninstall
+    katana_confirm_destructive "  Really remove ${what}? [y/N]: " uninstall
 }
 
 function run_uninstaller() {
@@ -101,7 +101,7 @@ function full_uninstall() {
 
 function uninstall_klipper() {
     # Deletes printer_data, i.e. every printer configuration on this host.
-    _uninstall_gate "Klipper, klippy-env und printer_data" || return 1
+    _uninstall_gate "Klipper, klippy-env and printer_data" || return 1
     log_info "Uninstalling Klipper..."
 
     # Stop and disable service
@@ -138,40 +138,35 @@ function uninstall_moonraker() {
 }
 
 function uninstall_webui() {
-    _uninstall_gate "Mainsail/Fluidd/HORIZON und die Nginx-Vhosts" || return 1
+    _uninstall_gate "Mainsail/Fluidd/HORIZON and their nginx vhosts" || return 1
     log_info "Uninstalling WebUI..."
-    
-    # Stop Nginx
+    local rc=0 ui
+
+    # Stop Nginx (best effort: it may not be installed at all)
     sudo systemctl stop nginx 2>/dev/null
-    
-    # Remove Mainsail
-    rm -rf "$HOME/mainsail"
-    
-    # Remove Fluidd
-    rm -rf "$HOME/fluidd"
-    
-    # Remove HORIZON
-    rm -rf "$HOME/horizon"
-    
-    # Remove Nginx config
-    sudo rm -f /etc/nginx/sites-enabled/katana
-    sudo rm -f /etc/nginx/sites-enabled/mainsail
-    sudo rm -f /etc/nginx/sites-enabled/fluidd
-    sudo rm -f /etc/nginx/sites-enabled/horizon
-    sudo rm -f /etc/nginx/sites-available/katana
-    sudo rm -f /etc/nginx/sites-available/mainsail
-    sudo rm -f /etc/nginx/sites-available/fluidd
-    sudo rm -f /etc/nginx/sites-available/horizon
-    
-    sudo systemctl restart nginx 2>/dev/null
-    
+
+    # Files and vhosts, via the web UI module: HORIZON is only removed when it
+    # is a managed bundle, never a developer checkout at ~/horizon.
+    for ui in mainsail fluidd horizon; do
+        katana_uninstall_web_ui "$ui" || rc=1
+    done
+    # Legacy vhost of KATANA < 2.6
+    katana_remove_nginx_site katana || rc=1
+
+    katana_restart_nginx || rc=1
+
+    if [ "$rc" -ne 0 ]; then
+        log_error "WebUI uninstall incomplete – see the messages above."
+        katana_pause "  Press Enter..."
+        return 1
+    fi
     log_success "WebUI uninstalled."
     katana_pause "  Press Enter..."
 }
 
 function uninstall_nginx() {
     # apt-get remove nginx affects services beyond Klipper on a shared host.
-    _uninstall_gate "Nginx (systemweites Paket)" || return 1
+    _uninstall_gate "Nginx (system-wide package)" || return 1
     log_info "Uninstalling Nginx..."
     
     sudo systemctl stop nginx 2>/dev/null
@@ -191,7 +186,7 @@ function remove_katana_files() {
     fi
 
     # Deletes KATANA itself, including the script currently executing.
-    _uninstall_gate "KATANA selbst ($KATANA_ROOT)" || return 1
+    _uninstall_gate "KATANA itself ($KATANA_ROOT)" || return 1
 
     # The unit would otherwise point at files that no longer exist.
     if ! uninstall_update_service; then

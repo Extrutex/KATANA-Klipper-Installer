@@ -776,13 +776,6 @@ ua_web_version_of() {
     printf '%s' "$v"
 }
 
-# Detects a managed bundle (marker or index.html + .version) – only such a
-# directory is ever replaced or removed.
-ua_web_managed() {
-    [[ -d "$1" && ! -L "$1" ]] || return 1
-    [[ -f "$1/.horizon-install" ]] && return 0
-    [[ -f "$1/index.html" && -f "$1/.version" ]]
-}
 
 ua_web_probe() {
     local name="$1"
@@ -802,10 +795,10 @@ ua_web_probe() {
         UA_W_REASON="$UA_W_PATH is a symbolic link – not managed"
     elif [[ ! -e "$UA_W_PATH" ]]; then
         UA_W_REASON="$UA_W_PATH is missing"
-        if ua_web_managed "$UA_W_OLD"; then
+        if katana_web_bundle_managed "$UA_W_OLD"; then
             UA_W_REASON+=" (previous state is in $UA_W_OLD – rollback restores it)"
         fi
-    elif ! ua_web_managed "$UA_W_PATH"; then
+    elif ! katana_web_bundle_managed "$UA_W_PATH"; then
         UA_W_REASON="$UA_W_PATH is not a managed bundle (index.html + .version missing)"
     fi
     case "$UA_W_BASE" in
@@ -822,7 +815,7 @@ ua_web_probe() {
         UA_W_WARN+="Rollback swap was interrupted – rollback cleans up"$'\n'
     fi
     UA_W_ROLLBACK="$UA_W_VERSION"
-    if ua_web_managed "$UA_W_OLD"; then
+    if katana_web_bundle_managed "$UA_W_OLD"; then
         UA_W_ROLLBACK="$(ua_web_version_of "$UA_W_OLD")"
     fi
     if [[ -n "$UA_W_REASON" ]]; then
@@ -908,7 +901,7 @@ ua_web_upgrade() {
     parent="$(dirname "$UA_W_PATH")"
     ua_writable "$parent" || return 1
     ua_web_recover "$name" || return 1
-    if [[ -e "$UA_W_OLD" ]] && ! ua_web_managed "$UA_W_OLD"; then
+    if [[ -e "$UA_W_OLD" ]] && ! katana_web_bundle_managed "$UA_W_OLD"; then
         ua_say "ERROR: $name: $UA_W_OLD exists but is not a managed bundle – refused"
         return 1
     fi
@@ -1041,11 +1034,11 @@ ua_web_rollback() {
         ua_queue_restart "$name"
         return 0
     fi
-    if ! ua_web_managed "$UA_W_OLD"; then
+    if ! katana_web_bundle_managed "$UA_W_OLD"; then
         ua_say "ERROR: $name: no previous state ($UA_W_OLD is missing)"
         return 1
     fi
-    if [[ -L "$UA_W_PATH" ]] || { [[ -e "$UA_W_PATH" ]] && ! ua_web_managed "$UA_W_PATH"; }; then
+    if [[ -L "$UA_W_PATH" ]] || { [[ -e "$UA_W_PATH" ]] && ! katana_web_bundle_managed "$UA_W_PATH"; }; then
         ua_say "ERROR: $name: $UA_W_PATH is not a managed bundle – refused"
         return 1
     fi

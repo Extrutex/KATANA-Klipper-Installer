@@ -267,7 +267,7 @@ fi
 #     message instead of installing something unverified.
 # ------------------------------------------------------------------------------
 CASE_SHA="$(printf '%064d' 0)" run_case "badsum" "file://$FIXTURES/mainsail.zip" "ok"
-if [ "$CASE_RC" -ne 0 ] && [ ! -d "$CASE_HOME/mainsail" ] && grep -q "SHA-256 stimmt nicht" "$CASE_OUT"; then
+if [ "$CASE_RC" -ne 0 ] && [ ! -d "$CASE_HOME/mainsail" ] && grep -q "SHA-256 mismatch" "$CASE_OUT"; then
     pass "wrong SHA-256: run fails, nothing installed, mismatch named"
 else
     fail "wrong SHA-256 was not refused cleanly (rc=$CASE_RC)"
@@ -280,7 +280,7 @@ echo '<html></html>' > "$FIXTURES/linky/index.html"
 ln -s /etc/passwd "$FIXTURES/linky/passwd"
 ( cd "$FIXTURES/linky" && zip -qry "$FIXTURES/mainsail-symlink.zip" . )
 run_case "symlink" "file://$FIXTURES/mainsail-symlink.zip" "ok"
-if [ "$CASE_RC" -ne 0 ] && [ ! -e "$CASE_HOME/mainsail" ] && grep -q "Symlinks" "$CASE_OUT"; then
+if [ "$CASE_RC" -ne 0 ] && [ ! -e "$CASE_HOME/mainsail" ] && grep -q "symlinks" "$CASE_OUT"; then
     pass "archive with a symlink is refused before extraction"
 else
     fail "archive with a symlink was not refused (rc=$CASE_RC)"
@@ -353,48 +353,38 @@ fi
 # a) No release is pinned (version "-"): clear abort, no download attempted.
 CASE_UI=horizon CASE_SHA="" run_case "horizon-unpinned" "" "ok"
 if [ "$CASE_RC" -eq 1 ] && [ ! -e "$CASE_HOME/horizon" ] \
-        && grep -q "kein veröffentlichtes Release" "$CASE_OUT" \
+        && grep -q "has no published release" "$CASE_OUT" \
         && ! grep -q "Deploying horizon" "$CASE_OUT"; then
     pass "--ui horizon without a pinned release: exit 1, reason named, nothing downloaded"
 else
     fail "--ui horizon without a pinned release did not abort cleanly (rc=$CASE_RC)"
 fi
 
-# b) Mirror with horizon.zip + horizon.zip.sha256: the checksum comes from the
-#    release's own .sha256 file (HORIZON's scheme, same logic as update-api).
-mkdir -p "$FIXTURES/horizon-rel" "$FIXTURES/horizon-bundle"
+# b) A mirror cannot lift the missing release: URL and checksum given, still
+#    refused, still nothing downloaded.
+mkdir -p "$FIXTURES/horizon-bundle"
 echo '<html>horizon</html>' > "$FIXTURES/horizon-bundle/index.html"
-( cd "$FIXTURES/horizon-bundle" && zip -qr "$FIXTURES/horizon-rel/horizon.zip" . )
-( cd "$FIXTURES/horizon-rel" && sha256_cmd horizon.zip > horizon.zip.sha256 )
-CASE_UI=horizon CASE_SHA="" run_case "horizon-release" "file://$FIXTURES/horizon-rel/horizon.zip" "ok"
-if [ "$CASE_RC" -eq 0 ] && [ -f "$CASE_HOME/horizon/index.html" ] \
-        && [ -f "$CASE_HOME/horizon/.horizon-install" ]; then
-    pass "--ui horizon from a release with .sha256: installed and marked as managed"
+( cd "$FIXTURES/horizon-bundle" && zip -qr "$FIXTURES/horizon.zip" . )
+CASE_UI=horizon run_case "horizon-mirror" "file://$FIXTURES/horizon.zip" "ok"
+if [ "$CASE_RC" -eq 1 ] && [ ! -e "$CASE_HOME/horizon" ] \
+        && grep -q "has no published release" "$CASE_OUT"; then
+    pass "--ui horizon from a mirror does not bypass the missing release"
 else
-    fail "--ui horizon with a valid .sha256 failed (rc=$CASE_RC)"
-    sed 's/^/        /' "$CASE_OUT" | tail -6
+    fail "--ui horizon from a mirror bypassed the version pin (rc=$CASE_RC)"
 fi
 
-# c) .sha256 missing next to the asset: refused.
-mkdir -p "$FIXTURES/horizon-nosum"
-cp "$FIXTURES/horizon-rel/horizon.zip" "$FIXTURES/horizon-nosum/"
-CASE_UI=horizon CASE_SHA="" run_case "horizon-nosum" "file://$FIXTURES/horizon-nosum/horizon.zip" "ok"
-if [ "$CASE_RC" -eq 1 ] && [ ! -e "$CASE_HOME/horizon" ] && grep -q "nicht abrufbar" "$CASE_OUT"; then
-    pass "--ui horizon without horizon.zip.sha256: refused, nothing installed"
+# c) A mirror without its own checksum: refused (a .sha256 from the same
+#    mirror would prove nothing).
+CASE_SHA="" run_case "mirror-nosum" "file://$FIXTURES/mainsail.zip" "ok"
+if [ "$CASE_RC" -eq 1 ] && [ ! -e "$CASE_HOME/mainsail" ] \
+        && grep -q "KATANA_MAINSAIL_URL is set without KATANA_MAINSAIL_SHA256" "$CASE_OUT"; then
+    pass "mirror URL without KATANA_<UI>_SHA256 is refused"
 else
-    fail "--ui horizon without a checksum file was not refused (rc=$CASE_RC)"
+    fail "mirror URL without a checksum was accepted (rc=$CASE_RC)"
 fi
 
-# d) .sha256 present but for another file: refused before extraction.
-mkdir -p "$FIXTURES/horizon-badsum"
-cp "$FIXTURES/horizon-rel/horizon.zip" "$FIXTURES/horizon-badsum/"
-printf '%064d  horizon.zip\n' 0 > "$FIXTURES/horizon-badsum/horizon.zip.sha256"
-CASE_UI=horizon CASE_SHA="" run_case "horizon-badsum" "file://$FIXTURES/horizon-badsum/horizon.zip" "ok"
-if [ "$CASE_RC" -eq 1 ] && [ ! -e "$CASE_HOME/horizon" ] && grep -q "SHA-256 stimmt nicht" "$CASE_OUT"; then
-    pass "--ui horizon with a wrong .sha256: refused, nothing installed"
-else
-    fail "--ui horizon with a wrong checksum was not refused (rc=$CASE_RC)"
-fi
+# The release-checksum path (horizon.zip.sha256 of a pinned release), the
+# nginx handling and the uninstall paths are covered in tests/test_web_ui.sh.
 
 # ------------------------------------------------------------------------------
 # 4. Fail-fast inside a step. A step whose MIDDLE command fails must fail, and

@@ -67,7 +67,7 @@ function katana_ui_pin() {
     local want="$1" file line ui repo asset version sha extra found=0
     file="$(katana_ui_versions_file)" || return 1
     if [ ! -f "$file" ]; then
-        log_error "Versionsdatei fehlt: $file"
+        log_error "Version file missing: $file"
         return 1
     fi
     while IFS= read -r line || [ -n "$line" ]; do
@@ -77,28 +77,28 @@ function katana_ui_pin() {
         read -r ui repo asset version sha extra <<<"$line"
         [ "$ui" = "$want" ] || continue
         if [ "$found" -eq 1 ]; then
-            log_error "$want: mehr als ein Eintrag in $file – nicht eindeutig."
+            log_error "$want: more than one entry in $file – ambiguous."
             return 1
         fi
         found=1
         if [ -n "$extra" ] || [ -z "$sha" ]; then
-            log_error "$want: Eintrag in $file hat nicht genau 5 Spalten."
+            log_error "$want: entry in $file does not have exactly 5 columns."
             return 1
         fi
         if [[ ! "$repo" =~ ^[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+$ ]]; then
-            log_error "$want: ungültiges Repo '$repo' in $file."
+            log_error "$want: invalid repo '$repo' in $file."
             return 1
         fi
         if [[ ! "$asset" =~ ^[A-Za-z0-9_.-]+\.zip$ ]]; then
-            log_error "$want: ungültiges Asset '$asset' in $file."
+            log_error "$want: invalid asset '$asset' in $file."
             return 1
         fi
         if [ "$version" != "-" ] && [[ ! "$version" =~ ^v?[0-9][0-9A-Za-z.+-]*$ ]]; then
-            log_error "$want: ungültige Version '$version' in $file."
+            log_error "$want: invalid version '$version' in $file."
             return 1
         fi
         if [ "$sha" != "-" ] && [ "$sha" != "release" ] && ! katana_sha256_valid "$sha"; then
-            log_error "$want: ungültige Prüfsumme '$sha' in $file (64 Hex-Zeichen, 'release' oder '-')."
+            log_error "$want: invalid checksum '$sha' in $file (64 hex digits, 'release' or '-')."
             return 1
         fi
         KATANA_UI_REPO="$repo"
@@ -107,7 +107,7 @@ function katana_ui_pin() {
         KATANA_UI_SHA256="$sha"
     done < "$file"
     if [ "$found" -eq 0 ]; then
-        log_error "$want: kein Eintrag in $file."
+        log_error "$want: no entry in $file."
         return 1
     fi
     return 0
@@ -115,21 +115,34 @@ function katana_ui_pin() {
 
 # Resolves where <ui> is downloaded from and how it is verified.
 # Sets KATANA_UI_URL and KATANA_UI_EXPECTED, where KATANA_UI_EXPECTED is either
-# a 64-hex checksum or "release" (read it from "$KATANA_UI_URL.sha256").
+# a 64-hex checksum or "release" (read it from "$KATANA_UI_URL.sha256" of the
+# pinned GitHub release).
+#
+# A UI without a released version ("-") is never installed, not even from a
+# mirror: the pin is the release decision, a mirror only changes the source.
 #
 # Mirror override, for shops behind a proxy or on an isolated line:
 #   KATANA_<UI>_URL     replaces the GitHub URL (https:// or file://)
-#   KATANA_<UI>_SHA256  checksum for that URL; without it the pinned checksum
-#                       applies, i.e. the mirror must serve the pinned file
-# A checksum override without a URL override is refused: it would silently
-# accept a different file from the official source.
+#   KATANA_<UI>_SHA256  mandatory with a URL override. A checksum fetched from
+#                       the same mirror would prove nothing, so neither the
+#                       mirror's .sha256 nor an implicit fallback is accepted.
+# Either variable on its own is refused.
 function katana_web_ui_source() {
     local ui_type="$1" upper url_var sha_var url_override sha_override
     case "$ui_type" in
         mainsail|fluidd|horizon) ;;
-        *) log_error "Unbekannte Weboberfläche '$ui_type'."; return 1 ;;
+        *) log_error "Unknown web UI '$ui_type'."; return 1 ;;
     esac
     katana_ui_pin "$ui_type" || return 1
+
+    if [ "$KATANA_UI_VERSION" = "-" ]; then
+        log_error "$ui_type: no released version pinned in $(katana_ui_versions_file)."
+        if [ "$ui_type" = "horizon" ]; then
+            log_error "HORIZON has no published release with $KATANA_UI_ASSET and $KATANA_UI_ASSET.sha256 yet."
+            log_error "Publish the release first, then enter its tag in the version file."
+        fi
+        return 1
+    fi
 
     upper="$(printf '%s' "$ui_type" | tr '[:lower:]' '[:upper:]')"
     url_var="KATANA_${upper}_URL"
@@ -138,41 +151,34 @@ function katana_web_ui_source() {
     sha_override="${!sha_var:-}"
 
     if [ -n "$sha_override" ] && [ -z "$url_override" ]; then
-        log_error "$sha_var ist gesetzt, $url_var nicht – eine Prüfsumme ersetzt man nur zusammen mit der Quelle."
+        log_error "$sha_var is set without $url_var – a checksum is only replaced together with its source."
         return 1
     fi
 
     if [ -n "$url_override" ]; then
         case "$url_override" in
             https://*|file://*) ;;
-            *) log_error "$url_var muss mit https:// oder file:// beginnen."; return 1 ;;
+            *) log_error "$url_var must start with https:// or file://."; return 1 ;;
         esac
-        KATANA_UI_URL="$url_override"
-        if [ -n "$sha_override" ]; then
-            sha_override="$(printf '%s' "$sha_override" | tr 'A-F' 'a-f')"
-            if ! katana_sha256_valid "$sha_override"; then
-                log_error "$sha_var ist keine gültige SHA-256 (64 Hex-Zeichen)."
-                return 1
-            fi
-            KATANA_UI_EXPECTED="$sha_override"
-            return 0
-        fi
-    else
-        if [ "$KATANA_UI_VERSION" = "-" ]; then
-            log_error "$ui_type: keine feste Version freigegeben ($(katana_ui_versions_file))."
-            if [ "$ui_type" = "horizon" ]; then
-                log_error "HORIZON hat noch kein veröffentlichtes Release mit $KATANA_UI_ASSET und $KATANA_UI_ASSET.sha256."
-                log_error "Erst das Release veröffentlichen, dann den Tag in der Versionsdatei eintragen."
-            fi
+        if [ -z "$sha_override" ]; then
+            log_error "$url_var is set without $sha_var – a mirror needs its checksum from a source other than the mirror."
             return 1
         fi
-        KATANA_UI_URL="https://github.com/$KATANA_UI_REPO/releases/download/$KATANA_UI_VERSION/$KATANA_UI_ASSET"
+        sha_override="$(printf '%s' "$sha_override" | tr 'A-F' 'a-f')"
+        if ! katana_sha256_valid "$sha_override"; then
+            log_error "$sha_var is not a valid SHA-256 (64 hex digits)."
+            return 1
+        fi
+        KATANA_UI_URL="$url_override"
+        KATANA_UI_EXPECTED="$sha_override"
+        return 0
     fi
 
     if [ "$KATANA_UI_SHA256" = "-" ]; then
-        log_error "$ui_type: keine Prüfsumme eingetragen ($(katana_ui_versions_file)) – ungeprüft wird nichts installiert."
+        log_error "$ui_type: no checksum pinned in $(katana_ui_versions_file) – nothing is installed unverified."
         return 1
     fi
+    KATANA_UI_URL="https://github.com/$KATANA_UI_REPO/releases/download/$KATANA_UI_VERSION/$KATANA_UI_ASSET"
     KATANA_UI_EXPECTED="$KATANA_UI_SHA256"
     return 0
 }
@@ -194,7 +200,7 @@ function katana_fetch_url() {
     if command -v wget >/dev/null 2>&1; then
         case "$url" in
             https://*) ;;
-            *) log_error "wget kann nur https:// laden: $url"; return 1 ;;
+            *) log_error "wget can only fetch https:// URLs: $url"; return 1 ;;
         esac
         wget -q --tries=3 --timeout=20 -O "$dest" "$url"
         return $?
@@ -223,29 +229,43 @@ function katana_fetch_url() {
 #
 # The body runs in a subshell so `trap ... EXIT` cleans the staging directory on
 # every exit path including failure, without installing an EXIT trap into the
-# long-lived interactive shell. The subshell also confines `set -euo pipefail`
-# to this block: any unchecked command failure aborts the deployment instead of
-# falling through to a success message.
+# long-lived interactive shell. errexit does NOT protect this block: it runs
+# under `|| return 1`, where Bash disables -e for everything inside. Every step
+# therefore checks its own exit status.
 function install_web_ui_bundle() {
     local ui_type="$1"
     local install_dir="$2"
 
     if ! katana_web_ui_source "$ui_type"; then
-        log_error "$ui_type: Quelle oder Prüfsumme nicht festgelegt – Abbruch, nichts verändert."
+        log_error "$ui_type: source or checksum not settled – aborted, nothing changed."
         return 1
     fi
     local url="$KATANA_UI_URL" expected_pin="$KATANA_UI_EXPECTED"
     local version="$KATANA_UI_VERSION"
 
+    # An existing HORIZON directory is only replaced when it is a managed
+    # bundle; a developer checkout at ~/horizon is never moved or deleted.
+    if [ "$ui_type" = "horizon" ] && { [ -L "$install_dir" ] || [ -e "$install_dir" ]; } \
+            && ! katana_web_bundle_managed "$install_dir"; then
+        log_error "horizon: $install_dir exists but is not a managed HORIZON bundle – refused, nothing changed."
+        return 1
+    fi
+
     log_info "Deploying $ui_type from $url"
 
     (
-        set -euo pipefail
+        set -uo pipefail
 
-        parent_dir="$(dirname "$install_dir")"
-        mkdir -p "$parent_dir"
+        parent_dir="$(dirname "$install_dir")" || exit 1
+        if ! mkdir -p "$parent_dir"; then
+            log_error "$ui_type: cannot create $parent_dir."
+            exit 1
+        fi
 
-        staging="$(mktemp -d "$parent_dir/.katana-${ui_type}.XXXXXX")"
+        if ! staging="$(mktemp -d "$parent_dir/.katana-${ui_type}.XXXXXX")" || [ -z "$staging" ]; then
+            log_error "$ui_type: cannot create a staging directory in $parent_dir."
+            exit 1
+        fi
         trap 'rm -rf "$staging"' EXIT
 
         archive="$staging/bundle.zip"
@@ -263,16 +283,16 @@ function install_web_ui_bundle() {
         expected="$expected_pin"
         if [ "$expected" = "release" ]; then
             if ! katana_fetch_url "$url.sha256" "$staging/bundle.zip.sha256"; then
-                log_error "$ui_type: Prüfsumme $url.sha256 nicht abrufbar – ungeprüft wird nichts installiert."
+                log_error "$ui_type: cannot retrieve checksum $url.sha256 – nothing is installed unverified."
                 exit 1
             fi
             if ! expected="$(katana_sha256_from_sumfile "$staging/bundle.zip.sha256")"; then
-                log_error "$ui_type: $url.sha256 enthält keine gültige SHA-256."
+                log_error "$ui_type: $url.sha256 holds no valid SHA-256."
                 exit 1
             fi
         fi
         if ! katana_sha256_verify "$archive" "$expected"; then
-            log_error "$ui_type: SHA-256 stimmt nicht (erwartet $expected, erhalten ${KATANA_SHA256_ACTUAL:-?}) – Abbruch vor dem Entpacken."
+            log_error "$ui_type: SHA-256 mismatch (expected $expected, got ${KATANA_SHA256_ACTUAL:-?}) – aborted before extraction."
             exit 1
         fi
 
@@ -283,7 +303,7 @@ function install_web_ui_bundle() {
             exit 1
         fi
         if ! katana_zip_safe "$archive"; then
-            log_error "$ui_type: Archiv enthält absolute Pfade, '..', Symlinks oder Sonderdateien – abgelehnt."
+            log_error "$ui_type: archive contains absolute paths, '..', symlinks or special files – refused."
             exit 1
         fi
 
@@ -292,7 +312,7 @@ function install_web_ui_bundle() {
             exit 1
         fi
         if ! katana_tree_plain "$staging/payload"; then
-            log_error "$ui_type: entpackter Baum enthält Symlinks oder Sonderdateien – abgelehnt."
+            log_error "$ui_type: extracted tree contains symlinks or special files – refused."
             exit 1
         fi
 
@@ -302,34 +322,52 @@ function install_web_ui_bundle() {
         fi
 
         # HORIZON bundles are managed by the update-api afterwards; it only
-        # ever replaces a directory carrying the marker or a .version file
-        # (ua_web_managed in modules/system/update_api.sh).
+        # ever replaces a directory that katana_web_bundle_managed accepts.
         if [ "$ui_type" = "horizon" ]; then
-            if [ ! -f "$staging/payload/.version" ] && [ "$version" != "-" ]; then
-                printf '%s\n' "$version" > "$staging/payload/.version"
+            if [ ! -f "$staging/payload/.version" ]; then
+                if ! printf '%s\n' "$version" > "$staging/payload/.version"; then
+                    log_error "horizon: cannot write .version into the bundle."
+                    exit 1
+                fi
             fi
-            printf 'managed by KATANA install_ui\n' > "$staging/payload/.horizon-install"
+            if ! printf 'managed by KATANA install_ui\n' > "$staging/payload/.horizon-install"; then
+                log_error "horizon: cannot write the bundle marker."
+                exit 1
+            fi
         fi
 
         # Swap. The previous install is kept aside until the new tree is in
         # place, so a failure here never leaves the host without a UI.
         previous=""
-        if [ -e "$install_dir" ]; then
-            previous="${install_dir}.replaced.$(date +%s)"
-            mv "$install_dir" "$previous"
+        if [ -L "$install_dir" ] || [ -e "$install_dir" ]; then
+            previous="${install_dir}.replaced.$(date +%s).$$"
+            if ! mv "$install_dir" "$previous"; then
+                log_error "$ui_type: cannot move the current installation aside – nothing changed."
+                exit 1
+            fi
+        fi
+
+        # Without this check a target that still exists would turn the rename
+        # below into "move the new bundle INTO the old directory".
+        if [ -L "$install_dir" ] || [ -e "$install_dir" ]; then
+            log_error "$ui_type: $install_dir still exists after moving it aside – aborted."
+            exit 1
         fi
 
         if ! mv "$staging/payload" "$install_dir"; then
             log_error "$ui_type: could not move the new bundle into $install_dir."
             if [ -n "$previous" ]; then
-                mv "$previous" "$install_dir"
-                log_warn "$ui_type: restored the previous installation."
+                if mv "$previous" "$install_dir"; then
+                    log_warn "$ui_type: restored the previous installation."
+                else
+                    log_error "$ui_type: previous installation left at $previous – restore it by hand."
+                fi
             fi
             exit 1
         fi
 
-        if [ -n "$previous" ]; then
-            rm -rf "$previous"
+        if [ -n "$previous" ] && ! rm -rf "$previous"; then
+            log_warn "$ui_type: new bundle is active, but $previous could not be removed."
         fi
 
         exit 0
@@ -421,74 +459,168 @@ function do_install_horizon() {
 
 
 
-function uninstall_mainsail() {
-    draw_header "UNINSTALL MAINSAIL"
+# nginx configuration root. /etc/nginx on every supported host; the variable
+# exists for test prefixes and for images that relocate nginx.
+function katana_nginx_dir() {
+    printf '%s\n' "${KATANA_NGINX_DIR:-/etc/nginx}"
+}
+
+# Removes the vhost of <site> (enabled link and available file).
+function katana_remove_nginx_site() {
+    local site="$1" dir
+    dir="$(katana_nginx_dir)"
+    if ! sudo rm -f "$dir/sites-enabled/$site" "$dir/sites-available/$site"; then
+        log_error "Cannot remove nginx site '$site' in $dir."
+        return 1
+    fi
+    return 0
+}
+
+function katana_restart_nginx() {
+    if ! command -v nginx >/dev/null 2>&1 && [ ! -x /usr/sbin/nginx ]; then
+        log_info "nginx is not installed – no restart needed."
+        return 0
+    fi
+    if ! sudo systemctl restart nginx; then
+        log_error "nginx restart failed – check: sudo nginx -t"
+        return 1
+    fi
+    return 0
+}
+
+# Removes ~/horizon and ~/horizon.old, but only managed bundles (the same
+# rule the update-api applies, katana_web_bundle_managed in core/integrity.sh),
+# plus the update-api state and staging/swap leftovers of HORIZON. A developer
+# checkout at ~/horizon is never deleted. Returns 1 if anything was refused or
+# could not be removed.
+function katana_remove_horizon_bundle() {
+    local rc=0 d state
+    for d in "$HOME/horizon" "$HOME/horizon.old"; do
+        [ -L "$d" ] || [ -e "$d" ] || continue
+        if katana_web_bundle_managed "$d"; then
+            rm -rf "$d" || { log_error "Cannot remove $d."; rc=1; }
+        else
+            log_error "$d is not a managed HORIZON bundle (no .horizon-install, no index.html + .version) – left untouched."
+            rc=1
+        fi
+    done
+    for d in "$HOME"/.horizon.katana-stage.* "$HOME"/.horizon.katana-swap.*; do
+        [ -d "$d" ] && [ ! -L "$d" ] || continue
+        rm -rf "$d" || { log_error "Cannot remove $d."; rc=1; }
+    done
+    state="${KATANA_UPDATE_STATE_DIR:-$HOME/.local/state/katana/update}"
+    for d in remote rollback status webswap; do
+        rm -f "$state/horizon.$d" || { log_error "Cannot remove $state/horizon.$d."; rc=1; }
+    done
+    return "$rc"
+}
+
+# Removes one web UI: files and nginx vhost. No restart, no message on
+# success; returns 1 on any failure so the caller does not report success.
+function katana_uninstall_web_ui() {
+    local ui="$1" rc=0
+    case "$ui" in
+        mainsail|fluidd)
+            rm -rf "${HOME:?}/$ui" || { log_error "Cannot remove $HOME/$ui."; rc=1; } ;;
+        horizon)
+            katana_remove_horizon_bundle || rc=1 ;;
+        *)
+            log_error "Unknown web UI '$ui'."; return 1 ;;
+    esac
+    katana_remove_nginx_site "$ui" || rc=1
+    return "$rc"
+}
+
+# _katana_uninstall_ui_menu <title> <prompt> <ui...>
+function _katana_uninstall_ui_menu() {
+    local title="$1" prompt="$2" rc=0 ui
+    shift 2
+    draw_header "UNINSTALL $title"
     echo ""
-    # Destructive and never implied by --yes. Phase 0 gave this a defaulted
-    # "no"; it now refuses out loud, like every other uninstall path, so an
-    # unattended caller learns why nothing was removed.
-    if ! katana_confirm_destructive "  Uninstall Mainsail? [y/N]: " uninstall; then return 1; fi
-    
-    log_info "Removing Mainsail..."
-    rm -rf "$HOME/mainsail"
-    sudo rm -f /etc/nginx/sites-enabled/mainsail /etc/nginx/sites-available/mainsail
-    sudo systemctl restart nginx
-    draw_success "Mainsail uninstalled."
+    # Destructive and never implied by --yes. It refuses out loud, like every
+    # other uninstall path, so an unattended caller learns why nothing was
+    # removed.
+    if ! katana_confirm_destructive "$prompt" uninstall; then return 1; fi
+
+    for ui in "$@"; do
+        log_info "Removing $ui..."
+        katana_uninstall_web_ui "$ui" || rc=1
+    done
+    katana_restart_nginx || rc=1
+    if [ "$rc" -ne 0 ]; then
+        log_error "$title: uninstall incomplete – see the messages above."
+        katana_pause
+        return 1
+    fi
+    draw_success "$title uninstalled."
     katana_pause
+}
+
+function uninstall_mainsail() {
+    _katana_uninstall_ui_menu "MAINSAIL" "  Uninstall Mainsail? [y/N]: " mainsail
 }
 
 function uninstall_fluidd() {
-    draw_header "UNINSTALL FLUIDD"
-    echo ""
-    # Same rule as uninstall_mainsail.
-    if ! katana_confirm_destructive "  Uninstall Fluidd? [y/N]: " uninstall; then return 1; fi
-    
-    log_info "Removing Fluidd..."
-    rm -rf "$HOME/fluidd"
-    sudo rm -f /etc/nginx/sites-enabled/fluidd /etc/nginx/sites-available/fluidd
-    sudo systemctl restart nginx
-    draw_success "Fluidd uninstalled."
-    katana_pause
+    _katana_uninstall_ui_menu "FLUIDD" "  Uninstall Fluidd? [y/N]: " fluidd
 }
 
 function uninstall_horizon() {
-    draw_header "UNINSTALL HORIZON"
-    echo ""
-    # Same rule as uninstall_mainsail.
-    if ! katana_confirm_destructive "  Uninstall HORIZON? [y/N]: " uninstall; then return 1; fi
-
-    log_info "Removing HORIZON..."
-    rm -rf "$HOME/horizon"
-    sudo rm -f /etc/nginx/sites-enabled/horizon /etc/nginx/sites-available/horizon
-    sudo systemctl restart nginx
-    draw_success "HORIZON uninstalled."
-    katana_pause
+    _katana_uninstall_ui_menu "HORIZON" "  Uninstall HORIZON? [y/N]: " horizon
 }
 
 function uninstall_all_ui() {
-    draw_header "UNINSTALL ALL UIs"
-    echo ""
-    # Same rule as uninstall_mainsail.
-    if ! katana_confirm_destructive "  Uninstall ALL web interfaces? [y/N]: " uninstall; then return 1; fi
-    
-    log_info "Removing all UIs..."
-    rm -rf "$HOME/mainsail" "$HOME/fluidd" "$HOME/horizon"
-    sudo rm -f /etc/nginx/sites-enabled/mainsail /etc/nginx/sites-available/mainsail
-    sudo rm -f /etc/nginx/sites-enabled/fluidd /etc/nginx/sites-available/fluidd
-    sudo rm -f /etc/nginx/sites-enabled/horizon /etc/nginx/sites-available/horizon
-    sudo systemctl restart nginx
-    draw_success "All UIs uninstalled."
-    katana_pause
+    _katana_uninstall_ui_menu "ALL UIs" "  Uninstall ALL web interfaces? [y/N]: " mainsail fluidd horizon
 }
 
 function do_remove_ui() {
     # Had no confirmation at all, while the three functions above it did —
     # and it deletes the same directories they do.
-    if ! katana_confirm_destructive "  Mainsail und Fluidd entfernen? [y/N]: " uninstall; then return 1; fi
+    if ! katana_confirm_destructive "  Remove Mainsail and Fluidd? [y/N]: " uninstall; then return 1; fi
     log_info "Removing UI..."
     rm -rf "$HOME/mainsail" "$HOME/fluidd"
     log_success "UI Removed."
     katana_pause
+}
+
+# Ports that the enabled sites in <dir> listen on, one per line, sorted.
+# Sites named in the remaining arguments are ignored. Comments are stripped;
+# `listen 80`, `listen [::]:80`, `listen 0.0.0.0:8080 ssl` all count, unix
+# sockets do not.
+function katana_nginx_used_ports() {
+    local dir="$1" f name ex skip
+    shift
+    for f in "$dir"/*; do
+        [ -e "$f" ] || continue
+        name="$(basename "$f")"
+        skip=0
+        for ex in "$@"; do
+            [ "$name" = "$ex" ] && skip=1
+        done
+        [ "$skip" -eq 1 ] && continue
+        sed -e 's/#.*//' "$f" | awk '
+            $1 == "listen" {
+                v = $2; sub(/;$/, "", v)
+                n = split(v, part, ":")
+                if (part[n] ~ /^[0-9]+$/) print part[n]
+            }'
+    done | sort -un
+}
+
+# True when <file> (the enabled 'default' site) is byte-identical to the
+# sites-available/default that Debian's nginx-common package installed, i.e.
+# its md5 matches the conffile record in the dpkg database. Without dpkg or
+# without a record the answer is "modified" – unknown content is not ours to
+# disable silently.
+function katana_nginx_default_unmodified() {
+    local file="$1" want got
+    command -v dpkg-query >/dev/null 2>&1 || return 1
+    command -v md5sum >/dev/null 2>&1 || return 1
+    want="$(dpkg-query -W -f='${Conffiles}\n' nginx-common 2>/dev/null \
+        | awk '$1 == "/etc/nginx/sites-available/default" { print $2 }')"
+    [ -n "$want" ] || return 1
+    got="$(md5sum < "$file" 2>/dev/null)" || return 1
+    got="${got%% *}"
+    [ "$got" = "$want" ]
 }
 
 function setup_nginx() {
@@ -510,41 +642,61 @@ function setup_nginx() {
         fi
     fi
     
-    # Determine port - first UI gets 80, second gets 81
-    local port=80
-    local default_flag="default_server"
-    
-    # Check if another UI is already using port 80
-    local other
-    for other in mainsail fluidd horizon; do
-        if [ "$other" != "$ui_type" ] && [ -f "/etc/nginx/sites-available/$other" ]; then
-            port=81
-            default_flag=""
-            break
+    local nginx_dir avail_dir enabled_dir
+    nginx_dir="$(katana_nginx_dir)"
+    avail_dir="$nginx_dir/sites-available"
+    enabled_dir="$nginx_dir/sites-enabled"
+
+    # Debian's own site. On a fresh Pi OS Lite sites-enabled/default holds
+    # port 80 with default_server; left alone, the first UI landed on port 81
+    # and port 80 kept showing "Welcome to nginx". It is disabled (the link
+    # only, the file stays) when it is still the unmodified package file;
+    # a modified one is somebody's configuration and is only disabled after an
+    # explicit yes.
+    local disable_default=0 default_link="$enabled_dir/default"
+    if [ -L "$default_link" ]; then
+        if katana_nginx_default_unmodified "$default_link"; then
+            disable_default=1
+            log_info "nginx site 'default' is the unmodified Debian page – it will be disabled."
+        elif katana_confirm_destructive "  nginx site 'default' was modified and may hold port 80. Disable it (link only, the file stays)? [y/N]: " overwrite; then
+            disable_default=1
+        else
+            log_warn "nginx site 'default' stays enabled; $ui_type takes the next free port."
         fi
-    done
-    
-    # Check nginx ports already configured
-    local existing_ports=$(grep -r "listen" /etc/nginx/sites-enabled/ 2>/dev/null | grep -oP '\d+' | sort -u || true)
-    while echo "$existing_ports" | grep -q "^${port}$"; do
+    elif [ -e "$default_link" ]; then
+        log_warn "$default_link is a regular file, not a link – left alone; $ui_type takes the next free port."
+    fi
+
+    # Port: the lowest port from 80 up that no OTHER enabled site listens on.
+    # This vhost itself is excluded, so a reinstall keeps its port instead of
+    # wandering 80 -> 81; so is 'default' when it is about to be disabled.
+    local -a exclude=("$ui_type")
+    [ "$disable_default" -eq 1 ] && exclude+=("default")
+    local used_ports port=80 default_flag=""
+    used_ports="$(katana_nginx_used_ports "$enabled_dir" "${exclude[@]}")"
+    while printf '%s\n' "$used_ports" | grep -qx "$port"; do
         port=$((port + 1))
     done
-    
+    [ "$port" = "80" ] && default_flag="default_server"
+
     log_info "Using port: $port"
-    
-    local cfg_file="/etc/nginx/sites-available/$ui_type"
+
+    local cfg_file="$avail_dir/$ui_type"
     local root_dir="$HOME/$ui_type"
-    
-    # Backup existing config if exists
-    if [ -f "$cfg_file" ]; then
-        sudo cp "$cfg_file" "$cfg_file.bak"
+
+    if ! sudo mkdir -p "$avail_dir" "$enabled_dir"; then
+        log_error "Cannot create $avail_dir / $enabled_dir."
+        return 1
     fi
-    
-    # Remove old symlink if exists
-    sudo rm -f "/etc/nginx/sites-enabled/$ui_type"
-    
+
+    # Backup existing config if exists
+    if [ -f "$cfg_file" ] && ! sudo cp "$cfg_file" "$cfg_file.bak"; then
+        log_error "Cannot back up $cfg_file – nothing changed."
+        return 1
+    fi
+
     # Create nginx config with determined port
-    sudo tee "$cfg_file" > /dev/null <<EOF
+    if ! sudo tee "$cfg_file" > /dev/null <<EOF
 server {
     listen $port $default_flag;
     listen [::]:$port $default_flag;
@@ -615,31 +767,46 @@ server {
     }
 }
 EOF
+    then
+        log_error "Cannot write $cfg_file."
+        return 1
+    fi
     
     # Fix permissions for Nginx - CRITICAL FOR 403 REDIRECT LOOP
     log_info "Fixing permissions for $root_dir..."
     # 1. Ensure the user home dir is traversing for others (o+x)
-    sudo chmod o+x "$HOME"
-    
     # 2. Ensure the UI folder is readable/executable for everyone
     # $USER is not exported by every login/cron/systemd context; id -un always is.
     local run_user="${USER:-$(id -un)}"
-    sudo chown -R "$run_user":"$run_user" "$root_dir"
-    sudo chmod -R 755 "$root_dir"
-    
-    # Enable site
-    sudo ln -sf "$cfg_file" /etc/nginx/sites-enabled/
-    
-    # Disable default if exists and this is first UI
-    if [ "$port" = "80" ] && [ -L /etc/nginx/sites-enabled/default ]; then
-        sudo rm -f /etc/nginx/sites-enabled/default
+    if ! sudo chmod o+x "$HOME" \
+            || ! sudo chown -R "$run_user":"$run_user" "$root_dir" \
+            || ! sudo chmod -R 755 "$root_dir"; then
+        log_error "Cannot set permissions on $HOME / $root_dir – nginx would answer 403."
+        return 1
     fi
     
+    # Enable site (replaces an older link of the same name)
+    if ! sudo ln -sfn "$cfg_file" "$enabled_dir/$ui_type"; then
+        log_error "Cannot enable $cfg_file."
+        return 1
+    fi
+
+    local default_target=""
+    if [ "$disable_default" -eq 1 ]; then
+        default_target="$(readlink "$default_link")"
+        if ! sudo rm -f "$default_link"; then
+            log_error "Cannot disable nginx site 'default'."
+            return 1
+        fi
+    fi
+
     # Test and restart
     if sudo nginx -t; then
-        sudo systemctl enable nginx
-        sudo systemctl start nginx
-        sudo systemctl reload nginx
+        if ! sudo systemctl enable nginx || ! sudo systemctl start nginx \
+                || ! sudo systemctl reload nginx; then
+            log_error "nginx accepted the config but could not be started/reloaded – $ui_type is NOT being served."
+            return 1
+        fi
         log_success "Nginx configured for $ui_type on port $port"
         return 0
     fi
@@ -650,5 +817,8 @@ EOF
     # setup_nginx returned 0 on a failed config test.
     log_error "Nginx config test failed — $ui_type is NOT being served."
     sudo nginx -t 2>&1 | head -20
+    if [ -n "$default_target" ] && ! sudo ln -s "$default_target" "$default_link"; then
+        log_warn "Could not re-enable nginx site 'default' ($default_target)."
+    fi
     return 1
 }

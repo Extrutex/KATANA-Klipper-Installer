@@ -6,6 +6,7 @@
 # that installs a release archive:
 #
 #   modules/ui/install_ui.sh       Mainsail, Fluidd, HORIZON (menu + headless)
+#   modules/system/uninstaller.sh  HORIZON removal (managed-bundle check)
 #   modules/system/update_api.sh   web-type components (fluxraker-update/1)
 #
 # The update-api is executed as its own process under `set -euo pipefail` and
@@ -85,4 +86,14 @@ katana_zip_safe() {
 # After extraction: regular files and directories only.
 katana_tree_plain() {
     [[ -z "$(find "$1" \( ! -type f ! -type d \) -print 2>/dev/null | head -n 1)" ]]
+}
+
+# Detects a managed web bundle (marker file or index.html + .version), the
+# same rule HORIZON's own installer uses. Only such a directory is ever
+# replaced or removed - by the update-api and by the web UI installer and
+# uninstaller alike. A symlink or a developer checkout never qualifies.
+katana_web_bundle_managed() {
+    [[ -d "$1" && ! -L "$1" ]] || return 1
+    [[ -f "$1/.horizon-install" ]] && return 0
+    [[ -f "$1/index.html" && -f "$1/.version" ]]
 }

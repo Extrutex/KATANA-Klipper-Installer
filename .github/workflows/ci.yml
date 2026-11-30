@@ -27,6 +27,8 @@ jobs:
         run: bash tests/test_update_api.sh
       - name: update-service tests (unit, polkit rule, runner; fakes only)
         run: bash tests/test_update_service.sh
+      - name: web UI module tests (release checksum, swap failures, nginx ports, HORIZON removal)
+        run: bash tests/test_web_ui.sh < /dev/null
 
   headless-install:
     name: headless install (real run, stdin closed)
