@@ -307,6 +307,13 @@ chmod g+w "$K/core/integrity.sh"
 svc install --yes
 expect_rc 1 "group-writable core/integrity.sh (sourced by update-api): refused"
 chmod g-w "$K/core/integrity.sh"
+# A writable parent of the checkout would let others swap it: refused, at
+# install time and by run.
+chmod g+w "$T"
+svc install --yes
+expect_rc 1 "group-writable parent directory of KATANA: install refused"
+expect_grep "parent directory $T is writable" "$ERR" "parent refusal names the directory"
+chmod g-w "$T"
 # The unit user must own the code (or root must): installing for another
 # user than the owner of the checkout is refused.
 if id -u nobody >/dev/null 2>&1 && [[ "$(id -u nobody)" != "$(id -u)" ]]; then

@@ -440,6 +440,27 @@ us_check_code_paths() {
             return 1
         fi
     done
+    # The parents up to /: whoever can write to one of them can swap the
+    # whole checkout underneath the unit. Allowed are directories owned by
+    # root or the unit user that are not writable by group/others - or
+    # root-owned with the sticky bit (like /tmp), where nobody can rename or
+    # remove another user's entry. US_KATANA_ROOT is a physical path (pwd -P),
+    # so the chain contains no symlinks.
+    p="$US_KATANA_ROOT"
+    while [[ "$p" != "/" ]]; do
+        p="$(dirname "$p")"
+        owner="$(us_owner "$p")"
+        if [[ "$owner" != "$uid" && "$owner" != "0" ]]; then
+            us_err "parent directory $p belongs to uid $owner, not to the unit user (uid $uid) or root"
+            return 1
+        fi
+        if [[ -n "$(find "$p" -maxdepth 0 \( -perm -0020 -o -perm -0002 \) 2>/dev/null)" ]]; then
+            if [[ "$owner" != "0" || -z "$(find "$p" -maxdepth 0 -perm -1000 2>/dev/null)" ]]; then
+                us_err "parent directory $p is writable by group/others – fix it first: chmod go-w $p"
+                return 1
+            fi
+        fi
+    done
 }
 
 us_render() {

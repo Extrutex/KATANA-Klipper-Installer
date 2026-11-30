@@ -36,7 +36,9 @@ run as (default: the calling user, under sudo `SUDO_USER`). Not `root`.
 - a KATANA directory or script of the executed chain (`update_service.sh`,
   `update_api.sh`, the sourced `core/integrity.sh` and their directories) that is
   missing, writable by group/others, or owned by anyone other than the `--user`
-  or root. `run` repeats this check for the user it runs as before executing
+  or root, and any parent directory up to `/` that is not owned by root or the
+  `--user`, or is writable by group/others (root-owned sticky directories such as
+  `/tmp` are accepted). `run` repeats this check for the user it runs as before executing
   update-api, because the files can change after installation; a refused run
   still ends with a final `failed` status;
 - an existing file with the same name that was not created by KATANA (marker line
