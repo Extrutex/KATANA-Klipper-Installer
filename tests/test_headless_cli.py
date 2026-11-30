@@ -148,7 +148,7 @@ class TestArgumentParsing:
         result = run("--help")
 
         assert result.returncode == EXIT_OK
-        for expected in ("install", "--dry-run", "--yes", "Exit-Codes"):
+        for expected in ("install", "--dry-run", "--yes", "Exit codes"):
             assert expected in result.stdout
 
 

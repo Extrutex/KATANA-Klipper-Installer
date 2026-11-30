@@ -436,6 +436,6 @@ fi
 
 # ------------------------------------------------------------------------------
 echo ""
-echo "  Bestanden: ${PASS}  |  Fehlgeschlagen: ${FAIL}"
+echo "  Passed: ${PASS}  |  Failed: ${FAIL}"
 echo ""
 [ "$FAIL" -eq 0 ]

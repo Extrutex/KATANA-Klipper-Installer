@@ -233,7 +233,7 @@ EOF
     # Same defect as katapult_manager: the "PUT MCU IN DFU MODE" pause reads
     # like a confirmation and is not one, so unattended this reached dfu-util
     # and rewrote flash at 0x08000000 on any board in DFU mode.
-    if ! katana_confirm_destructive "  Katapult-Bootloader jetzt flashen? [y/N]: " flash; then
+    if ! katana_confirm_destructive "  Flash the Katapult bootloader now? [y/N]: " flash; then
         log_info "Flash cancelled — board unchanged."
         return 1
     fi
@@ -277,7 +277,7 @@ function flash_via_katapult_wizard() {
         # Same rule as flash_via_can: a UUID names which board gets
         # overwritten and is never defaulted.
         katana_read_value selected_uuid "  UUID: " "" \
-            "UUID aus der HATCH-Registry (~/.config/katana/registry/devices.json) verwenden" \
+            "use the UUID from the HATCH registry (~/.config/katana/registry/devices.json)" \
             || return 1
     elif [ ${#uuids[@]} -eq 1 ]; then
         selected_uuid="${uuids[0]}"

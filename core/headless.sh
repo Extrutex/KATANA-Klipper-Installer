@@ -71,9 +71,9 @@ headless_print_plan() {
     if [[ "$components" == *ui* && "$ui" != "none" ]]; then
         headless_log "  ui:      $ui"
     elif [[ "$components" == *ui* ]]; then
-        headless_log "  ui:      keine (--ui none)"
+        headless_log "  ui:      none (--ui none)"
     else
-        headless_log "  ui:      keine (Profil $profile enthaelt keine UI)"
+        headless_log "  ui:      none (profile $profile has no UI)"
     fi
     headless_log "  steps:"
     local step=0

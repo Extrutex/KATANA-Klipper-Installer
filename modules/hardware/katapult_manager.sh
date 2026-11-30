@@ -87,7 +87,7 @@ function flash_katapult_dfu() {
     # unconditionally by contract, so unattended this function walked straight
     # into `make flash` and overwrote the bootloader of whatever board happened
     # to be in DFU mode. This is the gate.
-    if ! katana_confirm_destructive "  Katapult-Bootloader jetzt flashen? [y/N]: " flash; then
+    if ! katana_confirm_destructive "  Flash the Katapult bootloader now? [y/N]: " flash; then
         log_info "Flash cancelled — board unchanged."
         return 1
     fi
@@ -95,12 +95,12 @@ function flash_katapult_dfu() {
     log_info "Flashing via DFU..."
     if make flash; then
         log_success "Katapult geflasht!"
-        save_workflow_state "KATAPULT_FLASHED" "$(basename "$PWD")" "Bootloader geflasht. Nächster Schritt: Klipper bauen & flashen."
+        save_workflow_state "KATAPULT_FLASHED" "$(basename "$PWD")" "Bootloader flashed. Next step: build & flash Klipper."
         echo ""
-        echo "  ${C_GREEN}>>> Nächster Schritt: Gehe zu FORGE → [1] Build New Firmware${NC}"
-        echo "  ${C_GREEN}>>> um Klipper auf dieses Board zu flashen.${NC}"
+        echo "  ${C_GREEN}>>> Next step: go to FORGE → [1] Build New Firmware${NC}"
+        echo "  ${C_GREEN}>>> to flash Klipper onto this board.${NC}"
     else
-        log_warn "Flash möglicherweise fehlgeschlagen. Device-ID prüfen."
+        log_warn "Flash may have failed. Check the device ID."
     fi
     katana_pause "  Press Enter..."
 }

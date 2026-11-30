@@ -507,7 +507,7 @@ function run_update_menu() {
     if declare -f dispatch_update_menu > /dev/null; then
         dispatch_update_menu
     else
-        log_error "Dispatcher 'dispatch_update_menu' nicht gefunden."
+        log_error "Dispatcher 'dispatch_update_menu' not found."
         sleep 2
     fi
 }
@@ -815,7 +815,7 @@ function run_diagnose_menu() {
     if declare -f dispatch_diagnose_menu > /dev/null; then
         dispatch_diagnose_menu
     else
-        log_error "Dispatcher 'dispatch_diagnose_menu' nicht gefunden."
+        log_error "Dispatcher 'dispatch_diagnose_menu' not found."
         sleep 2
     fi
 }
@@ -828,7 +828,7 @@ function run_settings_menu() {
     if declare -f dispatch_settings_menu > /dev/null; then
         dispatch_settings_menu
     else
-        log_error "Dispatcher 'dispatch_settings_menu' nicht gefunden."
+        log_error "Dispatcher 'dispatch_settings_menu' not found."
         sleep 2
     fi
 }

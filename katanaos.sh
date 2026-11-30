@@ -62,11 +62,11 @@ set -uo pipefail
 readonly KATANA_VERSION="v2.6"
 readonly BUILD="2026-02-24"
 
-# Setze Terminal für korrekte UI-Darstellung
+# Terminal type for correct UI rendering
 export TERM=xterm-256color
 
 # --- CONSTANTS & PATHS ---
-# Dynamischer Workspace-Pfad für maximale Portabilität
+# Workspace path derived from the script location
 export KATANA_ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 export CORE_DIR="$KATANA_ROOT/core"
 export MODULES_DIR="$KATANA_ROOT/modules"
@@ -113,7 +113,7 @@ fi
 export HATCH_DIR
 
 # --- PROFILE HANDLER ---
-# Standardprofil, überschreibbar via CLI
+# Default profile, overridable via the command line
 INSTALL_PROFILE="standard"
 export INSTALL_PROFILE
 
@@ -122,7 +122,7 @@ export INSTALL_PROFILE
 # 1. ERROR HANDLING & VALIDATION
 # ==============================================================================
 
-# Globaler Error Trap: Faengt unerwartete Abstuerze waehrend der LADEPHASE ab.
+# Global error trap: catches unexpected crashes during the LOAD PHASE.
 #
 # Scope note, because both productive paths switch this off further down and
 # that reads like an oversight: this trap covers the window between here and
@@ -145,12 +145,12 @@ error_trap() {
 }
 trap 'error_trap $LINENO' ERR
 
-# Überprüft, ob ein essentielles Modul existiert, bevor es geladen wird
+# Checks that an essential module exists before loading it
 require_module() {
     local module_path="$1"
     if [[ ! -f "$module_path" ]]; then
-        echo -e "\n\033[38;5;196m[FEHLER] Kritisches Systemmodul fehlt: ${module_path}\033[0m"
-        echo "Bitte überprüfe, ob das Repository vollständig heruntergeladen wurde."
+        echo -e "\n\033[38;5;196m[ERROR] Critical core module missing: ${module_path}\033[0m"
+        echo "Please check that the repository was downloaded completely."
         exit 1
     fi
     source "$module_path"
@@ -164,25 +164,25 @@ require_module() {
 show_help() {
     echo "KATANAOS $KATANA_VERSION - Usage:"
     echo ""
-    echo "  ./katanaos.sh                     Startet das interaktive Menü"
-    echo "  ./katanaos.sh install [OPTIONEN]  Unbeaufsichtigte Installation"
+    echo "  ./katanaos.sh                     Starts the interactive menu"
+    echo "  ./katanaos.sh install [OPTIONS]   Unattended installation"
     echo "  ./katanaos.sh update-api <cmd>    Update interface (contract|status|refresh|upgrade|rollback)"
     echo "  ./katanaos.sh update-service <c>  Update service for FLUXRAKER (install|uninstall|check)"
-    echo "  ./katanaos.sh --version           Zeigt die Version an"
-    echo "  ./katanaos.sh --help              Zeigt diese Hilfe an"
+    echo "  ./katanaos.sh --version           Shows the version"
+    echo "  ./katanaos.sh --help              Shows this help"
     echo ""
-    echo "  Optionen:"
-    echo "    --profile <p>   minimal | standard           (Default: standard)"
-    echo "    --ui <u>        mainsail | fluidd | horizon | none  (Default: mainsail)"
-    echo "    --yes, -y       Ohne Rueckfrage installieren (fuer 'install' Pflicht)"
-    echo "    --dry-run       Nur den Plan ausgeben, nichts veraendern"
+    echo "  Options for 'install':"
+    echo "    --profile <p>   minimal | standard                 (default: standard)"
+    echo "    --ui <u>        mainsail | fluidd | horizon | none (default: mainsail)"
+    echo "    --yes, -y       Install without asking (required for 'install')"
+    echo "    --dry-run       Print the plan only, change nothing"
     echo ""
-    echo "  Beispiele:"
+    echo "  Examples:"
     echo "    ./katanaos.sh install --profile standard --dry-run"
     echo "    ./katanaos.sh install --profile minimal --ui none --yes"
     echo ""
-    echo "  Exit-Codes: 0 ok | 1 Schritt fehlgeschlagen | 2 Aufruf falsch |"
-    echo "              3 --yes fehlt"
+    echo "  Exit codes: 0 ok | 1 a step failed | 2 invalid invocation |"
+    echo "              3 --yes missing"
     echo ""
 }
 
@@ -238,7 +238,7 @@ handle_args() {
             --help|-h)  show_help; exit 0 ;;
             *)
                 echo "Unbekannte Option: $1" >&2
-                echo "Hilfe: ./katanaos.sh --help" >&2
+                echo "Help: ./katanaos.sh --help" >&2
                 exit 2
                 ;;
         esac
@@ -250,7 +250,7 @@ handle_args() {
 # 3. LOADER ARCHITEKTUR
 # ==============================================================================
 
-# Lädt Core-Module sicher (die UI Renderer sollten später keine Business-Logik mehr enthalten!)
+# Loads the core modules (the UI renderer should hold no business logic)
 require_module "$CORE_DIR/logging.sh"
 require_module "$CORE_DIR/interaction.sh"
 require_module "$CORE_DIR/integrity.sh"
@@ -258,12 +258,12 @@ require_module "$CORE_DIR/ui_renderer.sh"
 require_module "$CORE_DIR/env_check.sh"
 require_module "$CORE_DIR/engine_manager.sh"
 
-# Dispatcher & Service Module (Logik aus ui_renderer extrahiert)
+# Dispatcher & service modules (logic extracted from ui_renderer)
 require_module "$CORE_DIR/dispatchers.sh"
 require_module "$CORE_DIR/headless.sh"
 require_module "$CORE_DIR/service_manager.sh"
 
-# Optionale Module (werden nur geladen, wenn sie existieren)
+# Optional modules (loaded only if they exist)
 for opt_module in \
     "$MODULES_DIR/diagnostics/dr_katana.sh" \
     "$MODULES_DIR/diagnostics/medic.sh" \
@@ -332,9 +332,9 @@ main() {
         handle_args "$@"
     fi
 
-    # 1b. Unbeaufsichtigter Lauf: kein Menue, kein Prompt, sprechender Exit-Code.
-    #     Der Env-Check laeuft in run_headless_install, damit --dry-run auch auf
-    #     einer Nicht-Zielplattform den Plan ausgeben kann.
+    # 1b. Unattended run: no menu, no prompt, a meaningful exit code.
+    #     The environment check runs inside run_headless_install, so --dry-run
+    #     can print the plan on a non-target platform too.
     #
     # Why the ERR trap is disarmed here, and what replaces it:
     #
@@ -342,7 +342,7 @@ main() {
     # this call. error_trap prints a crash banner and exits with whatever code
     # fired it, while run_headless_install returns 0/1/2/3 as its documented
     # API. With the trap armed, a deliberate refusal ("--yes missing", exit 3)
-    # reaches the operator as "Das Skript ist unerwartet abgestuerzt" — the tool
+    # reaches the operator as "The script crashed unexpectedly" — the tool
     # would lie about its own behaviour. So disarming is correct.
     #
     # What was wrong was disarming it without putting anything in its place:
@@ -376,23 +376,23 @@ main() {
     fi
 
     # 2. System initialisieren (Root-Check & Env-Validation)
-    log_info "KATANA $KATANA_VERSION wird initialisiert..."
+    log_info "Initialising KATANA $KATANA_VERSION..."
     if ! check_environment; then
-        log_error "Umgebungs-Check fehlgeschlagen. Abbruch."
+        log_error "Environment check failed. Aborting."
         exit 1
     fi
     
     echo ""
-    # C_PURPLE etc. stammen aus ui_renderer.sh
+    # C_PURPLE etc. come from the core palette
     echo -e "  ${C_PURPLE}KATANAOS $KATANA_VERSION${NC} | Profil: ${C_NEON}$INSTALL_PROFILE${NC}"
     echo ""
-    sleep 1 # Kurzer Delay für Sichtbarkeit
+    sleep 1 # short delay so the message is visible
     
     # 3. Main Loop (Bulletproof)
-    # Der globale ERR-Trap schützt Ladephase & Preflight. Im interaktiven
-    # Betrieb darf ein Unterbefehl mit 'return 1' (z.B. abgebrochene oder
-    # fehlgeschlagene Installation) das Tool nicht beenden — solche Fehler
-    # werden in den Modulen bereits via log_error gemeldet.
+    # The global ERR trap protects the load phase and preflight. In interactive
+    # mode a subcommand returning 1 (e.g. a cancelled or failed installation)
+    # must not end the tool — such errors are already reported by the modules
+    # via log_error.
     trap - ERR
     while true; do
         draw_main_menu
@@ -418,11 +418,11 @@ main() {
             [hH]) run_extras_menu ;;
             [qQxX]) 
                 # draw_exit_screen    # Optional falls implementiert
-                log_info "KATANAOS regulär beendet."
+                log_info "KATANAOS exited normally."
                 break 
                 ;;
             *) 
-                log_error "Ungültige Auswahl ('${choice}'). Bitte wähle eine Option aus dem Menü."
+                log_error "Invalid selection ('${choice}'). Please choose an option from the menu."
                 sleep 1 
                 ;;
         esac

@@ -61,7 +61,7 @@ print("\t".join((f.get("BOARD_NAME", ""), f.get("ARCH", "unknown"),
     source "$meta"
 }
 
-# === MCU SCANNER — Alle angeschlossenen MCUs anzeigen ===
+# === MCU SCANNER — show all connected MCUs ===
 function run_mcu_scanner() {
     draw_header "MCU SCANNER"
     echo ""
@@ -70,7 +70,7 @@ function run_mcu_scanner() {
     # --- CAN-Bus ---
     echo "  ${C_NEON}━━━ CAN-Bus ━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━${NC}"
     if ip link show can0 &>/dev/null; then
-        echo "  Interface: ${C_GREEN}can0 AKTIV${NC}"
+        echo "  Interface: ${C_GREEN}can0 ACTIVE${NC}"
         echo ""
         local can_out
         can_out=$(python3 ~/katapult/scripts/flashtool.py -i can0 -q 2>/dev/null || true)
@@ -87,12 +87,12 @@ function run_mcu_scanner() {
                 fi
             done
         else
-            echo "  ${C_RED}●${NC} Keine CAN-Geräte gefunden"
-            echo "    Tipps: Board eingesteckt? CAN-Bridge aktiv?"
+            echo "  ${C_RED}●${NC} No CAN devices found"
+            echo "    Tips: board connected? CAN bridge active?"
         fi
     else
-        echo "  ${C_RED}●${NC} can0 Interface nicht aktiv"
-        echo "    → Nutze [5] CAN-Bus Einrichten"
+        echo "  ${C_RED}●${NC} can0 interface not active"
+        echo "    → Use [5] CAN Bus Setup"
     fi
 
     # --- USB Serial ---
@@ -106,7 +106,7 @@ function run_mcu_scanner() {
             found=1
         done
     else
-        echo "  ${C_RED}●${NC} Keine USB-Serial Geräte gefunden"
+        echo "  ${C_RED}●${NC} No USB serial devices found"
     fi
 
     # --- USB DFU (Bootloader Mode) ---
@@ -119,23 +119,23 @@ function run_mcu_scanner() {
             echo "  ${C_ORANGE}●${NC} ${line}"
             found=1
         done
-        echo "    → Board ist im Bootloader-Modus (bereit zum Flashen)"
+        echo "    → Board is in bootloader mode (ready to flash)"
     else
-        echo "  (Keine Geräte im DFU/Bootloader-Modus)"
+        echo "  (No devices in DFU/bootloader mode)"
     fi
 
     # --- Zusammenfassung ---
     echo ""
     echo "  ────────────────────────────────────────────────────"
     if [ $found -eq 1 ]; then
-        log_success "MCUs gefunden. Kopiere die Werte oben in deine printer.cfg."
+        log_success "MCUs found. Copy the values above into your printer.cfg."
     else
-        log_warn "Keine MCUs erkannt."
-        echo "  Mögliche Ursachen:"
-        echo "  - USB-Kabel prüfen (Datenkabel, nicht nur Ladekabel)"
-        echo "  - Board eingeschaltet?"
-        echo "  - BOOT-Jumper entfernt nach Flash?"
-        echo "  - Klipper Service läuft? → sudo systemctl start klipper"
+        log_warn "No MCUs detected."
+        echo "  Possible causes:"
+        echo "  - Check the USB cable (data cable, not a charge-only cable)"
+        echo "  - Is the board powered?"
+        echo "  - BOOT jumper removed after flashing?"
+        echo "  - Is the Klipper service running? → sudo systemctl start klipper"
     fi
 
     echo ""
@@ -149,14 +149,14 @@ function run_hal_flasher() {
         # --- CHECK FOR PENDING WORKFLOW ---
         if load_workflow_state; then
             echo ""
-            echo "  ${C_ORANGE}┌─── OFFENER WORKFLOW ────────────────────────────┐${NC}"
-            echo "  ${C_ORANGE}│${NC}  Letzter Schritt: ${C_GREEN}${WORKFLOW_STEP}${NC}"
+            echo "  ${C_ORANGE}┌─── OPEN WORKFLOW ──────────────────────────────┐${NC}"
+            echo "  ${C_ORANGE}│${NC}  Last step: ${C_GREEN}${WORKFLOW_STEP}${NC}"
             echo "  ${C_ORANGE}│${NC}  Board: ${C_NEON}${WORKFLOW_BOARD}${NC}"
-            echo "  ${C_ORANGE}│${NC}  Zeit: ${WORKFLOW_TIMESTAMP}"
+            echo "  ${C_ORANGE}│${NC}  Time: ${WORKFLOW_TIMESTAMP}"
             case "$WORKFLOW_STEP" in
                 KATAPULT_FLASHED)
                     echo "  ${C_ORANGE}│${NC}"
-                    echo "  ${C_ORANGE}│${NC}  ${C_GREEN}→ Nächster Schritt: KLIPPER BAUEN & FLASHEN${NC}"
+                    echo "  ${C_ORANGE}│${NC}  ${C_GREEN}→ Next step: BUILD & FLASH KLIPPER${NC}"
                     echo "  ${C_ORANGE}└────────────────────────────────────────────────┘${NC}"
                     echo ""
                     if katana_confirm_destructive "  Continue with the Klipper flash now? [y/N]: " flash; then
@@ -166,7 +166,7 @@ function run_hal_flasher() {
                     ;;
                 KLIPPER_BUILT)
                     echo "  ${C_ORANGE}│${NC}"
-                    echo "  ${C_ORANGE}│${NC}  ${C_GREEN}→ Nächster Schritt: FIRMWARE FLASHEN${NC}"
+                    echo "  ${C_ORANGE}│${NC}  ${C_GREEN}→ Next step: FLASH FIRMWARE${NC}"
                     echo "  ${C_ORANGE}└────────────────────────────────────────────────┘${NC}"
                     echo ""
                     if katana_confirm_destructive "  Continue flashing now? [y/N]: " flash; then
@@ -182,15 +182,15 @@ function run_hal_flasher() {
         fi
 
         echo ""
-        echo "  ${C_GREEN}[1]${NC}  Katapult (Bootloader)      (SCHRITT 1: Bootloader flashen)"
-        echo "  ${C_NEON}[2]${NC}  Build Klipper Firmware     (SCHRITT 2: Firmware bauen & flashen)"
-        echo "  ${C_NEON}[3]${NC}  Saved Boards Manager       (Gespeicherte Configs)"
-        echo "  ${C_NEON}[4]${NC}  Linux Host MCU             (Raspberry Pi als MCU)"
+        echo "  ${C_GREEN}[1]${NC}  Katapult (Bootloader)      (STEP 1: flash bootloader)"
+        echo "  ${C_NEON}[2]${NC}  Build Klipper Firmware     (STEP 2: build & flash firmware)"
+        echo "  ${C_NEON}[3]${NC}  Saved Boards Manager       (saved configs)"
+        echo "  ${C_NEON}[4]${NC}  Linux Host MCU             (Raspberry Pi as MCU)"
         echo ""
-        echo "  ${C_NEON}[5]${NC}  CAN-Bus Einrichten         (Netzwerk & Interface)"
-        echo "  ${C_NEON}[6]${NC}  MCU Scanner                (Alle CAN/USB Geräte anzeigen)"
+        echo "  ${C_NEON}[5]${NC}  CAN Bus Setup              (network & interface)"
+        echo "  ${C_NEON}[6]${NC}  MCU Scanner                (show all CAN/USB devices)"
         echo ""
-        echo "  ${C_RED}[C]${NC}  Clear Workflow State       (Neustart)"
+        echo "  ${C_RED}[C]${NC}  Clear Workflow State       (reset)"
         echo "  [B] Back"
         echo ""
         katana_read_menu choice "  >> SELECT: " "FORGE" || return
@@ -215,16 +215,16 @@ function run_hal_flasher() {
                    elif declare -f run_can_setup > /dev/null 2>&1; then
                        run_can_setup
                    else
-                       log_error "CAN Modul geladen, aber keine Setup-Funktion gefunden."
+                       log_error "CAN module loaded, but no setup function found."
                        katana_pause "  Press Enter..."
                    fi
                else
-                   log_error "CAN Manager Modul nicht gefunden."
+                   log_error "CAN manager module not found."
                    katana_pause "  Press Enter..."
                fi
                ;;
             6) run_mcu_scanner ;;
-            c|C) clear_workflow_state; log_success "Workflow State gelöscht." ; sleep 1 ;;
+            c|C) clear_workflow_state; log_success "Workflow state cleared." ; sleep 1 ;;
             b|B) return ;;
         esac
     done
@@ -457,63 +457,63 @@ function run_build_and_flash() {
     # ║  PHASE 1: VORBEREITUNG                                      ║
     # ╚══════════════════════════════════════════════════════════════╝
     echo ""
-    echo "  ${C_NEON}━━━ PHASE 1/3: VORBEREITUNG ━━━━━━━━━━━━━━━━━━━━━━━━━━━━${NC}"
+    echo "  ${C_NEON}━━━ PHASE 1/3: PREPARATION ━━━━━━━━━━━━━━━━━━━━━━━━━━━${NC}"
     echo ""
 
     if [ ! -d "$HOME/klipper" ]; then
-        log_error "Klipper ist nicht installiert!"
-        echo "  Zuerst Quick Start [1] ausführen."
+        log_error "Klipper is not installed!"
+        echo "  Run Quick Start [1] first."
         echo ""
         katana_pause "  Press Enter..."
         return 1
     fi
 
-    # B2B Standard: Klipper MUSS gestoppt werden
+    # Klipper MUST be stopped before flashing
     log_info "Pre-Flight Check..."
     if systemctl is-active --quiet klipper 2>/dev/null; then
-        log_warn "Klipper läuft. Muss gestoppt werden vor dem Flash."
-        if katana_confirm_destructive "  Klipper jetzt stoppen? [y/N]: " flash; then
+        log_warn "Klipper is running. It must be stopped before flashing."
+        if katana_confirm_destructive "  Stop Klipper now? [y/N]: " flash; then
             sudo systemctl stop klipper
-            log_success "Klipper gestoppt."
+            log_success "Klipper stopped."
         else
             # `return` (0) here reported "phase 1 complete" for a run that
             # stopped before doing anything — the same lie about its own
             # outcome that this branch exists to remove.
-            log_error "Abbruch: Klipper blockiert die MCU-Verbindung."
+            log_error "Aborted: Klipper holds the MCU connection."
             return 1
         fi
     else
-        log_success "Klipper ist bereits gestoppt."
+        log_success "Klipper is already stopped."
     fi
 
-    cd ~/klipper || { log_error "Klipper Verzeichnis nicht gefunden"; return 1; }
-    log_success "Phase 1 abgeschlossen."
+    cd ~/klipper || { log_error "Klipper directory not found"; return 1; }
+    log_success "Phase 1 complete."
 
     # ╔══════════════════════════════════════════════════════════════╗
     # ║  PHASE 2: KONFIGURATION & BUILD                             ║
     # ╚══════════════════════════════════════════════════════════════╝
     echo ""
-    echo "  ${C_NEON}━━━ PHASE 2/3: KONFIGURATION & BUILD ━━━━━━━━━━━━━━━━━━${NC}"
+    echo "  ${C_NEON}━━━ PHASE 2/3: CONFIGURATION & BUILD ━━━━━━━━━━━━━━━━━${NC}"
     echo ""
-    echo "  2a) MCU konfigurieren (menuconfig)"
-    echo "      Wähle Architektur, Prozessor, Kommunikation."
+    echo "  2a) Configure the MCU (menuconfig)"
+    echo "      Choose architecture, processor, communication."
     echo ""
     katana_pause "  Press Enter for menuconfig..."
 
     if ! make menuconfig; then
-        log_error "Menuconfig abgebrochen."
+        log_error "menuconfig cancelled."
         katana_pause "  Press Enter..."
         return 1
     fi
     
     # Hardware-Validation
     echo ""
-    echo "  2b) Hardware-Verbindung prüfen"
+    echo "  2b) Check the hardware connection"
     echo "  ─────────────────────────────────────────"
-    echo "  Board jetzt anschließen. Falls DFU nötig: BOOT-Button halten!"
+    echo "  Connect the board now. If DFU is needed: hold the BOOT button!"
     echo ""
-    echo "  ${C_GREEN}[S]${NC} USB-Geräte scannen"
-    echo "  ${C_NEON}[Enter]${NC} Überspringen"
+    echo "  ${C_GREEN}[S]${NC} Scan USB devices"
+    echo "  ${C_NEON}[Enter]${NC} Skip"
     # The one value prompt in this file with a defensible default: the menu
     # already documents Enter as "skip the scan", so skipping is what an absent
     # human gets. The default is spelled "no" rather than "skip" because the
@@ -524,39 +524,39 @@ function run_build_and_flash() {
         echo ""
         lsusb
         echo ""
-        echo "  (Suche nach: DFU Mode, STM32, RP2040, Klipper)"
+        echo "  (looking for: DFU mode, STM32, RP2040, Klipper)"
         katana_pause "  Press Enter..."
     fi
 
     echo ""
-    echo "  2c) Firmware kompilieren"
+    echo "  2c) Compile the firmware"
     echo "  ─────────────────────────────────────────"
-    if ! katana_confirm_destructive "  Kompilierung starten? [y/N]: " flash; then return 1; fi
+    if ! katana_confirm_destructive "  Start compiling? [y/N]: " flash; then return 1; fi
     
-    log_info "Alte Build-Dateien entfernen..."
+    log_info "Removing old build files..."
     make clean > /dev/null
     
-    log_info "Kompiliere (make -j$(nproc))..."
+    log_info "Compiling (make -j$(nproc))..."
     if make -j"$(nproc)"; then
-        log_success "Firmware kompiliert!"
-        save_workflow_state "KLIPPER_BUILT" "klipper" "Firmware kompiliert, bereit zum Flashen"
+        log_success "Firmware compiled!"
+        save_workflow_state "KLIPPER_BUILT" "klipper" "Firmware compiled, ready to flash"
     else
-        log_error "Build fehlgeschlagen."
+        log_error "Build failed."
         katana_pause "  Press Enter..."
         return 1
     fi
 
-    log_success "Phase 2 abgeschlossen."
+    log_success "Phase 2 complete."
 
     # ╔══════════════════════════════════════════════════════════════╗
     # ║  PHASE 3: FINALISIERUNG & DEPLOYMENT                       ║
     # ╚══════════════════════════════════════════════════════════════╝
     echo ""
-    echo "  ${C_NEON}━━━ PHASE 3/3: FINALISIERUNG & FLASH ━━━━━━━━━━━━━━━━━${NC}"
+    echo "  ${C_NEON}━━━ PHASE 3/3: FINALISE & FLASH ━━━━━━━━━━━━━━━━━━━━━━${NC}"
     echo ""
 
     # 3a) Config speichern
-    echo "  3a) Board-Konfiguration speichern"
+    echo "  3a) Save the board configuration"
     echo "  ─────────────────────────────────────────"
     if katana_confirm "  Save config for later updates? [y/N]: " no; then
         save_board_config
@@ -564,7 +564,7 @@ function run_build_and_flash() {
 
     # 3b) Flash
     echo ""
-    echo "  3b) Firmware auf MCU übertragen"
+    echo "  3b) Transfer the firmware to the MCU"
     echo "  ─────────────────────────────────────────"
 
     # === ARTIFACT-BASED FLASH DETECTION ===
@@ -579,17 +579,17 @@ function run_build_and_flash() {
         flash_avr_artifact
         flash_status=$?
     else
-        log_error "Kein Firmware-Artifact in out/ gefunden"
-        echo "  Erwartet: klipper.bin, klipper.uf2, oder klipper.elf.hex"
+        log_error "No firmware artefact found in out/"
+        echo "  Expected: klipper.bin, klipper.uf2 or klipper.elf.hex"
         ls -la out/ 2>/dev/null
     fi
     
-    # 3c) POST-FLASH VERIFICATION — Beweise dass es läuft!
+    # 3c) POST-FLASH VERIFICATION — prove that it runs
     if [ $flash_status -eq 0 ]; then
         echo ""
-        echo "  3c) MCU Verifizierung"
+        echo "  3c) MCU verification"
         echo "  ─────────────────────────────────────────"
-        log_info "Warte 3 Sekunden bis MCU bootet..."
+        log_info "Waiting 3 seconds for the MCU to boot..."
         sleep 3
 
         local found_mcu=0
@@ -608,12 +608,12 @@ function run_build_and_flash() {
                         local app
                         app=$(echo "$line" | grep -oP 'Application: \K\w+')
                         echo ""
-                        echo "  ${C_GREEN}● MCU gefunden!${NC}"
+                        echo "  ${C_GREEN}● MCU found!${NC}"
                         echo "  ├─ UUID: ${C_GREEN}${uuid}${NC}"
                         echo "  ├─ App:  ${app}"
                         echo "  └─ Status: ${C_GREEN}ONLINE${NC}"
                         echo ""
-                        echo "  ${C_NEON}┌─── FÜR printer.cfg KOPIEREN: ──────────────────┐${NC}"
+                        echo "  ${C_NEON}┌─── COPY INTO printer.cfg: ─────────────────────┐${NC}"
                         echo "  ${C_NEON}│${NC}                                                ${C_NEON}│${NC}"
                         echo "  ${C_NEON}│${NC}  ${C_GREEN}[mcu]${NC}                                          ${C_NEON}│${NC}"
                         echo "  ${C_NEON}│${NC}  ${C_GREEN}canbus_uuid: ${uuid}${NC}             ${C_NEON}│${NC}"
@@ -627,7 +627,7 @@ function run_build_and_flash() {
                     found_mcu=1
                 fi
             else
-                echo "  (Keine CAN-Nodes gefunden)"
+                echo "  (No CAN nodes found)"
             fi
         fi
 
@@ -639,12 +639,12 @@ function run_build_and_flash() {
                 local serial_name
                 serial_name=$(basename "$serial")
                 echo ""
-                echo "  ${C_GREEN}● USB MCU gefunden!${NC}"
+                echo "  ${C_GREEN}● USB MCU found!${NC}"
                 echo "  ├─ Serial: ${C_GREEN}${serial_name}${NC}"
-                echo "  ├─ Pfad:   ${serial}"
+                echo "  ├─ Path:   ${serial}"
                 echo "  └─ Status: ${C_GREEN}ONLINE${NC}"
                 echo ""
-                echo "  ${C_NEON}┌─── FÜR printer.cfg KOPIEREN: ──────────────────┐${NC}"
+                echo "  ${C_NEON}┌─── COPY INTO printer.cfg: ─────────────────────┐${NC}"
                 echo "  ${C_NEON}│${NC}                                                ${C_NEON}│${NC}"
                 echo "  ${C_NEON}│${NC}  ${C_GREEN}[mcu]${NC}                                          ${C_NEON}│${NC}"
                 echo "  ${C_NEON}│${NC}  ${C_GREEN}serial: ${serial}${NC}"
@@ -653,38 +653,38 @@ function run_build_and_flash() {
                 found_mcu=1
             done
         else
-            echo "  (Keine USB-Serial Devices gefunden)"
+            echo "  (No USB serial devices found)"
         fi
 
         # --- Klipper Service wiederherstellen ---
         echo ""
-        echo "  3d) Klipper Service starten"
+        echo "  3d) Start the Klipper service"
         echo "  ─────────────────────────────────────────"
-        sudo systemctl start klipper || log_warn "Klipper Start fehlgeschlagen. Prüfe printer.cfg."
+        sudo systemctl start klipper || log_warn "Klipper failed to start. Check printer.cfg."
         clear_workflow_state
 
         if [ $found_mcu -eq 1 ]; then
             echo ""
             echo "  ${C_GREEN}╔═══════════════════════════════════════════════════╗${NC}"
             echo "  ${C_GREEN}║                                                   ║${NC}"
-            echo "  ${C_GREEN}║   ✅  WORKFLOW ABGESCHLOSSEN                      ║${NC}"
+            echo "  ${C_GREEN}║   ✅  WORKFLOW COMPLETE                           ║${NC}"
             echo "  ${C_GREEN}║                                                   ║${NC}"
-            echo "  ${C_GREEN}║   Phase 1: Vorbereitung     ✓                     ║${NC}"
+            echo "  ${C_GREEN}║   Phase 1: Preparation      ✓                     ║${NC}"
             echo "  ${C_GREEN}║   Phase 2: Build            ✓                     ║${NC}"
             echo "  ${C_GREEN}║   Phase 3: Flash & Deploy   ✓                     ║${NC}"
-            echo "  ${C_GREEN}║   MCU Verifiziert:          ✓                     ║${NC}"
+            echo "  ${C_GREEN}║   MCU verified:             ✓                     ║${NC}"
             echo "  ${C_GREEN}║                                                   ║${NC}"
-            echo "  ${C_GREEN}║   >> Kopiere die UUID/Serial oben in deine        ║${NC}"
-            echo "  ${C_GREEN}║      printer.cfg und starte Klipper neu.          ║${NC}"
+            echo "  ${C_GREEN}║   >> Copy the UUID/serial above into your         ║${NC}"
+            echo "  ${C_GREEN}║      printer.cfg and restart Klipper.             ║${NC}"
             echo "  ${C_GREEN}║                                                   ║${NC}"
             echo "  ${C_GREEN}╚═══════════════════════════════════════════════════╝${NC}"
         else
             echo ""
-            log_warn "MCU noch nicht sichtbar. Das kann normal sein."
-            echo "  Prüfe manuell:"
+            log_warn "MCU not visible yet. That can be normal."
+            echo "  Check manually:"
             echo "  - CAN:  ~/katapult/scripts/flashtool.py -i can0 -q"
             echo "  - USB:  ls /dev/serial/by-id/"
-            echo "  - BOOT-Jumper entfernt? Reset gedrückt?"
+            echo "  - BOOT jumper removed? Reset pressed?"
         fi
     fi
 
@@ -849,7 +849,7 @@ function flash_rp2040() {
             return 1
         fi
         if ! cp out/klipper.uf2 "$rp2_mount/"; then
-            log_error "Kopieren nach $rp2_mount fehlgeschlagen."
+            log_error "Copy to $rp2_mount failed."
             return 1
         fi
         log_success "Firmware copied! Board will reboot."
@@ -1027,7 +1027,7 @@ function flash_via_can() {
     # flag, because a UUID KATANA invents is a UUID nobody recorded.
     local uuid=""
     if ! katana_read_value uuid "  Enter UUID to flash: " "" \
-        "UUID aus der HATCH-Registry (~/.config/katana/registry/devices.json) verwenden"; then
+        "use the UUID from the HATCH registry (~/.config/katana/registry/devices.json)"; then
         return 1
     fi
     if [ -z "$uuid" ]; then

@@ -2,16 +2,16 @@
 # ==============================================================================
 # KATANAOS — MODULE INTEGRITY TEST HARNESS
 # ------------------------------------------------------------------------------
-# Prueft das Repository auf Vollstaendigkeit & Funktion, OHNE etwas am System
-# zu installieren oder am Shell-Design zu aendern. Reine statische Analyse:
+# Checks the repository for completeness and function WITHOUT installing
+# anything or changing the shell design. Pure static analysis:
 #
 #   1) Syntax-Check (bash -n) aller *.sh Dateien
-#   2) Sandbox-Load der kompletten Loader-Kette (wie katanaos.sh, aber ohne main)
-#   3) Aufloesung aller intern aufgerufenen Funktionen gegen die definierten
+#   2) sandbox load of the complete loader chain (like katanaos.sh, without main)
+#   3) resolution of every internally called function against the defined ones
 #      -> findet "command not found" Bugs (z.B. run_hardening_wizard) BEVOR sie
-#         im Live-Betrieb den globalen ERR-Trap ausloesen und das Tool crashen.
+#         trigger the global ERR trap in production and crash the tool.
 #
-# Exit 0 = alles gruen, Exit 1 = Fehler gefunden.
+# Exit 0 = all green, exit 1 = errors found.
 # ==============================================================================
 
 # `set -e` is deliberately NOT used here, and the omission is not an oversight:
@@ -71,20 +71,20 @@ while IFS= read -r f; do
     if bash -n "$f" 2>"$SYN_ERR"; then
         :
     else
-        fail "Syntaxfehler: ${f#"$KATANA_ROOT"/}"
+        fail "Syntax error: ${f#"$KATANA_ROOT"/}"
         sed 's/^/        /' "$SYN_ERR"
         SYNTAX_OK=0
     fi
 done < <(find "$KATANA_ROOT" -name '*.sh' -not -path '*/.git/*')
-[ "$SYNTAX_OK" = 1 ] && pass "Alle *.sh Dateien syntaktisch valide"
+[ "$SYNTAX_OK" = 1 ] && pass "All *.sh files are syntactically valid"
 
 # ==============================================================================
 echo ""
-echo "═══ TEST 2: SANDBOX LOAD (Module ohne System-Eingriff laden) ═══"
-# Wir laden in einer SUBSHELL mit Stub fuer alles, was das echte System anfasst,
-# und geben die definierten Funktionen aus.
+echo "═══ TEST 2: SANDBOX LOAD (load modules without touching the system) ═══"
+# Load in a SUBSHELL with stubs for everything that touches the real system,
+# and print the defined functions.
 DEFINED_FUNCS="$(
-    # --- Stubs fuer System-Tools, damit beim Sourcen nichts passiert ---
+    # --- Stubs for system tools, so nothing happens while sourcing ---
     # Invoked indirectly by the sourced modules, never by this file.
     # shellcheck disable=SC2329
     sudo()       { :; }
@@ -98,7 +98,7 @@ DEFINED_FUNCS="$(
 
     export TERM=xterm-256color
     set +e
-    # ERR-Trap NICHT setzen (wir wollen ja alle Module trotz Fehler laden)
+    # Do NOT set the ERR trap (all modules must load despite errors)
     for m in "${CORE_MODULES[@]}" "${OPT_MODULES[@]}"; do
         # shellcheck source=/dev/null
         [ -f "$KATANA_ROOT/$m" ] && source "$KATANA_ROOT/$m" 2>/dev/null
@@ -107,26 +107,26 @@ DEFINED_FUNCS="$(
 )"
 
 if [ -z "$DEFINED_FUNCS" ]; then
-    fail "Sandbox-Load lieferte keine Funktionen (Load fehlgeschlagen)"
+    fail "Sandbox load returned no functions (load failed)"
 else
     n=$(echo "$DEFINED_FUNCS" | grep -c .)
-    pass "Sandbox-Load OK — $n Funktionen definiert"
+    pass "Sandbox load OK — $n functions defined"
 fi
 
 # ==============================================================================
 echo ""
-echo "═══ TEST 3: FUNKTIONS-AUFLOESUNG (undefined function references) ═══"
-# Projekt-Funktionen folgen snake_case mit diesen Praefixen.
+echo "═══ TEST 3: FUNCTION RESOLUTION (undefined function references) ═══"
+# Project functions follow snake_case with these prefixes.
 PREFIX='run|do|dispatch|install|vault|update|check|setup|post|switch|require|handle|show|change|draw|box|sub|warn|print|menu|visible|exec|flash|render|build|enable|disable|view|manage|scan|inject|wait|uninstall|restore|backup|katana'
 
-# Tokens in KOMMANDO-Position (kein Variablen-Assignment, kein Argument):
+# Tokens in COMMAND position (no variable assignment, no argument):
 #   1) Zeilenanfang:        ^   <tok>
 #   2) case-Branch:         ...)  <tok> ;;
-#   3) nach then/else/do/{:  then <tok>
-#   4) nach &&/||:           ... && <tok>
+#   3) after then/else/do/{:  then <tok>
+#   4) after &&/||:           ... && <tok>
 extract_calls() {
     local f="$1"
-    # Kommentare weg + Zuweisungs-/Config-Zeilen (key = value) raus, dann Calls extrahieren
+    # Strip comments and assignment/config lines (key = value), then extract calls
     sed 's/#.*$//' "$f" | sed -E '/^[[:space:]]*[a-zA-Z_][a-zA-Z0-9_]*[[:space:]]*[:=]/d' | grep -oE \
         "(^[[:space:]]*|[)][[:space:]]+|(then|else|do)[[:space:]]+|[{][[:space:]]+|(&&|\|\|)[[:space:]]*)(${PREFIX})_[a-z0-9_]+([[:space:]]|;|\)|$)" \
       | grep -oE "(${PREFIX})_[a-z0-9_]+"
@@ -139,7 +139,7 @@ CALLED="$(
     done | sort -u
 )"
 
-# Tokens, die irgendwo per `declare -f X` / `type X` abgesichert sind -> optional.
+# Tokens guarded somewhere by `declare -f X` / `type X` -> optional.
 GUARDED="$(
     for m in "${CORE_MODULES[@]}" "${OPT_MODULES[@]}"; do
         f="$KATANA_ROOT/$m"; [ -f "$f" ] || continue
@@ -151,33 +151,33 @@ GUARDED="$(
 CRIT=0; WARN=0
 while IFS= read -r tok; do
     [ -z "$tok" ] && continue
-    # bereits definiert?
+    # already defined?
     echo "$DEFINED_FUNCS" | grep -qx "$tok" && continue
-    # echtes externes Kommando? (z.B. install_, build_ binaries gibt es i.d.R. nicht)
+    # a real external command? (install_/build_ binaries usually do not exist)
     command -v "$tok" >/dev/null 2>&1 && continue
 
     if echo "$GUARDED" | grep -qx "$tok"; then
-        echo -e "  ${YEL}[WARN]${NC} Verdrahtung tot (abgesichert via declare -f/type): ${YEL}${tok}()${NC}"
+        echo -e "  ${YEL}[WARN]${NC} dead wiring (guarded via declare -f/type): ${YEL}${tok}()${NC}"
         grep -rn --include='*.sh' -E "[)}][[:space:]]*${tok}\b|then[[:space:]]+${tok}\b|^[[:space:]]*${tok}\b" \
             "$KATANA_ROOT/core" "$KATANA_ROOT/modules" | grep -vE "declare -f|type[[:space:]]" \
             | sed 's/^/        /' | head -2
         WARN=$((WARN+1))
     else
-        fail "KRITISCH — ungeschuetzt aufgerufen, NICHT definiert: ${RED}${tok}()${NC}  (crasht via ERR-Trap)"
+        fail "CRITICAL — called unguarded, NOT defined: ${RED}${tok}()${NC}  (crashes via the ERR trap)"
         grep -rn --include='*.sh' -E "[)}][[:space:]]*${tok}\b|then[[:space:]]+${tok}\b|^[[:space:]]*${tok}\b" \
             "$KATANA_ROOT/core" "$KATANA_ROOT/modules" | sed 's/^/        /' | head -3
         CRIT=$((CRIT+1))
     fi
 done <<< "$CALLED"
 
-[ "$CRIT" -eq 0 ] && pass "Keine ungeschuetzten undefined-function Aufrufe (keine Crash-Pfade)"
-[ "$WARN" -gt 0 ] && echo -e "  ${YEL}-> $WARN abgesicherte Verdrahtungsfehler (Feature tot, kein Crash)${NC}"
+[ "$CRIT" -eq 0 ] && pass "No unguarded undefined-function calls (no crash paths)"
+[ "$WARN" -gt 0 ] && echo -e "  ${YEL}-> $WARN guarded wiring errors (feature dead, no crash)${NC}"
 
 # ==============================================================================
 echo ""
 echo "═══ TEST 4: PYTHON CORE (katana_core, Strangler Phase 1) ═══"
 if command -v python3 >/dev/null 2>&1; then
-    # 4a) Modul importierbar + CLI liefert valides JSON mit dokumentiertem Schema
+    # 4a) module importable + CLI returns valid JSON with the documented schema
     if PYTHONPATH="$KATANA_ROOT" python3 -m katana_core.env_check --json 2>/dev/null \
         | python3 -c '
 import json, sys
@@ -185,31 +185,31 @@ r = json.load(sys.stdin)
 assert isinstance(r["ready"], bool)
 assert {c["name"] for c in r["checks"]} >= {"not_root", "disk_space", "connectivity"}
 ' 2>/dev/null; then
-        pass "katana_core.env_check --json liefert valides Schema"
+        pass "katana_core.env_check --json returns a valid schema"
     else
-        # exit 1 (fatal findings) ist ok — nur kaputtes JSON/Import ist ein Fehler
+        # exit 1 (fatal findings) is fine — only broken JSON/import is an error
         if PYTHONPATH="$KATANA_ROOT" python3 -c "import katana_core.env_check" 2>/dev/null; then
-            pass "katana_core.env_check importierbar (CLI meldet fatal findings — Host-abhaengig, ok)"
+            pass "katana_core.env_check importable (CLI reports fatal findings — host-dependent, ok)"
         else
-            fail "katana_core.env_check nicht importierbar"
+            fail "katana_core.env_check not importable"
         fi
     fi
-    # 4b) config_check End-to-End: valide + kaputte Config gegen die CLI
+    # 4b) config_check end to end: valid and broken config against the CLI
     CFG_TMP=$(mktemp -d)
     printf '[server]\nport = 7125\n[authorization]\ntrusted_clients =\n    127.0.0.1\n' > "$CFG_TMP/moonraker.conf"
     printf '[mcu]\nserial: /dev/serial/by-id/usb-x\n[stepper_x]\nstep_pin: PA2\n[printer]\nkinematics: cartesian\nmax_velocity: 300\nmax_accel: 3000\n' > "$CFG_TMP/printer.cfg"
     if PYTHONPATH="$KATANA_ROOT" python3 -m katana_core.config_check \
         --moonraker "$CFG_TMP/moonraker.conf" --printer "$CFG_TMP/printer.cfg" --json >/dev/null 2>&1; then
-        pass "config_check: valide Config -> exit 0"
+        pass "config_check: valid config -> exit 0"
     else
-        fail "config_check: valide Config faelschlich abgelehnt"
+        fail "config_check: valid config wrongly rejected"
     fi
     printf '[file_manager]\n' > "$CFG_TMP/moonraker.conf"
     if PYTHONPATH="$KATANA_ROOT" python3 -m katana_core.config_check \
         --moonraker "$CFG_TMP/moonraker.conf" --json >/dev/null 2>&1; then
-        fail "config_check: kaputte Config (kein [server]) NICHT erkannt"
+        fail "config_check: broken config (no [server]) NOT detected"
     else
-        pass "config_check: kaputte Config -> exit 1 (erkannt)"
+        pass "config_check: broken config -> exit 1 (detected)"
     fi
     rm -rf "$CFG_TMP"
 
@@ -219,14 +219,14 @@ assert {c["name"] for c in r["checks"]} >= {"not_root", "disk_space", "connectiv
         if (cd "$KATANA_ROOT" && "$PYTEST_BIN" -q tests >/tmp/katana_pytest.out 2>&1); then
             pass "pytest: $(grep -oE '[0-9]+ passed' /tmp/katana_pytest.out | head -1)"
         else
-            fail "pytest-Suite fehlgeschlagen:"
+            fail "pytest suite failed:"
             tail -5 /tmp/katana_pytest.out | sed 's/^/        /'
         fi
     else
-        info "pytest nicht installiert — Python-Unit-Tests uebersprungen"
+        info "pytest not installed — Python unit tests skipped"
     fi
 else
-    info "python3 nicht installiert — Python-Core-Tests uebersprungen (Bash-Fallback aktiv)"
+    info "python3 not installed — Python core tests skipped (Bash fallback active)"
 fi
 
 # ==============================================================================
@@ -251,7 +251,7 @@ rm -f "$NEXUS_OUT"
 
 # ==============================================================================
 echo ""
-echo "═══ ERGEBNIS ═══"
-echo -e "  Bestanden: ${GREEN}${PASS}${NC}  |  Fehlgeschlagen: ${RED}${FAIL}${NC}"
+echo "═══ RESULT ═══"
+echo -e "  Passed: ${GREEN}${PASS}${NC}  |  Failed: ${RED}${FAIL}${NC}"
 echo ""
 [ "$FAIL" -eq 0 ] && exit 0 || exit 1

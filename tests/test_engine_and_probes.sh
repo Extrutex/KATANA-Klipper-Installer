@@ -429,5 +429,5 @@ check "shaketune hint names the [shaketune] section instead of AXES_MAP_CALIBRAT
     bash -c "grep -q '\[shaketune\] section' '$REPO_ROOT/modules/extras/tuning.sh' && ! grep -q \"Initialize with 'AXES_MAP_CALIBRATION'\" '$REPO_ROOT/modules/extras/tuning.sh'"
 
 echo ""
-echo "  Bestanden: ${GREEN}${PASS}${NC}  |  Fehlgeschlagen: ${RED}${FAIL}${NC}"
+echo "  Passed: ${GREEN}${PASS}${NC}  |  Failed: ${RED}${FAIL}${NC}"
 [ "$FAIL" -eq 0 ]

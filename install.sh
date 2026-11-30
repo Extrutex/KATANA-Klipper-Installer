@@ -18,7 +18,7 @@ NC='\033[0m'
 
 echo -e "${GREEN}/// KATANA Klipper Installer - Initializing... ///${NC}"
 
-# 1. Prüfen ob Git da ist
+# 1. Check that git is available
 if ! command -v git &> /dev/null; then
     echo "Installing Git..."
     sudo apt-get update
@@ -29,7 +29,7 @@ fi
 INSTALL_DIR="$HOME/KATANA-Klipper-Installer"
 REPO_URL="https://github.com/Extrutex/KATANA-Klipper-Installer.git"
 
-# 3. Klonen oder Updaten
+# 3. Clone or update
 if [ -d "$INSTALL_DIR/.git" ]; then
     echo -e "${GREEN}Updating KATANA...${NC}"
     if ! git -C "$INSTALL_DIR" pull --ff-only; then

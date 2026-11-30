@@ -346,7 +346,7 @@ function update_klipper_only() {
     # mid-print if one was running. The flash is now a separate decision from
     # the update, and declining it still leaves the host updated.
     if ! katana_confirm_destructive \
-        "  Gebaute Firmware jetzt auf den MCU flashen? [y/N]: " flash; then
+        "  Flash the built firmware to the MCU now? [y/N]: " flash; then
         log_info "Klipper updated and built. Firmware NOT flashed."
         log_info "Flash later via FORGE -> Build & Flash."
         katana_pause "  Press Enter..."
@@ -526,7 +526,7 @@ function run_repair_menu() {
                 if declare -f run_service_manager_menu > /dev/null; then
                     run_service_manager_menu
                 else
-                    log_error "Auto-Restart modul nicht geladen"
+                    log_error "Auto-restart module not loaded"
                     sleep 2
                 fi
                 ;;
@@ -615,7 +615,7 @@ function run_emergency_menu() {
                 if declare -f run_uninstaller > /dev/null; then
                     run_uninstaller
                 else
-                    log_error "Uninstaller modul nicht geladen"
+                    log_error "Uninstaller module not loaded"
                     sleep 2
                 fi
                 ;;
@@ -652,7 +652,7 @@ function dispatch_settings_menu() {
                 if declare -f setup_can_network > /dev/null; then
                     setup_can_network
                 else
-                    log_error "CAN Network modul nicht geladen."
+                    log_error "CAN network module not loaded."
                     sleep 2
                 fi
                 ;;
@@ -660,7 +660,7 @@ function dispatch_settings_menu() {
                 if declare -f run_engine_manager > /dev/null; then
                     run_engine_manager
                 else
-                    log_error "Engine Manager modul nicht geladen"
+                    log_error "Engine manager module not loaded"
                     sleep 2
                 fi
                 ;;
@@ -668,7 +668,7 @@ function dispatch_settings_menu() {
                 if declare -f run_uninstaller > /dev/null; then
                     run_uninstaller
                 else
-                    log_error "Uninstaller modul nicht geladen"
+                    log_error "Uninstaller module not loaded"
                     sleep 2
                 fi
                 ;;
@@ -689,7 +689,7 @@ function change_profile() {
     case "$ch" in
         1) INSTALL_PROFILE="minimal" ;;
         2) INSTALL_PROFILE="standard" ;;
-        *) log_error "Abbruch." ; sleep 1 ; return ;;
+        *) log_error "Cancelled." ; sleep 1 ; return ;;
     esac
     log_success "Profile Changed to $INSTALL_PROFILE"
     katana_pause "  Press Enter..."
