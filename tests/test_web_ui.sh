@@ -351,6 +351,25 @@ else
     diff <(printf '%s\n' "$before") <(nginx_state) | sed 's/^/        /'
 fi
 
+# nginx -t passes, but the service cannot start (port held by another
+# program): the same full rollback.
+new_home ng-rollback-start; debian_default; web_root mainsail
+before="$(nginx_state)"
+systemctl() {
+    printf 'systemctl %s\n' "$*" >> "$ROOT/calls.log"
+    case "$*" in "start nginx") return 1 ;; esac
+    return 0
+}
+rc=0; setup_nginx mainsail > "$ROOT/out" 2>&1 || rc=$?
+systemctl() { printf 'systemctl %s\n' "$*" >> "$ROOT/calls.log"; return "${STUB_SYSTEMCTL_RC:-0}"; }
+if [ "$rc" -ne 0 ] && [ "$(nginx_state)" = "$before" ] && grep -q "restored to its previous state" "$ROOT/out" \
+        && ! grep -q "Nginx configured for" "$ROOT/out"; then
+    pass "nginx -t passes but start fails: full rollback, state identical, no success"
+else
+    fail "rollback after a failed nginx start incomplete (rc=$rc)"
+    diff <(printf '%s\n' "$before") <(nginx_state) | sed 's/^/        /'
+fi
+
 # ------------------------------------------------------------------------------
 echo ""
 echo "  ─── 4. HORIZON removal ───"

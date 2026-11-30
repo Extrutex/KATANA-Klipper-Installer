@@ -852,7 +852,14 @@ EOF
     if sudo nginx -t; then
         if ! sudo systemctl enable nginx || ! sudo systemctl start nginx \
                 || ! sudo systemctl reload nginx; then
+            # e.g. the port is held by another service: nginx -t cannot see
+            # that. Put the previous configuration back and try to bring
+            # nginx up with it again.
             log_error "nginx accepted the config but could not be started/reloaded – $ui_type is NOT being served."
+            if _katana_nginx_rollback "$cfg_file" "$had_cfg" "$link" "$prev_link" "$default_link" "$default_target"; then
+                sudo systemctl reload nginx >/dev/null 2>&1 || sudo systemctl start nginx >/dev/null 2>&1 \
+                    || log_warn "nginx is not running with the restored configuration either – check: journalctl -u nginx"
+            fi
             return 1
         fi
         log_success "Nginx configured for $ui_type on port $port"
