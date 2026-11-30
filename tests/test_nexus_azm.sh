@@ -59,6 +59,10 @@ _nexus_klipper_active_units() {
     [ -n "$STUB_KLIPPER_UNITS" ] && printf '%s\n' "$STUB_KLIPPER_UNITS"
     return 0
 }
+# Running klippy.py processes (ps is never called for real): one command
+# line per line in STUB_KLIPPY_PROCS.
+STUB_KLIPPY_PROCS=""
+_nexus_klippy_processes() { [ -n "$STUB_KLIPPY_PROCS" ] && printf '%s\n' "$STUB_KLIPPY_PROCS"; return 0; }
 # STUB_KLIPPER_OWNER names the unit that runs this sandbox's printer.cfg;
 # units listed in STUB_KLIPPER_UNKNOWN_CFG have no determinable config; every
 # other unit runs another printer's config.
@@ -618,6 +622,7 @@ classify() {
             esac
         }
         _nexus_klipper_active_units() { printf 'klipper.service\n'; }
+        _nexus_klippy_processes() { return 0; }
         _nexus_stop_klipper_units() { printf 'STOPPED %s\n' "$*"; }
         printf 'n\nn\n' | _nexus_require_klipper_stopped "$2" 2>&1
         echo "RC=$?"
@@ -654,6 +659,56 @@ check "real detection: KLIPPER_ARGS environment file -> owner" \
 out="$(classify "$(x_exec "/usr/bin/custom-klipper-wrapper")" "$CL_PCFG")"
 check "real detection: no klippy.py at all -> unknown, refused" \
     'printf "%s" "$out" | grep -q "config could not be determined" && printf "%s" "$out" | grep -q "RC=1"'
+
+# klippy.py processes outside the recognised units (other unit name, Docker,
+# supervisor, by hand). No systemd unit is active in these cases.
+new_sandbox
+write_cfg_body
+cp "$PCFG" "$ROOT/orig_p1"
+STUB_KLIPPY_PROCS="/home/pi/klippy-env/bin/python /home/pi/klipper/klippy/klippy.py $PCFG -l /tmp/klippy.log"
+do_install 'y\n\n'
+check "process with this printer.cfg but no unit: refused, nothing changed" \
+    '[ "$RC" -eq 1 ] && cmp -s "$ROOT/orig_p1" "$PCFG" && grep -q "outside the recognised units runs with" "$HOME/out.log"'
+mkdir -p "$ROOT/foreign" && : > "$ROOT/foreign/printer.cfg"
+STUB_KLIPPY_PROCS="python /opt/klipper/klippy/klippy.py -a /tmp/uds2 $ROOT/foreign/printer.cfg"
+do_install 'y\n\n'
+check "process with a provably different config: allowed, installed" \
+    '[ "$RC" -eq 0 ] && [ "$(include_count "$PCFG")" -eq 1 ]'
+new_sandbox
+write_cfg_body
+cp "$PCFG" "$ROOT/orig_p2"
+STUB_KLIPPY_PROCS="python /klipper/klippy/klippy.py /opt/printer_data/config/printer.cfg"
+do_install 'y\n'
+check "process with an undeterminable config (e.g. container path): refused unattended" \
+    '[ "$RC" -eq 1 ] && cmp -s "$ROOT/orig_p2" "$PCFG" && grep -q "config could not be determined" "$HOME/out.log"'
+do_install 'y\ny\n\n'
+check "process with an undeterminable config, operator confirms: installed" \
+    '[ "$RC" -eq 0 ] && [ "$(include_count "$PCFG")" -eq 1 ]'
+STUB_KLIPPY_PROCS=""
+
+# The real process listing, with ps stubbed.
+procs_out="$( ( source "$KATANA_ROOT/modules/extras/nexus_azm.sh"
+    ps() { printf '%s\n' "/usr/sbin/sshd -D" "python /k/klippy/klippy.py /p/printer.cfg" "bash"; }
+    _nexus_klippy_processes ) )"
+check "process listing: only klippy.py command lines" '[ "$procs_out" = "python /k/klippy/klippy.py /p/printer.cfg" ]'
+
+# Option parser: optparse prefixes, clusters, '=' values, and what is unknown.
+cfg_arg() { ( source "$KATANA_ROOT/modules/extras/nexus_azm.sh"; _nexus_klippy_config_arg "$1" ); }
+check "parser: abbreviated long option --log FILE" '[ "$(cfg_arg "py klippy.py --log /tmp/l /a/p.cfg")" = "/a/p.cfg" ]'
+check "parser: long option with =value" '[ "$(cfg_arg "py klippy.py --api-server=/tmp/s /a/p.cfg")" = "/a/p.cfg" ]'
+check "parser: clustered short options -vl FILE" '[ "$(cfg_arg "py klippy.py -vl /tmp/l /a/p.cfg")" = "/a/p.cfg" ]'
+check "parser: attached short value -a/tmp/sock" '[ "$(cfg_arg "py klippy.py -a/tmp/s /a/p.cfg")" = "/a/p.cfg" ]'
+check "parser: ambiguous prefix --d -> unknown" '[ -z "$(cfg_arg "py klippy.py --d x /a/p.cfg")" ]'
+check "parser: unknown long option -> unknown" '[ -z "$(cfg_arg "py klippy.py --rotate-log-at-restart /a/p.cfg")" ]'
+check "parser: unknown short option -> unknown" '[ -z "$(cfg_arg "py klippy.py -x /a/p.cfg")" ]'
+check "parser: value option at the end with no positional -> unknown" '[ -z "$(cfg_arg "py klippy.py -l")" ]'
+
+# Relative config paths are never resolved against KATANA's working directory.
+cls() { ( source "$KATANA_ROOT/modules/extras/nexus_azm.sh"; cd "$1" && _nexus_classify_cfg "$2" "$3" ); }
+mkdir -p "$ROOT/rel/config" && : > "$ROOT/rel/config/printer.cfg"
+check "relative config path -> unknown even if it resolves from the cwd" \
+    '[ "$(cls "$ROOT/rel" config/printer.cfg "$ROOT/rel/config/printer.cfg")" = "unknown" ]'
+check "absolute same file -> own" '[ "$(cls "$ROOT" "$ROOT/rel/config/printer.cfg" "$ROOT/rel/config/printer.cfg")" = "own" ]'
 
 # ------------------------------------------------------------------------------
 echo ""

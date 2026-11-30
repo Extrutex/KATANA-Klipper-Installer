@@ -433,20 +433,126 @@ EOF
 }
 
 # Prints the first positional argument after klippy.py in a command line
-# (word-split on whitespace), or nothing.
+# (word-split on whitespace), or nothing. Follows klippy.py's optparse rules:
+#   value options  -i -I -a -l -o -d, --debuginput --input-tty --api-server
+#                  --logfile --debugoutput --dictionary
+#   flags          -v -h, --import-test --help
+#   long options may be abbreviated to an unambiguous prefix (--log), take
+#   their value as the next word or after '=', short options may be clustered
+#   (-vl FILE, -a/tmp/sock), and '--' ends the options.
+# Anything that cannot be parsed with certainty (unknown or ambiguous option,
+# a value option at the end) prints nothing, i.e. "unknown".
 function _nexus_klippy_config_arg() {
     printf '%s\n' "$1" | awk '
+        function fail() { bad = 1 }
         {
-            seen = 0; skip = 0
-            for (i = 1; i <= NF; i++) {
+            nlong = split("debuginput:v input-tty:v api-server:v logfile:v debugoutput:v dictionary:v import-test:f help:f", L, " ")
+            seen = 0; skip = 0; bad = 0; endopts = 0
+            for (i = 1; i <= NF && !bad; i++) {
                 t = $i
                 if (!seen) { if (t ~ /klippy\.py$/) seen = 1; continue }
                 if (skip) { skip = 0; continue }
-                if (t ~ /^-(i|I|a|l|o|d)$/ || t ~ /^--(debuginput|input-tty|api-server|logfile|debugoutput|dictionary)$/) { skip = 1; continue }
-                if (t ~ /^-/) continue
-                print t; exit
+                if (endopts || t !~ /^-/ || t == "-") { print t; exit }
+                if (t == "--") { endopts = 1; continue }
+                if (t ~ /^--/) {
+                    name = substr(t, 3); val = ""
+                    eq = index(name, "=")
+                    if (eq) { val = substr(name, eq + 1); name = substr(name, 1, eq - 1) }
+                    hits = 0; kind = ""
+                    for (k = 1; k <= nlong; k++) {
+                        split(L[k], P, ":")
+                        if (P[1] == name) { hits = 1; kind = P[2]; break }
+                        if (index(P[1], name) == 1) { hits++; kind = P[2] }
+                    }
+                    if (hits != 1) { fail(); break }
+                    if (kind == "v" && !eq) skip = 1
+                    if (kind == "f" && eq) { fail(); break }
+                    continue
+                }
+                # short option cluster
+                for (c = 2; c <= length(t); c++) {
+                    ch = substr(t, c, 1)
+                    if (ch == "v" || ch == "h") continue
+                    if (index("iIalod", ch)) {
+                        if (c == length(t)) skip = 1
+                        break
+                    }
+                    fail(); break
+                }
             }
-        }'
+            if (!bad && skip) bad = 1
+        }
+        END { }' | head -n 1
+}
+
+# Prints the command line of every running klippy.py process, one per line
+# (systemd, Docker containers on this kernel, supervisor, by hand alike).
+# Exit 1 when the process list cannot be read.
+function _nexus_klippy_processes() {
+    local procs
+    procs="$(ps -A -o args= 2>/dev/null)" || return 1
+    printf '%s\n' "$procs" | awk '/klippy\.py/ && !/awk / { print }'
+    return 0
+}
+
+# Classifies a config path reported by a unit or process against <pcfg>:
+# prints "own", "other" or "unknown". Only an absolute path that is the same
+# file (-ef, symlinks resolved) is "own"; only an absolute path to another
+# existing regular file is "other"; everything else is "unknown".
+function _nexus_classify_cfg() {
+    local cfg="$1" pcfg="$2"
+    case "$cfg" in
+        /*) ;;
+        *) printf 'unknown\n'; return 0 ;;
+    esac
+    if [ "$cfg" -ef "$pcfg" ]; then
+        printf 'own\n'
+    elif [ -f "$cfg" ]; then
+        printf 'other\n'
+    else
+        printf 'unknown\n'
+    fi
+}
+
+# After the units are dealt with: any klippy.py process that still runs with
+# this printer.cfg, or whose config cannot be shown to be another file, means
+# Klipper may be running outside the recognised units (other unit name,
+# Docker, supervisor, started by hand). 0 = safe, 1 = refused.
+function _nexus_check_klippy_processes() {
+    local pcfg="$1" procs line cfg
+    local -a own=() unknown=()
+    if ! procs="$(_nexus_klippy_processes)"; then
+        log_warn "Cannot read the process list to look for klippy.py."
+        _nexus_ask_yn "  Is no Klipper process using $pcfg? [y/N]: " && return 0
+        log_error "Klipper may still be running for $pcfg - nothing changed."
+        return 1
+    fi
+    while IFS= read -r line; do
+        [ -n "$line" ] || continue
+        cfg="$(_nexus_klippy_config_arg "$line")"
+        case "$(_nexus_classify_cfg "$cfg" "$pcfg")" in
+            own)     own+=("$line") ;;
+            other)   ;;
+            *)       unknown+=("$line") ;;
+        esac
+    done <<EOF
+$procs
+EOF
+    if [ "${#own[@]}" -gt 0 ]; then
+        log_error "A Klipper process outside the recognised units runs with $pcfg - nothing changed:"
+        printf '    %s\n' "${own[@]}"
+        echo "  Stop it (container, supervisor or by hand), then retry."
+        return 1
+    fi
+    if [ "${#unknown[@]}" -gt 0 ]; then
+        log_warn "klippy.py process(es) running whose config could not be determined:"
+        printf '    %s\n' "${unknown[@]}"
+        if ! _nexus_ask_yn "  Does none of these processes use $pcfg? [y/N]: "; then
+            log_error "Klipper may still be running for $pcfg - nothing changed."
+            return 1
+        fi
+    fi
+    return 0
 }
 
 function _nexus_stop_klipper_units() {
@@ -454,9 +560,14 @@ function _nexus_stop_klipper_units() {
 }
 
 # $1 = printer.cfg. 0 = the Klipper instance using it is stopped, 1 = not
-# stopped (or unknown and not confirmed). Sets NEXUS_STOPPED_UNITS when KATANA
-# stopped Klipper itself.
+# stopped (or unknown and not confirmed). Units first, then every remaining
+# klippy.py process. Sets NEXUS_STOPPED_UNITS when KATANA stopped Klipper.
 function _nexus_require_klipper_stopped() {
+    _nexus_require_klipper_units_stopped "$1" || return 1
+    _nexus_check_klippy_processes "$1"
+}
+
+function _nexus_require_klipper_units_stopped() {
     local pcfg="$1" units rc=0 u cfg
     local -a list=() others=() unknown=()
 
@@ -477,16 +588,10 @@ function _nexus_require_klipper_stopped() {
         # Same file (also through symlinks) -> ours. Provably another existing
         # file -> another printer. Anything else (empty, an option, missing,
         # relative) -> unknown, which blocks the edit.
-        case "$cfg" in
-            ''|-*) unknown+=("$u") ;;
-            *)
-                if [ "$cfg" -ef "$pcfg" ]; then
-                    list+=("$u")
-                elif [ -f "$cfg" ]; then
-                    others+=("$u")
-                else
-                    unknown+=("$u")
-                fi ;;
+        case "$(_nexus_classify_cfg "$cfg" "$pcfg")" in
+            own)   list+=("$u") ;;
+            other) others+=("$u") ;;
+            *)     unknown+=("$u") ;;
         esac
     done <<EOF
 $units
