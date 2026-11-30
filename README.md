@@ -140,11 +140,17 @@ Later firmware updates: `[2] FORGE → [3] Saved Boards Manager`.
 | `--profile` | `minimal` (Klipper + Moonraker) · `standard` (+ web UI) | `standard` |
 | `--ui` | `mainsail` · `fluidd` · `horizon` · `none` | `mainsail` |
 | `--yes`, `-y` | required for an actual install | — |
-| `--dry-run` | print the plan, change nothing | — |
+| `--dry-run` | print the plan, change nothing; checks the web UI source offline | — |
 
 Exit codes: `0` success · `1` a step failed (named on stderr) · `2` invalid
 invocation (unknown flag, missing value, removed profile `power`) · `3`
 `--yes` missing. An unknown flag aborts instead of being ignored.
+
+`--dry-run` also runs the offline part of the web UI source check (pinned
+version, checksum, mirror variables). A step that is certain to fail is shown
+as `BLOCKED: <reason>` — for example `3. horizon   BLOCKED: no pinned release` —
+and the dry run exits with `1`. A real run performs the same check before it
+installs anything, so it never stops halfway for a reason known up front.
 
 Unattended runs never ask: plain questions take their documented default,
 menus end, and destructive steps are refused unless
@@ -170,6 +176,10 @@ install an interface that has no released version in `configs/ui_versions.conf`.
 - **Multiple instances:** the instance manager creates additional
   `printer_data` instances; NEXUS stops only the Klipper unit that reads the
   `printer.cfg` it edits.
+- **Update service** (`update-service install`): needs systemd ≥ 236 and
+  polkit ≥ 0.106 with JavaScript rules — Raspberry Pi OS / Debian Bookworm or
+  Trixie. On Bullseye (polkit 0.105) the installation is refused; the
+  interactive menu and `update-api` work there.
 
 ## Safety model
 

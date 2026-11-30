@@ -362,9 +362,10 @@ fi
 # a) No release is pinned (version "-"): clear abort, no download attempted.
 CASE_UI=horizon CASE_SHA="" run_case "horizon-unpinned" "" "ok"
 if [ "$CASE_RC" -eq 1 ] && [ ! -e "$CASE_HOME/horizon" ] \
-        && grep -q "has no published release" "$CASE_OUT" \
+        && grep -q "step 'horizon' is BLOCKED: no pinned release" "$CASE_OUT" \
+        && [ ! -e "$CASE_HOME/klipper" ] && [ ! -e "$CASE_HOME/moonraker" ] \
         && ! grep -q "Deploying horizon" "$CASE_OUT"; then
-    pass "--ui horizon without a pinned release: exit 1, reason named, nothing downloaded"
+    pass "--ui horizon without a pinned release: blocked before Klipper, nothing installed or downloaded"
 else
     fail "--ui horizon without a pinned release did not abort cleanly (rc=$CASE_RC)"
 fi
@@ -376,7 +377,7 @@ echo '<html>horizon</html>' > "$FIXTURES/horizon-bundle/index.html"
 ( cd "$FIXTURES/horizon-bundle" && zip -qr "$FIXTURES/horizon.zip" . )
 CASE_UI=horizon run_case "horizon-mirror" "file://$FIXTURES/horizon.zip" "ok"
 if [ "$CASE_RC" -eq 1 ] && [ ! -e "$CASE_HOME/horizon" ] \
-        && grep -q "has no published release" "$CASE_OUT"; then
+        && grep -q "BLOCKED: no pinned release" "$CASE_OUT"; then
     pass "--ui horizon from a mirror does not bypass the missing release"
 else
     fail "--ui horizon from a mirror bypassed the version pin (rc=$CASE_RC)"

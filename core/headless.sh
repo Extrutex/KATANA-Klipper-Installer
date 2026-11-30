@@ -22,6 +22,8 @@
 #   1  a step failed (the failing step is named on stderr)
 #   2  the invocation itself was wrong (unknown flag, missing value)
 #   3  refused: --yes missing on a run that changes the system
+#   --dry-run exits 0 when every step could start, 1 when a step is BLOCKED
+#   (e.g. a web UI without a pinned release) - the same run would fail.
 
 # Exit codes, named so callers and tests agree on them.
 readonly KATANA_EXIT_OK=0
@@ -55,8 +57,34 @@ headless_removed_profile_hint() {
 headless_log() { printf '%s\n' "$*"; }
 headless_err() { printf '%s\n' "$*" >&2; }
 
-# Prints the plan a run would execute. Reads nothing, writes nothing, needs no
-# root — which is what makes the CLI testable off the target hardware.
+# Offline part of the web UI source check (configs/ui_versions.conf, checksum,
+# mirror variables) - no network, nothing written. Prints the reason a UI
+# step would fail, or nothing when it can start.
+headless_ui_blocked_reason() {
+    local ui="$1"
+    if ! declare -f katana_web_ui_source > /dev/null; then
+        printf '%s\n' "web UI module not loaded"
+        return 0
+    fi
+    (
+        __katana_first_error=""
+        log_error() { [ -n "$__katana_first_error" ] || __katana_first_error="$*"; }
+        log_info() { :; }
+        log_warn() { :; }
+        if katana_web_ui_source "$ui" > /dev/null 2>&1; then
+            exit 0
+        fi
+        if [ "${KATANA_UI_VERSION:-}" = "-" ]; then
+            printf '%s\n' "no pinned release"
+        else
+            printf '%s\n' "${__katana_first_error:-source check failed}"
+        fi
+    )
+}
+
+# Prints the plan a run would execute. Reads only the version pin file, writes
+# nothing, needs no root — which is what makes the CLI testable off the target
+# hardware. Returns 1 when a step is BLOCKED, i.e. the run would fail.
 headless_print_plan() {
     local profile="$1" ui="$2"
     local components
@@ -75,7 +103,7 @@ headless_print_plan() {
         headless_log "  ui:      none (profile $profile has no UI)"
     fi
     headless_log "  steps:"
-    local step=0
+    local step=0 blocked=0 reason
     local component
     for component in $components; do
         [[ "$component" == "ui" && "$ui" == "none" ]] && continue
@@ -83,10 +111,21 @@ headless_print_plan() {
         case "$component" in
             klipper)   headless_log "    $step. klipper" ;;
             moonraker) headless_log "    $step. moonraker" ;;
-            ui)        headless_log "    $step. $ui" ;;
+            ui)
+                reason="$(headless_ui_blocked_reason "$ui")"
+                if [[ -n "$reason" ]]; then
+                    headless_log "    $step. $ui   BLOCKED: $reason"
+                    blocked=1
+                else
+                    headless_log "    $step. $ui"
+                fi ;;
         esac
     done
     [[ $step -eq 0 ]] && headless_log "    (nothing to do)"
+    if [[ "$blocked" -eq 1 ]]; then
+        headless_log "  result:  BLOCKED — this run would fail; fix the step above first"
+        return 1
+    fi
     return 0
 }
 
@@ -257,8 +296,10 @@ run_headless_install() {
     esac
 
     if [[ "$dry_run" == "1" ]]; then
-        headless_print_plan "$profile" "$ui"
-        return $KATANA_EXIT_OK
+        if headless_print_plan "$profile" "$ui"; then
+            return $KATANA_EXIT_OK
+        fi
+        return $KATANA_EXIT_STEP_FAILED
     fi
 
     # An unattended run installs system packages and enables services. It does
@@ -268,6 +309,18 @@ run_headless_install() {
         headless_err "KATANA: refusing to install unattended without --yes."
         headless_err "        Preview the plan first: katanaos.sh install --profile $profile --dry-run"
         return $KATANA_EXIT_UNCONFIRMED
+    fi
+
+    # A web UI step that is certain to fail (no pinned release, no checksum,
+    # broken mirror settings) is detected before Klipper is installed, so a
+    # run never stops halfway for a reason known up front.
+    local blocked_reason
+    if [[ "$ui" != "none" && "$(headless_components_for "$profile")" == *ui* ]]; then
+        blocked_reason="$(headless_ui_blocked_reason "$ui")"
+        if [[ -n "$blocked_reason" ]]; then
+            headless_err "KATANA: step '$ui' is BLOCKED: $blocked_reason — nothing installed."
+            return $KATANA_EXIT_STEP_FAILED
+        fi
     fi
 
     if declare -f check_environment > /dev/null && ! check_environment; then

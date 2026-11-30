@@ -11,8 +11,10 @@ that fails must not exit 0, and a flag that was not understood must not be
 silently ignored.
 """
 
+
 from __future__ import annotations
 
+import os
 import subprocess
 from pathlib import Path
 
@@ -27,13 +29,18 @@ EXIT_USAGE = 2
 EXIT_UNCONFIRMED = 3
 
 
-def run(*args: str) -> subprocess.CompletedProcess:
+def run(*args: str, env_extra: dict | None = None) -> subprocess.CompletedProcess:
+    env = None
+    if env_extra:
+        env = {k: v for k, v in os.environ.items() if not k.startswith("KATANA_")}
+        env.update(env_extra)
     return subprocess.run(
         ["bash", str(SCRIPT), *args],
         cwd=REPO_ROOT,
         capture_output=True,
         text=True,
         timeout=60,
+        env=env,
     )
 
 
@@ -68,12 +75,30 @@ class TestPlan:
         assert "fluidd" in result.stdout
         assert "mainsail" not in result.stdout
 
-    def test_horizon_is_a_selectable_ui(self):
+    def test_horizon_without_a_pinned_release_is_blocked(self):
+        """No HORIZON release is pinned: the plan names the step that would fail."""
         result = run("install", "--profile", "standard", "--ui", "horizon", "--dry-run")
 
-        assert result.returncode == EXIT_OK
-        assert "3. horizon" in result.stdout
+        assert result.returncode == EXIT_STEP_FAILED
+        assert "3. horizon   BLOCKED: no pinned release" in result.stdout
         assert "mainsail" not in result.stdout
+
+    @pytest.mark.parametrize("ui", ["mainsail", "fluidd"])
+    def test_pinned_uis_pass_the_offline_source_check(self, ui: str):
+        result = run("install", "--profile", "standard", "--ui", ui, "--dry-run")
+
+        assert result.returncode == EXIT_OK
+        assert f"3. {ui}" in result.stdout
+        assert "BLOCKED" not in result.stdout
+
+    def test_a_mirror_without_checksum_is_blocked_in_the_plan(self):
+        result = run(
+            "install", "--profile", "standard", "--ui", "mainsail", "--dry-run",
+            env_extra={"KATANA_MAINSAIL_URL": "https://mirror.invalid/mainsail.zip"},
+        )
+
+        assert result.returncode == EXIT_STEP_FAILED
+        assert "BLOCKED: KATANA_MAINSAIL_URL is set without KATANA_MAINSAIL_SHA256" in result.stdout
 
     def test_a_dry_run_installs_nothing(self):
         """The plan must be printed without any step being executed."""

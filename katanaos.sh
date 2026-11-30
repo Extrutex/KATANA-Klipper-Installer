@@ -181,8 +181,8 @@ show_help() {
     echo "    ./katanaos.sh install --profile standard --dry-run"
     echo "    ./katanaos.sh install --profile minimal --ui none --yes"
     echo ""
-    echo "  Exit codes: 0 ok | 1 a step failed | 2 invalid invocation |"
-    echo "              3 --yes missing"
+    echo "  Exit codes: 0 ok | 1 a step failed (with --dry-run: a step is BLOCKED) |"
+    echo "              2 invalid invocation | 3 --yes missing"
     echo ""
 }
 
@@ -375,7 +375,7 @@ main() {
         exit "$headless_rc"
     fi
 
-    # 2. System initialisieren (Root-Check & Env-Validation)
+    # 2. Initialise the system (root check and environment validation)
     log_info "Initialising KATANA $KATANA_VERSION..."
     if ! check_environment; then
         log_error "Environment check failed. Aborting."
