@@ -116,6 +116,17 @@ function _engine_undo_move() {
     fi
 }
 
+# Klipper, Kalico and RatOS each speak the MCU protocol of their own source
+# tree: after a switch the host refuses an MCU that runs firmware built from
+# another engine. KATANA never flashes on its own here - it says so, before the
+# confirmation and again after the switch.
+function _engine_firmware_notice() {
+    local target="$1"
+    log_warn "MCU firmware: after switching to '$target', every MCU (mainboard, toolhead, CAN boards)"
+    log_warn "must run firmware built from the '$target' source tree. KATANA does not flash"
+    log_warn "automatically. Rebuild and flash each board: FORGE -> Build & Flash."
+}
+
 function switch_core() {
     local target="$1"
     local target_repo target_env klipper_kind env_kind adopt=0
@@ -176,6 +187,7 @@ function switch_core() {
     if [[ "$adopt" -eq 1 ]]; then
         plan="move ~/klipper -> $(katana_engine_repo klipper) and ~/klippy-env -> $(katana_engine_env klipper) (nothing is deleted), then $plan"
     fi
+    _engine_firmware_notice "$target"
     if ! katana_confirm_destructive \
         "  Switch engine to '$target'? Klipper stops; $plan. [y/N]: " \
         overwrite; then
@@ -221,11 +233,13 @@ function switch_core() {
 
     if ! exec_silent "Restarting Klipper Service" "sudo systemctl start klipper"; then
         log_error "The links point at '$target', but Klipper did not start. Check: journalctl -u klipper"
+        _engine_firmware_notice "$target"
         katana_pause "  Press Enter..."
         return 1
     fi
 
     log_success "Successfully switched to $target."
+    _engine_firmware_notice "$target"
     katana_pause "  Press Enter..."
     return 0
 }

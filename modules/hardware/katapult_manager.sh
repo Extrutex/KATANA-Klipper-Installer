@@ -6,7 +6,7 @@
 
 if [ -z "$KATANA_ROOT" ]; then
     KATANA_ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)"
-    source "$KATANA_ROOT/core/logger.sh"
+    source "$KATANA_ROOT/core/logging.sh"
 fi
 
 KATAPULT_DIR="$HOME/katapult"

@@ -261,6 +261,8 @@ run do_install_kalico
 : > "$LOG"
 ALLOW=overwrite run switch_core kalico
 check "switch to kalico: returns 0" test "$RC" -eq 0 || show_out
+check "switch to kalico: MCU firmware rebuild/flash notice shown, no flash run" \
+    bash -c "grep -q \"must run firmware built from the 'kalico' source tree\" '$OUT' && ! grep -qE 'make flash|flashtool|dfu-util' '$LOG'"
 check "switch to kalico: ~/klipper -> kalico_repo" link_is "$H/klipper" "$H/kalico_repo"
 check "switch to kalico: ~/klippy-env -> kalico_env" link_is "$H/klippy-env" "$H/kalico_env"
 check "switch to kalico: plain checkout adopted as klipper_repo, content intact" \
