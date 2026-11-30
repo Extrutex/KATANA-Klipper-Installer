@@ -68,9 +68,16 @@ class TestPlan:
         assert "fluidd" in result.stdout
         assert "mainsail" not in result.stdout
 
+    def test_horizon_is_a_selectable_ui(self):
+        result = run("install", "--profile", "standard", "--ui", "horizon", "--dry-run")
+
+        assert result.returncode == EXIT_OK
+        assert "3. horizon" in result.stdout
+        assert "mainsail" not in result.stdout
+
     def test_a_dry_run_installs_nothing(self):
         """The plan must be printed without any step being executed."""
-        result = run("install", "--profile", "power", "--dry-run")
+        result = run("install", "--profile", "standard", "--dry-run")
 
         assert result.returncode == EXIT_OK
         assert "plan" in result.stdout.lower()
@@ -102,6 +109,13 @@ class TestExitCodes:
 
         assert result.returncode == EXIT_USAGE
 
+    def test_the_removed_power_profile_names_its_replacement(self):
+        """'power' was identical to 'standard'; it fails loudly instead."""
+        result = run("install", "--profile", "power", "--dry-run")
+
+        assert result.returncode == EXIT_USAGE
+        assert "standard" in result.stderr
+
     def test_profile_without_a_value_is_a_usage_error(self):
         result = run("install", "--profile")
 
@@ -111,7 +125,7 @@ class TestExitCodes:
 class TestArgumentParsing:
     def test_every_argument_is_read_not_only_the_first(self):
         """Regression: handle_args inspected $1 alone, so --help was dropped."""
-        result = run("--profile", "power", "--help")
+        result = run("--profile", "standard", "--help")
 
         assert result.returncode == EXIT_OK
         assert "Usage" in result.stdout
@@ -138,7 +152,7 @@ class TestArgumentParsing:
             assert expected in result.stdout
 
 
-@pytest.mark.parametrize("profile", ["minimal", "standard", "power"])
+@pytest.mark.parametrize("profile", ["minimal", "standard"])
 def test_every_documented_profile_produces_a_plan(profile: str):
     result = run("install", "--profile", profile, "--dry-run")
 

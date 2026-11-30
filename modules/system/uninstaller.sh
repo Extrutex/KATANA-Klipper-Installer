@@ -157,9 +157,11 @@ function uninstall_webui() {
     sudo rm -f /etc/nginx/sites-enabled/katana
     sudo rm -f /etc/nginx/sites-enabled/mainsail
     sudo rm -f /etc/nginx/sites-enabled/fluidd
+    sudo rm -f /etc/nginx/sites-enabled/horizon
     sudo rm -f /etc/nginx/sites-available/katana
     sudo rm -f /etc/nginx/sites-available/mainsail
     sudo rm -f /etc/nginx/sites-available/fluidd
+    sudo rm -f /etc/nginx/sites-available/horizon
     
     sudo systemctl restart nginx 2>/dev/null
     

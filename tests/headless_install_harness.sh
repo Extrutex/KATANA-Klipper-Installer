@@ -6,8 +6,9 @@
 # then runs the real run_headless_install against a temporary prefix.
 #
 # What is REAL here (this is the point of the test):
-#   core/logging.sh, core/interaction.sh, core/headless.sh
-#   modules/ui/install_ui.sh          — download, unzip -t, staging, swap
+#   core/logging.sh, core/interaction.sh, core/integrity.sh, core/headless.sh
+#   modules/ui/install_ui.sh          — pinned source, download, SHA-256,
+#                                       unzip -t, path check, staging, swap
 #   modules/system/moonraker_update_manager.sh (sourced by do_install_mainsail)
 #   the step orchestration, the per-step subshell and the exit-code contract
 #
@@ -88,6 +89,8 @@ katana_install_stubs
 source "$KATANA_ROOT/core/logging.sh"
 # shellcheck source=/dev/null
 source "$KATANA_ROOT/core/interaction.sh"
+# shellcheck source=/dev/null
+source "$KATANA_ROOT/core/integrity.sh"
 # shellcheck source=/dev/null
 source "$KATANA_ROOT/core/headless.sh"
 # shellcheck source=/dev/null

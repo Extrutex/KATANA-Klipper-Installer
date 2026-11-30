@@ -154,7 +154,7 @@ set -uo pipefail
 export KATANA_ROOT="$REPO_ROOT" CORE_DIR="$REPO_ROOT/core" MODULES_DIR="$REPO_ROOT/modules"
 export CONFIGS_DIR="$REPO_ROOT/configs" KATANA_VERSION="test" INSTALL_PROFILE="standard"
 export LOG_FILE="$HOME/katana.log"
-for m in core/logging.sh core/interaction.sh core/ui_renderer.sh core/env_check.sh \
+for m in core/logging.sh core/interaction.sh core/integrity.sh core/ui_renderer.sh core/env_check.sh \
          core/engine_manager.sh core/dispatchers.sh core/headless.sh core/service_manager.sh; do
     # shellcheck disable=SC1090
     source "$REPO_ROOT/$m" || { echo "RUNNER load-error $m"; exit 90; }

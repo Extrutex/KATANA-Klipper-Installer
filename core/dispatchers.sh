@@ -19,6 +19,7 @@ function run_autopilot() {
     echo ""
     echo "  ${C_NEON}[1]${NC}  Mainsail   (Recommended)"
     echo "  ${C_NEON}[2]${NC}  Fluidd"
+    echo "  ${C_NEON}[3]${NC}  HORIZON    (nur mit freigegebenem Release, configs/ui_versions.conf)"
     echo ""
     
     # One of the few value prompts with a default that is already documented
@@ -26,11 +27,12 @@ function run_autopilot() {
     # told otherwise", and the menu marks it Recommended. So the default is
     # named here rather than arrived at by an empty read.
     local ui_choice="1"
-    katana_read_value ui_choice "  >> Select UI [1/2]: " "1" || true
+    katana_read_value ui_choice "  >> Select UI [1/2/3]: " "1" || true
 
     case "$ui_choice" in
         1|"") ui_choice="mainsail" ;;
         2) ui_choice="fluidd" ;;
+        3) ui_choice="horizon" ;;
         *) ui_choice="mainsail" ;;
     esac
     
@@ -78,6 +80,7 @@ function run_autopilot() {
     log_info "═══ STEP 3/3: ${ui_choice^^} ═══"
     local ui_function="do_install_mainsail"
     [ "$ui_choice" = "fluidd" ] && ui_function="do_install_fluidd"
+    [ "$ui_choice" = "horizon" ] && ui_function="do_install_horizon"
     if ! declare -f "$ui_function" > /dev/null; then
         log_error "${ui_choice^} install function not found!"
         return 1
@@ -133,6 +136,8 @@ function post_install_verify() {
         echo -e "  ${C_GREEN}✓${NC} Mainsail         INSTALLED"
     elif [ -d "$HOME/fluidd" ]; then
         echo -e "  ${C_GREEN}✓${NC} Fluidd           INSTALLED"
+    elif [ -d "$HOME/horizon" ]; then
+        echo -e "  ${C_GREEN}✓${NC} HORIZON          INSTALLED"
     else
         echo -e "  ${C_YELLOW}○${NC} Web UI           NOT INSTALLED"
     fi
@@ -625,7 +630,7 @@ function dispatch_settings_menu() {
     while true; do
         draw_header "SETTINGS"
 
-        echo "  ${C_GREEN}[1]${NC}  Profile                (minimal / standard / power)"
+        echo "  ${C_GREEN}[1]${NC}  Profile                (minimal / standard)"
         echo "  ${C_NEON}[2]${NC}  Terminal               (Colors / Theme)"
         echo "  ${C_NEON}[3]${NC}  Instance Manager       (Add/Remove Instances)"
         echo "  ${C_NEON}[4]${NC}  CAN-Bus                (Network Config)"
@@ -679,13 +684,11 @@ function change_profile() {
     echo "  Current: $INSTALL_PROFILE"
     echo "  [1] minimal   - Only Klipper + Moonraker"
     echo "  [2] standard  - Core + Mainsail (default)"
-    echo "  [3] power     - Everything"
     local ch
     katana_read_menu ch "  >> " "CHANGE PROFILE" || return
     case "$ch" in
         1) INSTALL_PROFILE="minimal" ;;
         2) INSTALL_PROFILE="standard" ;;
-        3) INSTALL_PROFILE="power" ;;
         *) log_error "Abbruch." ; sleep 1 ; return ;;
     esac
     log_success "Profile Changed to $INSTALL_PROFILE"

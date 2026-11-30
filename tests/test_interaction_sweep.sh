@@ -212,6 +212,23 @@ assert_refuses "full_uninstall"       full_uninstall
 assert_refuses "restore_backup"       restore_backup
 assert_refuses "disable_auto_restart" disable_auto_restart
 assert_refuses "do_remove_ui"         do_remove_ui
+assert_refuses "uninstall_horizon"    uninstall_horizon
+
+# HORIZON as web UI (menu and `install --ui horizon`). No HORIZON release is
+# pinned in configs/ui_versions.conf, so the install must stop before any
+# download: a refusal with a reason, not a curl against GitHub.
+assert_terminates "install_ui_stack (menu)" install_ui_stack
+assert_refuses "do_install_horizon (no pinned release)" do_install_horizon
+if grep -qE '^(curl|wget) ' "$P_CALLS" 2>/dev/null; then
+    fail "do_install_horizon: attempted a download without a pinned release"
+else
+    pass "do_install_horizon: no download attempted"
+fi
+if grep -q "kein veröffentlichtes Release" "$P_OUT"; then
+    pass "do_install_horizon: the missing release is named"
+else
+    fail "do_install_horizon: refusal does not name the missing release"
+fi
 assert_refuses "do_remove_crowsnest"  do_remove_crowsnest
 
 # switch_core replaces ~/klipper and ~/klippy-env with symlinks, deleting

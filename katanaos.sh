@@ -172,8 +172,8 @@ show_help() {
     echo "  ./katanaos.sh --help              Zeigt diese Hilfe an"
     echo ""
     echo "  Optionen:"
-    echo "    --profile <p>   minimal | standard | power   (Default: standard)"
-    echo "    --ui <u>        mainsail | fluidd | none     (Default: mainsail)"
+    echo "    --profile <p>   minimal | standard           (Default: standard)"
+    echo "    --ui <u>        mainsail | fluidd | horizon | none  (Default: mainsail)"
     echo "    --yes, -y       Ohne Rueckfrage installieren (fuer 'install' Pflicht)"
     echo "    --dry-run       Nur den Plan ausgeben, nichts veraendern"
     echo ""
@@ -187,7 +187,7 @@ show_help() {
 }
 
 # Parses the whole command line, not just $1. The previous version inspected
-# one argument, so "--profile power --help" silently ignored --help and an
+# one argument, so "--profile standard --help" silently ignored --help and an
 # unknown flag was accepted as if it had been understood — the worst failure
 # mode for a tool meant to run unattended, because the script reports success
 # for something it never did.
@@ -209,23 +209,26 @@ handle_args() {
         case "$1" in
             --profile)
                 if [[ -z "${2:-}" ]]; then
-                    echo "Fehler: --profile benoetigt ein Argument (minimal|standard|power)" >&2
+                    echo "Fehler: --profile benötigt ein Argument (minimal|standard)" >&2
                     exit 2
                 fi
                 case "$2" in
-                    minimal|standard|power) INSTALL_PROFILE="$2" ;;
-                    *) echo "Ungueltiges Profil: $2 (minimal|standard|power)" >&2; exit 2 ;;
+                    minimal|standard) INSTALL_PROFILE="$2" ;;
+                    power)
+                        echo "Profil 'power' wurde entfernt: es war identisch mit 'standard'. Verwende --profile standard." >&2
+                        exit 2 ;;
+                    *) echo "Ungültiges Profil: $2 (minimal|standard)" >&2; exit 2 ;;
                 esac
                 shift 2
                 ;;
             --ui)
                 if [[ -z "${2:-}" ]]; then
-                    echo "Fehler: --ui benoetigt ein Argument (mainsail|fluidd|none)" >&2
+                    echo "Fehler: --ui benötigt ein Argument (mainsail|fluidd|horizon|none)" >&2
                     exit 2
                 fi
                 case "$2" in
-                    mainsail|fluidd|none) HEADLESS_UI="$2" ;;
-                    *) echo "Ungueltige UI: $2 (mainsail|fluidd|none)" >&2; exit 2 ;;
+                    mainsail|fluidd|horizon|none) HEADLESS_UI="$2" ;;
+                    *) echo "Ungültige UI: $2 (mainsail|fluidd|horizon|none)" >&2; exit 2 ;;
                 esac
                 shift 2
                 ;;
@@ -250,6 +253,7 @@ handle_args() {
 # Lädt Core-Module sicher (die UI Renderer sollten später keine Business-Logik mehr enthalten!)
 require_module "$CORE_DIR/logging.sh"
 require_module "$CORE_DIR/interaction.sh"
+require_module "$CORE_DIR/integrity.sh"
 require_module "$CORE_DIR/ui_renderer.sh"
 require_module "$CORE_DIR/env_check.sh"
 require_module "$CORE_DIR/engine_manager.sh"

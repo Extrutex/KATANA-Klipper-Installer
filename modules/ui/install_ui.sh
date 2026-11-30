@@ -8,11 +8,13 @@ function install_ui_stack() {
         echo ""
         echo "  [1] Install Mainsail"
         echo "  [2] Install Fluidd"
+        echo "  [3] Install HORIZON"
         echo ""
         echo "  --- Uninstall / Reinstall ---"
-        echo "  [3] Uninstall Mainsail"
-        echo "  [4] Uninstall Fluidd"
-        echo "  [5] Uninstall ALL UIs"
+        echo "  [4] Uninstall Mainsail"
+        echo "  [5] Uninstall Fluidd"
+        echo "  [6] Uninstall HORIZON"
+        echo "  [7] Uninstall ALL UIs"
         echo ""
         echo "  [B] Back"
         echo ""
@@ -21,9 +23,11 @@ function install_ui_stack() {
         case $ch in
             1) do_install_mainsail ;;
             2) do_install_fluidd ;;
-            3) uninstall_mainsail ;;
-            4) uninstall_fluidd ;;
-            5) uninstall_all_ui ;;
+            3) do_install_horizon ;;
+            4) uninstall_mainsail ;;
+            5) uninstall_fluidd ;;
+            6) uninstall_horizon ;;
+            7) uninstall_all_ui ;;
             [bB]) return ;;
             *) log_error "Invalid Selection" ;;
         esac
@@ -33,33 +37,144 @@ function install_ui_stack() {
 # ==============================================================================
 # WEB UI BUNDLE DEPLOYMENT
 # ------------------------------------------------------------------------------
-# Mainsail and Fluidd are both shipped as a release ZIP of a static site. The
-# previous implementation ("Simplified placeholder logic as real logic was
-# lost") checked no exit code at all: wget, unzip and rm could each fail and the
-# function still logged success. A 404, a truncated download or a full disk
-# produced an empty $HOME/mainsail, a green log line and an nginx vhost serving
-# nothing — the failure surfaced days later as a blank browser tab.
+# Mainsail, Fluidd and HORIZON are all shipped as a release ZIP of a static
+# site. The previous implementation ("Simplified placeholder logic as real
+# logic was lost") checked no exit code at all: wget, unzip and rm could each
+# fail and the function still logged success. A 404, a truncated download or a
+# full disk produced an empty $HOME/mainsail, a green log line and an nginx
+# vhost serving nothing — the failure surfaced days later as a blank browser
+# tab.
+#
+# Versions are pinned. Downloading releases/latest meant two hosts provisioned
+# a day apart ran different UIs, and nothing verified what arrived. Every UI
+# now has exactly one version and one SHA-256 in configs/ui_versions.conf, the
+# archive is verified before it is extracted, and a missing version or
+# checksum aborts the installation instead of installing something unverified.
 # ==============================================================================
 
-# Release URL per UI, overridable via environment.
-#
-# The override is not a test hook bolted on: a shop that provisions printers
-# behind a corporate proxy or on an isolated production line needs to install
-# from an internal mirror, and pinning a known-good release is how a fleet stays
-# on one version. It also lets the headless test run without network.
-function katana_web_ui_url() {
-    local ui_type="$1"
-    case "$ui_type" in
-        mainsail)
-            printf '%s\n' "${KATANA_MAINSAIL_URL:-https://github.com/mainsail-crew/mainsail/releases/latest/download/mainsail.zip}"
-            ;;
-        fluidd)
-            printf '%s\n' "${KATANA_FLUIDD_URL:-https://github.com/fluidd-core/fluidd/releases/latest/download/fluidd.zip}"
-            ;;
-        *)
+# Path of the pin file. KATANA_ROOT is set in every context that loads this
+# module (katanaos.sh, the test harnesses).
+function katana_ui_versions_file() {
+    printf '%s\n' "${KATANA_ROOT:?KATANA_ROOT not set}/configs/ui_versions.conf"
+}
+
+# Reads the pin of <ui> from configs/ui_versions.conf. The file is parsed line
+# by line and every field is validated — it is never sourced.
+# Sets KATANA_UI_REPO, KATANA_UI_ASSET, KATANA_UI_VERSION, KATANA_UI_SHA256
+# ("-" stands for "not set"). Returns 1 with a message when the entry is
+# missing or malformed.
+function katana_ui_pin() {
+    local want="$1" file line ui repo asset version sha extra found=0
+    file="$(katana_ui_versions_file)" || return 1
+    if [ ! -f "$file" ]; then
+        log_error "Versionsdatei fehlt: $file"
+        return 1
+    fi
+    while IFS= read -r line || [ -n "$line" ]; do
+        line="${line%$'\r'}"
+        case "$line" in ''|'#'*) continue ;; esac
+        extra=""
+        read -r ui repo asset version sha extra <<<"$line"
+        [ "$ui" = "$want" ] || continue
+        if [ "$found" -eq 1 ]; then
+            log_error "$want: mehr als ein Eintrag in $file – nicht eindeutig."
             return 1
-            ;;
+        fi
+        found=1
+        if [ -n "$extra" ] || [ -z "$sha" ]; then
+            log_error "$want: Eintrag in $file hat nicht genau 5 Spalten."
+            return 1
+        fi
+        if [[ ! "$repo" =~ ^[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+$ ]]; then
+            log_error "$want: ungültiges Repo '$repo' in $file."
+            return 1
+        fi
+        if [[ ! "$asset" =~ ^[A-Za-z0-9_.-]+\.zip$ ]]; then
+            log_error "$want: ungültiges Asset '$asset' in $file."
+            return 1
+        fi
+        if [ "$version" != "-" ] && [[ ! "$version" =~ ^v?[0-9][0-9A-Za-z.+-]*$ ]]; then
+            log_error "$want: ungültige Version '$version' in $file."
+            return 1
+        fi
+        if [ "$sha" != "-" ] && [ "$sha" != "release" ] && ! katana_sha256_valid "$sha"; then
+            log_error "$want: ungültige Prüfsumme '$sha' in $file (64 Hex-Zeichen, 'release' oder '-')."
+            return 1
+        fi
+        KATANA_UI_REPO="$repo"
+        KATANA_UI_ASSET="$asset"
+        KATANA_UI_VERSION="$version"
+        KATANA_UI_SHA256="$sha"
+    done < "$file"
+    if [ "$found" -eq 0 ]; then
+        log_error "$want: kein Eintrag in $file."
+        return 1
+    fi
+    return 0
+}
+
+# Resolves where <ui> is downloaded from and how it is verified.
+# Sets KATANA_UI_URL and KATANA_UI_EXPECTED, where KATANA_UI_EXPECTED is either
+# a 64-hex checksum or "release" (read it from "$KATANA_UI_URL.sha256").
+#
+# Mirror override, for shops behind a proxy or on an isolated line:
+#   KATANA_<UI>_URL     replaces the GitHub URL (https:// or file://)
+#   KATANA_<UI>_SHA256  checksum for that URL; without it the pinned checksum
+#                       applies, i.e. the mirror must serve the pinned file
+# A checksum override without a URL override is refused: it would silently
+# accept a different file from the official source.
+function katana_web_ui_source() {
+    local ui_type="$1" upper url_var sha_var url_override sha_override
+    case "$ui_type" in
+        mainsail|fluidd|horizon) ;;
+        *) log_error "Unbekannte Weboberfläche '$ui_type'."; return 1 ;;
     esac
+    katana_ui_pin "$ui_type" || return 1
+
+    upper="$(printf '%s' "$ui_type" | tr '[:lower:]' '[:upper:]')"
+    url_var="KATANA_${upper}_URL"
+    sha_var="KATANA_${upper}_SHA256"
+    url_override="${!url_var:-}"
+    sha_override="${!sha_var:-}"
+
+    if [ -n "$sha_override" ] && [ -z "$url_override" ]; then
+        log_error "$sha_var ist gesetzt, $url_var nicht – eine Prüfsumme ersetzt man nur zusammen mit der Quelle."
+        return 1
+    fi
+
+    if [ -n "$url_override" ]; then
+        case "$url_override" in
+            https://*|file://*) ;;
+            *) log_error "$url_var muss mit https:// oder file:// beginnen."; return 1 ;;
+        esac
+        KATANA_UI_URL="$url_override"
+        if [ -n "$sha_override" ]; then
+            sha_override="$(printf '%s' "$sha_override" | tr 'A-F' 'a-f')"
+            if ! katana_sha256_valid "$sha_override"; then
+                log_error "$sha_var ist keine gültige SHA-256 (64 Hex-Zeichen)."
+                return 1
+            fi
+            KATANA_UI_EXPECTED="$sha_override"
+            return 0
+        fi
+    else
+        if [ "$KATANA_UI_VERSION" = "-" ]; then
+            log_error "$ui_type: keine feste Version freigegeben ($(katana_ui_versions_file))."
+            if [ "$ui_type" = "horizon" ]; then
+                log_error "HORIZON hat noch kein veröffentlichtes Release mit $KATANA_UI_ASSET und $KATANA_UI_ASSET.sha256."
+                log_error "Erst das Release veröffentlichen, dann den Tag in der Versionsdatei eintragen."
+            fi
+            return 1
+        fi
+        KATANA_UI_URL="https://github.com/$KATANA_UI_REPO/releases/download/$KATANA_UI_VERSION/$KATANA_UI_ASSET"
+    fi
+
+    if [ "$KATANA_UI_SHA256" = "-" ]; then
+        log_error "$ui_type: keine Prüfsumme eingetragen ($(katana_ui_versions_file)) – ungeprüft wird nichts installiert."
+        return 1
+    fi
+    KATANA_UI_EXPECTED="$KATANA_UI_SHA256"
+    return 0
 }
 
 # Downloads <url> to <dest>. curl and wget are both accepted because the target
@@ -69,12 +184,18 @@ function katana_fetch_url() {
 
     if command -v curl >/dev/null 2>&1; then
         # --fail: an HTTP 404 must not be written to disk as a 9-byte "file"
-        # and then fail confusingly in unzip. -L follows the release redirect.
-        curl -fsSL --retry 2 --connect-timeout 20 -o "$dest" "$url"
+        # and then fail confusingly in unzip. -L follows the release redirect,
+        # but only to https (same policy as the update-api).
+        curl -fsSL --proto '=https,file' --proto-redir '=https' --retry 2 \
+            --connect-timeout 20 -o "$dest" "$url"
         return $?
     fi
 
     if command -v wget >/dev/null 2>&1; then
+        case "$url" in
+            https://*) ;;
+            *) log_error "wget kann nur https:// laden: $url"; return 1 ;;
+        esac
         wget -q --tries=3 --timeout=20 -O "$dest" "$url"
         return $?
     fi
@@ -91,11 +212,14 @@ function katana_fetch_url() {
 #      turns the last step into a cross-device copy that can fail halfway and
 #      leave exactly the broken half-install this function exists to prevent.
 #   2. download with a checked exit code
-#   3. `unzip -t` before extracting, so a truncated or corrupted archive is
-#      named as such instead of producing a partial tree
-#   4. extract, then verify index.html actually exists — a ZIP that unpacks
+#   3. verify the SHA-256 (pinned, or from <asset>.sha256 of the same release)
+#      before anything reads the archive's content
+#   4. `unzip -t` and a path check (no absolute paths, '..', symlinks), so a
+#      truncated, corrupted or hostile archive is named as such instead of
+#      producing a partial tree
+#   5. extract, then verify index.html actually exists — a ZIP that unpacks
 #      cleanly but is not a web bundle is still a failed install
-#   5. swap into place, keeping the previous version until the new one is in
+#   6. swap into place, keeping the previous version until the new one is in
 #
 # The body runs in a subshell so `trap ... EXIT` cleans the staging directory on
 # every exit path including failure, without installing an EXIT trap into the
@@ -105,12 +229,13 @@ function katana_fetch_url() {
 function install_web_ui_bundle() {
     local ui_type="$1"
     local install_dir="$2"
-    local url
 
-    if ! url="$(katana_web_ui_url "$ui_type")"; then
-        log_error "Unknown web UI '$ui_type'."
+    if ! katana_web_ui_source "$ui_type"; then
+        log_error "$ui_type: Quelle oder Prüfsumme nicht festgelegt – Abbruch, nichts verändert."
         return 1
     fi
+    local url="$KATANA_UI_URL" expected_pin="$KATANA_UI_EXPECTED"
+    local version="$KATANA_UI_VERSION"
 
     log_info "Deploying $ui_type from $url"
 
@@ -135,10 +260,30 @@ function install_web_ui_bundle() {
             exit 1
         fi
 
+        expected="$expected_pin"
+        if [ "$expected" = "release" ]; then
+            if ! katana_fetch_url "$url.sha256" "$staging/bundle.zip.sha256"; then
+                log_error "$ui_type: Prüfsumme $url.sha256 nicht abrufbar – ungeprüft wird nichts installiert."
+                exit 1
+            fi
+            if ! expected="$(katana_sha256_from_sumfile "$staging/bundle.zip.sha256")"; then
+                log_error "$ui_type: $url.sha256 enthält keine gültige SHA-256."
+                exit 1
+            fi
+        fi
+        if ! katana_sha256_verify "$archive" "$expected"; then
+            log_error "$ui_type: SHA-256 stimmt nicht (erwartet $expected, erhalten ${KATANA_SHA256_ACTUAL:-?}) – Abbruch vor dem Entpacken."
+            exit 1
+        fi
+
         # Integrity before extraction: unzip -t reads the central directory and
         # CRCs every member, which is what catches a truncated transfer.
         if ! unzip -tqq "$archive" >>"${LOG_FILE:-/dev/null}" 2>&1; then
             log_error "$ui_type: archive is corrupt (failed unzip -t) — download incomplete or not a ZIP."
+            exit 1
+        fi
+        if ! katana_zip_safe "$archive"; then
+            log_error "$ui_type: Archiv enthält absolute Pfade, '..', Symlinks oder Sonderdateien – abgelehnt."
             exit 1
         fi
 
@@ -146,10 +291,24 @@ function install_web_ui_bundle() {
             log_error "$ui_type: extraction failed — check free disk space and permissions on $parent_dir."
             exit 1
         fi
+        if ! katana_tree_plain "$staging/payload"; then
+            log_error "$ui_type: entpackter Baum enthält Symlinks oder Sonderdateien – abgelehnt."
+            exit 1
+        fi
 
         if [ ! -f "$staging/payload/index.html" ]; then
             log_error "$ui_type: archive contains no index.html — this is not a $ui_type web bundle."
             exit 1
+        fi
+
+        # HORIZON bundles are managed by the update-api afterwards; it only
+        # ever replaces a directory carrying the marker or a .version file
+        # (ua_web_managed in modules/system/update_api.sh).
+        if [ "$ui_type" = "horizon" ]; then
+            if [ ! -f "$staging/payload/.version" ] && [ "$version" != "-" ]; then
+                printf '%s\n' "$version" > "$staging/payload/.version"
+            fi
+            printf 'managed by KATANA install_ui\n' > "$staging/payload/.horizon-install"
         fi
 
         # Swap. The previous install is kept aside until the new tree is in
@@ -235,6 +394,31 @@ function do_install_fluidd() {
     katana_pause
 }
 
+# HORIZON: same pipeline as Mainsail/Fluidd (pinned version, SHA-256 from the
+# release's horizon.zip.sha256, KATANA's nginx vhost). No Moonraker update
+# manager entry: HORIZON releases carry no release_info.json for Moonraker's
+# web updater. Updates go through `katanaos.sh update-api upgrade -- horizon`
+# (docs/UPDATE_API.md), which verifies the same checksum file.
+function do_install_horizon() {
+    log_info "Installing HORIZON..."
+
+    local install_dir="$HOME/horizon"
+    if [ -d "$install_dir" ] && [ -f "$install_dir/index.html" ]; then
+        log_warn "HORIZON already exists at $install_dir — skipping download."
+    elif ! install_web_ui_bundle "horizon" "$install_dir"; then
+        log_error "HORIZON installation aborted."
+        return 1
+    fi
+
+    if ! setup_nginx "horizon"; then
+        log_error "HORIZON: nginx configuration failed."
+        return 1
+    fi
+
+    log_success "HORIZON Installed. Updates: ./katanaos.sh update-api upgrade -- horizon"
+    katana_pause
+}
+
 
 
 function uninstall_mainsail() {
@@ -267,6 +451,20 @@ function uninstall_fluidd() {
     katana_pause
 }
 
+function uninstall_horizon() {
+    draw_header "UNINSTALL HORIZON"
+    echo ""
+    # Same rule as uninstall_mainsail.
+    if ! katana_confirm_destructive "  Uninstall HORIZON? [y/N]: " uninstall; then return 1; fi
+
+    log_info "Removing HORIZON..."
+    rm -rf "$HOME/horizon"
+    sudo rm -f /etc/nginx/sites-enabled/horizon /etc/nginx/sites-available/horizon
+    sudo systemctl restart nginx
+    draw_success "HORIZON uninstalled."
+    katana_pause
+}
+
 function uninstall_all_ui() {
     draw_header "UNINSTALL ALL UIs"
     echo ""
@@ -277,6 +475,7 @@ function uninstall_all_ui() {
     rm -rf "$HOME/mainsail" "$HOME/fluidd" "$HOME/horizon"
     sudo rm -f /etc/nginx/sites-enabled/mainsail /etc/nginx/sites-available/mainsail
     sudo rm -f /etc/nginx/sites-enabled/fluidd /etc/nginx/sites-available/fluidd
+    sudo rm -f /etc/nginx/sites-enabled/horizon /etc/nginx/sites-available/horizon
     sudo systemctl restart nginx
     draw_success "All UIs uninstalled."
     katana_pause
@@ -293,7 +492,11 @@ function do_remove_ui() {
 }
 
 function setup_nginx() {
-    local ui_type="$1" # mainsail or fluidd
+    local ui_type="$1" # mainsail, fluidd or horizon
+    case "$ui_type" in
+        mainsail|fluidd|horizon) ;;
+        *) log_error "setup_nginx: unknown web UI '$ui_type'."; return 1 ;;
+    esac
     log_info "Configuring Nginx for $ui_type..."
     
     # Check if nginx is installed
@@ -312,13 +515,14 @@ function setup_nginx() {
     local default_flag="default_server"
     
     # Check if another UI is already using port 80
-    if [ -f /etc/nginx/sites-available/mainsail ] && [ "$ui_type" != "mainsail" ]; then
-        port=81
-        default_flag=""
-    elif [ -f /etc/nginx/sites-available/fluidd ] && [ "$ui_type" != "fluidd" ]; then
-        port=81
-        default_flag=""
-    fi
+    local other
+    for other in mainsail fluidd horizon; do
+        if [ "$other" != "$ui_type" ] && [ -f "/etc/nginx/sites-available/$other" ]; then
+            port=81
+            default_flag=""
+            break
+        fi
+    done
     
     # Check nginx ports already configured
     local existing_ports=$(grep -r "listen" /etc/nginx/sites-enabled/ 2>/dev/null | grep -oP '\d+' | sort -u || true)

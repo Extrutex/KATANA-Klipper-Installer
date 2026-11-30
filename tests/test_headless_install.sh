@@ -93,13 +93,38 @@ mkdir -p "$FIXTURES/notaui"
 echo 'readme' > "$FIXTURES/notaui/README.txt"
 ( cd "$FIXTURES/notaui" && zip -qr "$FIXTURES/mainsail-noindex.zip" . )
 
+# SHA-256 of a file:// fixture, so the mirror override can name the checksum
+# of exactly the file it serves. A URL that points nowhere gets a well-formed
+# dummy: the download fails before the checksum is ever compared.
+fixture_sha() {
+    local path="${1#file://}"
+    if [ -f "$path" ]; then
+        shasum -a 256 "$path" | cut -d' ' -f1
+    else
+        printf '%064d\n' 0
+    fi
+}
+
 # ------------------------------------------------------------------------------
-# run_case <name> <mainsail-url> <mode>
+# run_case <name> <url> <mode>
 #   Executes the harness in a fresh prefix with stdin closed. Sets, for the
 #   assertions that follow: CASE_RC, CASE_HOME, CASE_OUT.
+#
+#   CASE_UI   web UI to install (default mainsail)
+#   CASE_SHA  checksum passed as KATANA_<UI>_SHA256; unset = the fixture's
+#             own SHA-256, empty = none (the pinned value applies)
+#   An empty <url> passes no URL override: the pinned GitHub source applies.
 # ------------------------------------------------------------------------------
 run_case() {
     local name="$1" url="$2" mode="${3:-ok}"
+    local ui="${CASE_UI:-mainsail}" upper sha=""
+
+    upper="$(printf '%s' "$ui" | tr '[:lower:]' '[:upper:]')"
+    if [ -n "${CASE_SHA+x}" ]; then
+        sha="$CASE_SHA"
+    elif [ -n "$url" ]; then
+        sha="$(fixture_sha "$url")"
+    fi
 
     CASE_HOME="$WORKROOT/$name/home"
     CASE_OUT="$WORKROOT/$name/output.txt"
@@ -113,7 +138,9 @@ run_case() {
         TERM=dumb \
         KATANA_ROOT="$REPO_ROOT" \
         LOG_FILE="$WORKROOT/$name/katana.log" \
-        KATANA_MAINSAIL_URL="$url" \
+        KATANA_TEST_UI="$ui" \
+        ${url:+"KATANA_${upper}_URL=$url"} \
+        ${sha:+"KATANA_${upper}_SHA256=$sha"} \
         bash "$HARNESS" "$mode" > "$CASE_OUT" 2>&1 < /dev/null
     CASE_RC=$?
 }
@@ -228,6 +255,141 @@ if [ "$CASE_RC" -ne 0 ]; then
     pass "archive without index.html fails the run (exit $CASE_RC)"
 else
     fail "archive without index.html exited 0 — an empty web root would be served"
+fi
+
+# ------------------------------------------------------------------------------
+# 3b. Pinned versions and checksums (configs/ui_versions.conf). The archive is
+#     verified before it is opened; a missing version or checksum aborts with a
+#     message instead of installing something unverified.
+# ------------------------------------------------------------------------------
+CASE_SHA="$(printf '%064d' 0)" run_case "badsum" "file://$FIXTURES/mainsail.zip" "ok"
+if [ "$CASE_RC" -ne 0 ] && [ ! -d "$CASE_HOME/mainsail" ] && grep -q "SHA-256 stimmt nicht" "$CASE_OUT"; then
+    pass "wrong SHA-256: run fails, nothing installed, mismatch named"
+else
+    fail "wrong SHA-256 was not refused cleanly (rc=$CASE_RC)"
+fi
+
+# A ZIP whose CRCs are fine but that carries a symlink: refused before
+# extraction, so nothing can point outside the web root.
+mkdir -p "$FIXTURES/linky"
+echo '<html></html>' > "$FIXTURES/linky/index.html"
+ln -s /etc/passwd "$FIXTURES/linky/passwd"
+( cd "$FIXTURES/linky" && zip -qry "$FIXTURES/mainsail-symlink.zip" . )
+run_case "symlink" "file://$FIXTURES/mainsail-symlink.zip" "ok"
+if [ "$CASE_RC" -ne 0 ] && [ ! -e "$CASE_HOME/mainsail" ] && grep -q "Symlinks" "$CASE_OUT"; then
+    pass "archive with a symlink is refused before extraction"
+else
+    fail "archive with a symlink was not refused (rc=$CASE_RC)"
+fi
+
+# The resolver itself: pinned GitHub URL with a fixed tag, never releases/latest.
+# ui_check <ui> <katana_root> [env assignments...] — prints "rc|url|expected"
+ui_check() {
+    local ui="$1" root="$2"; shift 2
+    env -i PATH="$PATH" HOME="$WORKROOT" TERM=dumb KATANA_ROOT="$root" "$@" bash -c '
+        source "$0/core/logging.sh"; source "$0/core/integrity.sh"
+        source "$0/modules/ui/install_ui.sh"
+        rc=0; katana_web_ui_source "$1" 2>/dev/null >/dev/null || rc=$?
+        printf "%s|%s|%s\n" "$rc" "${KATANA_UI_URL:-}" "${KATANA_UI_EXPECTED:-}"
+    ' "$REPO_ROOT" "$ui" 2>/dev/null
+}
+for ui in mainsail fluidd; do
+    pin_line="$(awk -v u="$ui" '$1 == u { print $2, $3, $4, $5 }' "$REPO_ROOT/configs/ui_versions.conf")"
+    read -r pin_repo pin_asset pin_version pin_sha <<<"$pin_line"
+    got="$(ui_check "$ui" "$REPO_ROOT")"
+    want="0|https://github.com/$pin_repo/releases/download/$pin_version/$pin_asset|$pin_sha"
+    if [ "$got" = "$want" ] && [[ "$pin_version" != "-" ]] && [[ "$got" != *latest* ]] \
+            && [[ "$pin_sha" =~ ^[0-9a-f]{64}$ ]]; then
+        pass "$ui: pinned URL $pin_version with a fixed SHA-256"
+    else
+        fail "$ui: resolver returned '$got', expected '$want'"
+    fi
+done
+
+# Pin file variants in a scratch root: missing checksum, missing version,
+# checksum override without a source override.
+pin_root() {
+    local dir="$WORKROOT/pinroot-$1"
+    mkdir -p "$dir/configs" "$dir/core" "$dir/modules/ui"
+    cp "$REPO_ROOT/core/logging.sh" "$REPO_ROOT/core/integrity.sh" "$dir/core/"
+    cp "$REPO_ROOT/modules/ui/install_ui.sh" "$dir/modules/ui/"
+    printf '%s\n' "$2" > "$dir/configs/ui_versions.conf"
+    printf '%s' "$dir"
+}
+r="$(pin_root nosum 'mainsail mainsail-crew/mainsail mainsail.zip v2.19.0 -')"
+if [[ "$(ui_check mainsail "$r")" == 1\|* ]]; then
+    pass "missing checksum in the pin file aborts"
+else
+    fail "missing checksum did not abort"
+fi
+r="$(pin_root noversion 'mainsail mainsail-crew/mainsail mainsail.zip - c4d9d96f89851c6ae0709c2f20725447f3fe8c57cf193869b0083441bd93378a')"
+if [[ "$(ui_check mainsail "$r")" == 1\|* ]]; then
+    pass "missing version in the pin file aborts"
+else
+    fail "missing version did not abort"
+fi
+r="$(pin_root malformed 'mainsail mainsail-crew/mainsail mainsail.zip v2.19.0 deadbeef')"
+if [[ "$(ui_check mainsail "$r")" == 1\|* ]]; then
+    pass "malformed checksum in the pin file aborts"
+else
+    fail "malformed checksum was accepted"
+fi
+if [[ "$(ui_check mainsail "$REPO_ROOT" KATANA_MAINSAIL_SHA256="$(printf '%064d' 0)")" == 1\|* ]]; then
+    pass "checksum override without a source override is refused"
+else
+    fail "checksum override alone was accepted"
+fi
+if [[ "$(ui_check mainsail "$REPO_ROOT" KATANA_MAINSAIL_URL="http://mirror.invalid/mainsail.zip")" == 1\|* ]]; then
+    pass "plain http:// mirror is refused"
+else
+    fail "plain http:// mirror was accepted"
+fi
+
+# HORIZON: --ui horizon through the headless path.
+# a) No release is pinned (version "-"): clear abort, no download attempted.
+CASE_UI=horizon CASE_SHA="" run_case "horizon-unpinned" "" "ok"
+if [ "$CASE_RC" -eq 1 ] && [ ! -e "$CASE_HOME/horizon" ] \
+        && grep -q "kein veröffentlichtes Release" "$CASE_OUT" \
+        && ! grep -q "Deploying horizon" "$CASE_OUT"; then
+    pass "--ui horizon without a pinned release: exit 1, reason named, nothing downloaded"
+else
+    fail "--ui horizon without a pinned release did not abort cleanly (rc=$CASE_RC)"
+fi
+
+# b) Mirror with horizon.zip + horizon.zip.sha256: the checksum comes from the
+#    release's own .sha256 file (HORIZON's scheme, same logic as update-api).
+mkdir -p "$FIXTURES/horizon-rel" "$FIXTURES/horizon-bundle"
+echo '<html>horizon</html>' > "$FIXTURES/horizon-bundle/index.html"
+( cd "$FIXTURES/horizon-bundle" && zip -qr "$FIXTURES/horizon-rel/horizon.zip" . )
+( cd "$FIXTURES/horizon-rel" && shasum -a 256 horizon.zip > horizon.zip.sha256 )
+CASE_UI=horizon CASE_SHA="" run_case "horizon-release" "file://$FIXTURES/horizon-rel/horizon.zip" "ok"
+if [ "$CASE_RC" -eq 0 ] && [ -f "$CASE_HOME/horizon/index.html" ] \
+        && [ -f "$CASE_HOME/horizon/.horizon-install" ]; then
+    pass "--ui horizon from a release with .sha256: installed and marked as managed"
+else
+    fail "--ui horizon with a valid .sha256 failed (rc=$CASE_RC)"
+    sed 's/^/        /' "$CASE_OUT" | tail -6
+fi
+
+# c) .sha256 missing next to the asset: refused.
+mkdir -p "$FIXTURES/horizon-nosum"
+cp "$FIXTURES/horizon-rel/horizon.zip" "$FIXTURES/horizon-nosum/"
+CASE_UI=horizon CASE_SHA="" run_case "horizon-nosum" "file://$FIXTURES/horizon-nosum/horizon.zip" "ok"
+if [ "$CASE_RC" -eq 1 ] && [ ! -e "$CASE_HOME/horizon" ] && grep -q "nicht abrufbar" "$CASE_OUT"; then
+    pass "--ui horizon without horizon.zip.sha256: refused, nothing installed"
+else
+    fail "--ui horizon without a checksum file was not refused (rc=$CASE_RC)"
+fi
+
+# d) .sha256 present but for another file: refused before extraction.
+mkdir -p "$FIXTURES/horizon-badsum"
+cp "$FIXTURES/horizon-rel/horizon.zip" "$FIXTURES/horizon-badsum/"
+printf '%064d  horizon.zip\n' 0 > "$FIXTURES/horizon-badsum/horizon.zip.sha256"
+CASE_UI=horizon CASE_SHA="" run_case "horizon-badsum" "file://$FIXTURES/horizon-badsum/horizon.zip" "ok"
+if [ "$CASE_RC" -eq 1 ] && [ ! -e "$CASE_HOME/horizon" ] && grep -q "SHA-256 stimmt nicht" "$CASE_OUT"; then
+    pass "--ui horizon with a wrong .sha256: refused, nothing installed"
+else
+    fail "--ui horizon with a wrong checksum was not refused (rc=$CASE_RC)"
 fi
 
 # ------------------------------------------------------------------------------
@@ -417,6 +579,7 @@ mkdir -p "$SIG_HOME"
         KATANA_ROOT="$REPO_ROOT" \
         LOG_FILE="$SIG_DIR/katana.log" \
         KATANA_MAINSAIL_URL="file://$FIXTURES/mainsail.zip" \
+        KATANA_MAINSAIL_SHA256="$(fixture_sha "file://$FIXTURES/mainsail.zip")" \
         bash "$HARNESS" "step-sigint" > "$SIG_DIR/output.txt" 2>&1 < /dev/null &
     harness_pid=$!
 

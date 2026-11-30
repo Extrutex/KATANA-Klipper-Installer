@@ -11,13 +11,13 @@
 # our side, and it is the one differentiator that is checkable from a CI job.
 #
 # The install steps themselves are NOT reimplemented here. do_install_klipper,
-# do_install_moonraker and do_install_mainsail/fluidd are the same functions
+# do_install_moonraker and do_install_mainsail/fluidd/horizon are the same functions
 # the interactive Auto-Pilot calls. This file only decides what runs, in what
 # order, and what happens when a step fails — a second install path would
 # drift from the first within a release.
 #
 # Contract:
-#   katanaos.sh install --profile <p> [--ui mainsail|fluidd|none] [--yes]
+#   katanaos.sh install --profile <p> [--ui mainsail|fluidd|horizon|none] [--yes]
 #                       [--dry-run]
 #   0  everything requested succeeded
 #   1  a step failed (the failing step is named on stderr)
@@ -37,8 +37,19 @@ headless_components_for() {
     case "$1" in
         minimal)  echo "klipper moonraker" ;;
         standard) echo "klipper moonraker ui" ;;
-        power)    echo "klipper moonraker ui" ;;
         *)        return 1 ;;
+    esac
+}
+
+# The profile "power" existed until 2026-11 and provisioned exactly what
+# "standard" provisions. A name that promises more than it does is removed
+# rather than kept as an alias; callers get a usage error that names the
+# replacement instead of a silently identical run.
+headless_removed_profile_hint() {
+    case "$1" in
+        power) printf '%s
+' "Profil 'power' wurde entfernt: es war identisch mit 'standard'. Verwende --profile standard." ;;
+        *)     return 1 ;;
     esac
 }
 
@@ -231,13 +242,18 @@ run_headless_install() {
     # TTY on stdin and would otherwise wait for a keypress nobody will make.
     export KATANA_NONINTERACTIVE=1
 
+    local removed_hint
+    if removed_hint="$(headless_removed_profile_hint "$profile")"; then
+        headless_err "KATANA: $removed_hint"
+        return $KATANA_EXIT_USAGE
+    fi
     if ! headless_components_for "$profile" > /dev/null; then
-        headless_err "KATANA: unknown profile '$profile' (minimal|standard|power)."
+        headless_err "KATANA: unknown profile '$profile' (minimal|standard)."
         return $KATANA_EXIT_USAGE
     fi
     case "$ui" in
-        mainsail|fluidd|none) ;;
-        *) headless_err "KATANA: unknown UI '$ui' (mainsail|fluidd|none)."
+        mainsail|fluidd|horizon|none) ;;
+        *) headless_err "KATANA: unknown UI '$ui' (mainsail|fluidd|horizon|none)."
            return $KATANA_EXIT_USAGE ;;
     esac
 
@@ -285,7 +301,8 @@ run_headless_install() {
                     none)     continue ;;
                     fluidd)   step_label="fluidd";   step_function="do_install_fluidd" ;;
                     mainsail) step_label="mainsail"; step_function="do_install_mainsail" ;;
-                    *)        headless_err "KATANA: unknown UI '$ui' (mainsail|fluidd|none)."
+                    horizon)  step_label="horizon";  step_function="do_install_horizon" ;;
+                    *)        headless_err "KATANA: unknown UI '$ui' (mainsail|fluidd|horizon|none)."
                               return $KATANA_EXIT_USAGE ;;
                 esac ;;
             *)

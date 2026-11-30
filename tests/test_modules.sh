@@ -36,7 +36,7 @@ info() { echo -e "  ${YEL}[..]${NC} $1"; }
 
 # Loader-Reihenfolge — identisch zu katanaos.sh
 CORE_MODULES=(
-    "core/logging.sh" "core/interaction.sh" "core/ui_renderer.sh" "core/env_check.sh"
+    "core/logging.sh" "core/interaction.sh" "core/integrity.sh" "core/ui_renderer.sh" "core/env_check.sh"
     "core/engine_manager.sh" "core/dispatchers.sh" "core/service_manager.sh"
 )
 OPT_MODULES=(

@@ -155,7 +155,7 @@ export PATH="$STUBDIR:$PATH"
 # ------------------------------------------------------------------------------
 # Load the chain in katanaos.sh's order.
 # ------------------------------------------------------------------------------
-for m in core/logging.sh core/interaction.sh core/ui_renderer.sh core/env_check.sh \
+for m in core/logging.sh core/interaction.sh core/integrity.sh core/ui_renderer.sh core/env_check.sh \
          core/engine_manager.sh core/dispatchers.sh core/headless.sh \
          core/service_manager.sh; do
     # shellcheck disable=SC1090
