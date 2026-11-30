@@ -374,10 +374,11 @@ function _nexus_locked() {
 # can. Only the instance that reads THIS printer.cfg is stopped: on a
 # multi-instance host (klipper, klipper-2, klipper@name, ...) the other
 # printers keep running. Each active unit's config file is read from the
-# argument after klippy.py, in ExecStart or in one of its EnvironmentFiles
-# (the KLIPPER_ARGS environment-file layout). A unit whose config cannot be
-# determined might be the one for this printer.cfg: Klipper then does NOT
-# count as stopped. The host MCU service (klipper-mcu / klipper_mcu) is not
+# positional argument after klippy.py, in ExecStart or in one of its
+# EnvironmentFiles (the KLIPPER_ARGS environment-file layout), and compared by
+# file identity (-ef), so a symlinked ~/printer_data still matches. A unit
+# whose config cannot be determined, or does not exist, might be the one for
+# this printer.cfg: Klipper then does NOT count as stopped. The host MCU service (klipper-mcu / klipper_mcu) is not
 # Klipper and is ignored.
 # ------------------------------------------------------------------------------
 
@@ -391,19 +392,61 @@ function _nexus_klipper_active_units() {
     printf '%s\n' "$units" | awk '$1 != "" && $1 != "klipper-mcu.service" && $1 != "klipper_mcu.service" { print $1 }'
 }
 
-# Prints the config file <unit> starts Klipper with (the token after
-# klippy.py). Prints nothing when it cannot be determined.
+# Prints the config file <unit> starts Klipper with. Prints nothing when it
+# cannot be determined. Sources: the argv of ExecStart and the values of the
+# unit's EnvironmentFiles (KLIPPER_ARGS layout). In each, the config is the
+# first positional argument after klippy.py; klippy.py's options that take a
+# value (-i -I -a -l -o -d and their long forms) are skipped together with
+# their value, flags (-v, --import-test, ...) alone. If the sources disagree,
+# nothing is printed.
 function _nexus_unit_config() {
-    local unit="$1" text envs f
-    text="$(systemctl show -p ExecStart --value "$unit" 2>/dev/null)" || text=""
+    local unit="$1" exec_text envs f cands found="" c line
+    exec_text="$(systemctl show -p ExecStart --value "$unit" 2>/dev/null)" || exec_text=""
     envs="$(systemctl show -p EnvironmentFiles --value "$unit" 2>/dev/null)" || envs=""
+    # argv[]=... up to the next " ;" of every ExecStart entry
+    cands="$(printf '%s\n' "$exec_text" | sed -n 's/.*argv\[\]=\([^;]*\).*/\1/p')"
     for f in $envs; do
         case "$f" in
-            /*) [ -r "$f" ] && text="$text"$'\n'"$(cat "$f")" ;;
+            /*) [ -r "$f" ] || continue
+                while IFS= read -r line || [ -n "$line" ]; do
+                    case "$line" in
+                        ''|'#'*) continue ;;
+                        *=*) line="${line#*=}"; line="${line#\"}"; line="${line%\"}"
+                             cands="$cands"$'\n'"$line" ;;
+                    esac
+                done < "$f" ;;
         esac
     done
-    printf '%s\n' "$text" | tr ' \t"=;' '\n\n\n\n\n' \
-        | awk 'next_is_cfg && $0 != "" { print; exit } /klippy\.py$/ { next_is_cfg = 1 }'
+    while IFS= read -r line; do
+        [ -n "$line" ] || continue
+        c="$(_nexus_klippy_config_arg "$line")"
+        [ -n "$c" ] || continue
+        if [ -n "$found" ] && [ "$found" != "$c" ]; then
+            return 0
+        fi
+        found="$c"
+    done <<EOF
+$cands
+EOF
+    [ -n "$found" ] && printf '%s\n' "$found"
+    return 0
+}
+
+# Prints the first positional argument after klippy.py in a command line
+# (word-split on whitespace), or nothing.
+function _nexus_klippy_config_arg() {
+    printf '%s\n' "$1" | awk '
+        {
+            seen = 0; skip = 0
+            for (i = 1; i <= NF; i++) {
+                t = $i
+                if (!seen) { if (t ~ /klippy\.py$/) seen = 1; continue }
+                if (skip) { skip = 0; continue }
+                if (t ~ /^-(i|I|a|l|o|d)$/ || t ~ /^--(debuginput|input-tty|api-server|logfile|debugoutput|dictionary)$/) { skip = 1; continue }
+                if (t ~ /^-/) continue
+                print t; exit
+            }
+        }'
 }
 
 function _nexus_stop_klipper_units() {
@@ -431,13 +474,20 @@ function _nexus_require_klipper_stopped() {
     while IFS= read -r u; do
         [ -n "$u" ] || continue
         cfg="$(_nexus_unit_config "$u")"
-        if [ -z "$cfg" ]; then
-            unknown+=("$u")
-        elif [ "$cfg" = "$pcfg" ]; then
-            list+=("$u")
-        else
-            others+=("$u")
-        fi
+        # Same file (also through symlinks) -> ours. Provably another existing
+        # file -> another printer. Anything else (empty, an option, missing,
+        # relative) -> unknown, which blocks the edit.
+        case "$cfg" in
+            ''|-*) unknown+=("$u") ;;
+            *)
+                if [ "$cfg" -ef "$pcfg" ]; then
+                    list+=("$u")
+                elif [ -f "$cfg" ]; then
+                    others+=("$u")
+                else
+                    unknown+=("$u")
+                fi ;;
+        esac
     done <<EOF
 $units
 EOF

@@ -69,7 +69,9 @@ _nexus_unit_config() {
     if [ "$1" = "$STUB_KLIPPER_OWNER" ]; then
         printf '%s\n' "$HOME/printer_data/config/printer.cfg"
     else
-        printf '%s\n' "/elsewhere/$1/printer.cfg"
+        # Another printer's config: an existing, different file.
+        mkdir -p "$ROOT/other/$1" && : > "$ROOT/other/$1/printer.cfg"
+        printf '%s\n' "$ROOT/other/$1/printer.cfg"
     fi
 }
 # Stopping removes exactly the named units from the active list.
@@ -601,31 +603,57 @@ STUB_KLIPPER_UNITS=""
 STUB_KLIPPER_OWNER="klipper.service"
 STUB_KLIPPER_UNKNOWN_CFG=""
 
-# The real owner detection (the cases above stub it): ExecStart naming the
-# printer.cfg, a KLIPPER_ARGS environment file, and a sibling instance whose
-# path only shares a prefix.
-owner_check() {   # owner_check <unit> <printer.cfg>  -> exit status of the real function
+# The real detection (the cases above stub it). classify <execstart> <pcfg>
+# runs the real _nexus_unit_config and _nexus_require_klipper_stopped for one
+# active unit klipper.service, declines any stop, and prints the output.
+classify() {
     (
         source "$KATANA_ROOT/modules/extras/nexus_azm.sh" || exit 2
+        CLASSIFY_EXEC="$1"
         systemctl() {
             case "$*" in
-                "show -p ExecStart --value klipper.service")
-                    echo "{ path=/h/klippy-env/bin/python ; argv[]=/h/klippy-env/bin/python /h/klipper/klippy/klippy.py /h/printer_data/config/printer.cfg -l /h/printer_data/logs/klippy.log ; }" ;;
-                "show -p ExecStart --value klipper-2.service")
-                    echo "{ path=/h/klippy-env/bin/python ; argv[]=/h/klippy-env/bin/python \$KLIPPER_ARGS ; }" ;;
-                "show -p EnvironmentFiles --value klipper-2.service")
-                    echo "$ROOT/klipper2.env (ignore_errors=no)" ;;
-                *) echo "" ;;
+                "show -p ExecStart --value klipper.service") printf '%s\n' "$CLASSIFY_EXEC" ;;
+                "show -p EnvironmentFiles --value klipper.service") printf '%s\n' "${CLASSIFY_ENV:-}" ;;
+                *) printf '\n' ;;
             esac
         }
-        [ "$(_nexus_unit_config "$1")" = "$2" ]
+        _nexus_klipper_active_units() { printf 'klipper.service\n'; }
+        _nexus_stop_klipper_units() { printf 'STOPPED %s\n' "$*"; }
+        printf 'n\nn\n' | _nexus_require_klipper_stopped "$2" 2>&1
+        echo "RC=$?"
     )
 }
-printf 'KLIPPER_ARGS="/h/klipper/klippy/klippy.py /h/printer_data_2/config/printer.cfg -a /h/printer_data_2/comms/klippy.sock"\n' > "$ROOT/klipper2.env"
-check "owner detection: ExecStart with the printer.cfg path" 'owner_check klipper.service /h/printer_data/config/printer.cfg'
-check "owner detection: KLIPPER_ARGS in the environment file" 'owner_check klipper-2.service /h/printer_data_2/config/printer.cfg'
-check "owner detection: a sibling instance does not match" '! owner_check klipper-2.service /h/printer_data/config/printer.cfg && ! owner_check klipper.service /h/printer_data_2/config/printer.cfg'
-check "owner detection: a unit without klippy.py yields no config" '[ -z "$( ( source "$KATANA_ROOT/modules/extras/nexus_azm.sh"; systemctl() { echo "{ argv[]=/usr/bin/custom-klipper-wrapper ; }"; }; _nexus_unit_config klipper@x.service ) )" ]'
+x_exec() { printf '{ path=/h/env/bin/python ; argv[]=/h/env/bin/python %s ; ignore_errors=no ; start_time=[n/a] }' "$*"; }
+CL="$ROOT/classify"; mkdir -p "$CL/real_pd/config" "$CL/home" "$CL/other_pd/config"
+: > "$CL/real_pd/config/printer.cfg"; : > "$CL/other_pd/config/printer.cfg"
+ln -s "$CL/real_pd" "$CL/home/printer_data"
+CL_PCFG="$CL/home/printer_data/config/printer.cfg"
+
+out="$(classify "$(x_exec "/h/klipper/klippy/klippy.py $CL_PCFG -l /tmp/klippy.log")" "$CL_PCFG")"
+check "real detection: plain ExecStart -> owner (asks to stop it)" \
+    'printf "%s" "$out" | grep -q "Klipper is running: klipper.service" && printf "%s" "$out" | grep -q "RC=1"'
+out="$(classify "$(x_exec "/h/klipper/klippy/klippy.py -a /tmp/klippy_uds -I /tmp/printer $CL_PCFG -l /tmp/klippy.log")" "$CL_PCFG")"
+check "real detection: options with values before the config -> owner" \
+    'printf "%s" "$out" | grep -q "Klipper is running: klipper.service"'
+out="$(classify "$(x_exec "/h/klipper/klippy/klippy.py $CL/real_pd/config/printer.cfg -a /tmp/klippy_uds")" "$CL_PCFG")"
+check "real detection: unit names the physical path behind a symlinked printer_data -> owner" \
+    'printf "%s" "$out" | grep -q "Klipper is running: klipper.service"'
+out="$(classify "$(x_exec "/h/klipper/klippy/klippy.py $CL/other_pd/config/printer.cfg -l /tmp/klippy.log")" "$CL_PCFG")"
+check "real detection: an existing other printer.cfg -> other instance, nothing to stop" \
+    'printf "%s" "$out" | grep -q "Other Klipper instances keep running: klipper.service" && printf "%s" "$out" | grep -q "RC=0" && ! printf "%s" "$out" | grep -q STOPPED'
+out="$(classify "$(x_exec "/h/klipper/klippy/klippy.py -a")" "$CL_PCFG")"
+check "real detection: no positional config -> unknown, refused" \
+    'printf "%s" "$out" | grep -q "config could not be determined" && printf "%s" "$out" | grep -q "RC=1"'
+out="$(classify "$(x_exec "/h/klipper/klippy/klippy.py /nonexistent/printer.cfg")" "$CL_PCFG")"
+check "real detection: config that does not exist -> unknown, refused" \
+    'printf "%s" "$out" | grep -q "config could not be determined" && printf "%s" "$out" | grep -q "RC=1"'
+printf 'KLIPPER_ARGS="/h/klipper/klippy/klippy.py -I /tmp/printer %s -a /tmp/klippy_uds"\n' "$CL_PCFG" > "$CL/klipper.env"
+out="$(CLASSIFY_ENV="$CL/klipper.env (ignore_errors=no)" classify "$(x_exec '$KLIPPER_ARGS')" "$CL_PCFG")"
+check "real detection: KLIPPER_ARGS environment file -> owner" \
+    'printf "%s" "$out" | grep -q "Klipper is running: klipper.service"'
+out="$(classify "$(x_exec "/usr/bin/custom-klipper-wrapper")" "$CL_PCFG")"
+check "real detection: no klippy.py at all -> unknown, refused" \
+    'printf "%s" "$out" | grep -q "config could not be determined" && printf "%s" "$out" | grep -q "RC=1"'
 
 # ------------------------------------------------------------------------------
 echo ""
