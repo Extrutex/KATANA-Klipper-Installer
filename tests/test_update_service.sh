@@ -206,6 +206,17 @@ run upgrade-klipper
 expect_eq "$(jget "$STATE/upgrade-klipper.json" '[d["state"], d["invocation"]]')" "[\"failed\", \"$INV\"]" "update-api missing: final status failed"
 mv "$T/api.bak" "$K/modules/system/update_api.sh"
 unset INV
+# run re-checks the code it executes: a group-writable update_api.sh is not
+# executed, and the run still ends with a final status.
+: >"$T/api.calls"
+chmod g+w "$K/modules/system/update_api.sh"
+INV="99999999999999999999999999999999"
+run upgrade-klipper
+expect_rc 1 "run: group-writable update_api.sh refused"
+expect_eq "$(jget "$STATE/upgrade-klipper.json" '[d["state"], d["invocation"]]')" "[\"failed\", \"$INV\"]" "run refusal: final status failed"
+if [[ -s "$T/api.calls" ]]; then fail "run refusal: update-api was executed"; else pass "run refusal: update-api not executed"; fi
+chmod g-w "$K/modules/system/update_api.sh"
+unset INV
 
 section "run: log limited"
 cat >"$T/api.big" <<'EOF'
@@ -296,6 +307,13 @@ chmod g+w "$K/core/integrity.sh"
 svc install --yes
 expect_rc 1 "group-writable core/integrity.sh (sourced by update-api): refused"
 chmod g-w "$K/core/integrity.sh"
+# The unit user must own the code (or root must): installing for another
+# user than the owner of the checkout is refused.
+if id -u nobody >/dev/null 2>&1 && [[ "$(id -u nobody)" != "$(id -u)" ]]; then
+    svc install --yes --user nobody
+    expect_rc 1 "unit user does not own the KATANA files: refused"
+    expect_grep "not to the unit user" "$ERR" "owner refusal names the reason"
+fi
 : >"$T/systemctl.log"
 svc install --yes
 expect_rc 0 "install --yes"

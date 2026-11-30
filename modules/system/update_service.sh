@@ -239,6 +239,11 @@ us_run() {
         || { us_err "status not writable"; return 1; }
     trap us_on_exit EXIT
     us_say "katana-update: $US_INSTANCE started (log $log)"
+    # After the status is set up, so a refusal still ends with a final status.
+    if ! us_check_code_paths "$(id -u)" >>"$log" 2>&1; then
+        us_err "code path check failed – see $log"
+        return 1
+    fi
 
     # As in the contract: empty environment except PATH/HOME/LANG, no stdin.
     local -a envv=(PATH="${PATH:-/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin}"
@@ -406,13 +411,30 @@ us_check_values() {
         us_err "KATANA path '$US_KATANA_ROOT' contains characters that are not safe in a unit"
         return 1
     fi
-    # The unit executes files from this directory: nobody but the owner may
-    # write there.
-    local p
-    # core/integrity.sh is sourced by update_api.sh and runs inside the unit too.
+    us_check_code_paths "$(id -u "$US_USER")" || return 1
+}
+
+# The unit executes update_service.sh, update_api.sh and the sourced
+# core/integrity.sh from the KATANA checkout. Every path of that chain must
+# exist, belong to the unit user (uid $1) or root, and must not be writable by
+# group/others - otherwise someone else could change what the unit runs.
+# Checked at install time (for the --user the unit will run as) and again by
+# `run` (for the user actually running it), because the files can change in
+# between.
+us_check_code_paths() {
+    local uid="$1" p owner
     for p in "$US_KATANA_ROOT" "$US_KATANA_ROOT/modules" "$US_KATANA_ROOT/modules/system" \
              "$US_SELF_DIR/update_service.sh" "$US_SELF_DIR/update_api.sh" \
              "$US_KATANA_ROOT/core" "$US_KATANA_ROOT/core/integrity.sh"; do
+        if [[ ! -e "$p" ]]; then
+            us_err "$p is missing"
+            return 1
+        fi
+        owner="$(us_owner "$p")"
+        if [[ "$owner" != "$uid" && "$owner" != "0" ]]; then
+            us_err "$p belongs to uid $owner, not to the unit user (uid $uid) or root – fix it first: chown"
+            return 1
+        fi
         if [[ -n "$(find "$p" -maxdepth 0 -perm -0002 2>/dev/null)" || -n "$(find "$p" -maxdepth 0 -perm -0020 2>/dev/null)" ]]; then
             us_err "$p is writable by group/others – fix it first: chmod go-w $p"
             return 1

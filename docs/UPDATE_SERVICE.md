@@ -33,8 +33,12 @@ run as (default: the calling user, under sudo `SUDO_USER`). Not `root`.
   cannot tell units apart by name – better no rule than one that is too broad).
   Raspberry Pi OS bookworm ships polkit 122;
 - a KATANA path with characters that are not safe in a unit (only `[A-Za-z0-9_./-]`);
-- a KATANA directory or script that is writable by group/others (the unit
-  executes it);
+- a KATANA directory or script of the executed chain (`update_service.sh`,
+  `update_api.sh`, the sourced `core/integrity.sh` and their directories) that is
+  missing, writable by group/others, or owned by anyone other than the `--user`
+  or root. `run` repeats this check for the user it runs as before executing
+  update-api, because the files can change after installation; a refused run
+  still ends with a final `failed` status;
 - an existing file with the same name that was not created by KATANA (marker line
   `katana-update-service/1 – installed by`). Foreign files are never replaced or
   removed.
@@ -113,6 +117,18 @@ and writes `state: failed`, `cancelled: true`. If `run` ends unexpectedly after
 
 Environment for update-api as in the contract: only `PATH`, `HOME`, `LANG=C.UTF-8`,
 `FLUXRAKER_UPDATE_CONTRACT`, no stdin.
+
+## Security boundary
+
+The polkit rule lets FLUXRAKER's user start exactly the `katana-update@` instances,
+and those run as the same user **without** `NoNewPrivileges`. On a stock Raspberry
+Pi OS image that user has passwordless `sudo`. In that setup FLUXRAKER's own
+`NoNewPrivileges=true` is practically no boundary: whoever controls FLUXRAKER (or
+the update configuration and the KATANA checkout) can reach root through an
+update run, e.g. via a configured build step or `sudo -n`. The hardening of
+FLUXRAKER limits accidents, not a compromised FLUXRAKER. Where that matters,
+remove passwordless `sudo` for this user and grant only the needed restarts via a
+separate polkit rule (see `UPDATE_API.md`).
 
 ## Limits
 
