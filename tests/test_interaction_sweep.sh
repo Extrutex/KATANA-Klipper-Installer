@@ -220,6 +220,29 @@ assert_refuses "do_remove_crowsnest"  do_remove_crowsnest
 # settings menu to the rm asked anything.
 assert_refuses "switch_core (engine switch)" switch_core "kalico"
 
+# Probe integrations. Beacon's upstream installer also flashes the probe, so it
+# is a `flash`-class operation; the remove paths delete checkouts and links.
+assert_refuses "install_beacon (updates Beacon firmware)" install_beacon
+assert_refuses "install_bed_distance_sensor"  install_bed_distance_sensor
+
+# The remove paths return 0 on "not installed", so they run against a prefix
+# that has the checkouts, and the checkouts must survive the refusal.
+probe_rm_home="$WORKROOT/probe-removals/home"
+mkdir -p "$probe_rm_home/beacon_klipper/.git" "$probe_rm_home/cartographer3d-plugin/.git" \
+         "$probe_rm_home/Bed_Distance_sensor/.git"
+for fn in remove_beacon remove_cartographer remove_bed_distance_sensor; do
+    PROBE_HOME_DIR="$probe_rm_home" assert_refuses "$fn" "$fn"
+done
+probe_rm_missing=""
+for d in beacon_klipper cartographer3d-plugin Bed_Distance_sensor; do
+    [ -d "$probe_rm_home/$d" ] || probe_rm_missing="$probe_rm_missing $d"
+done
+if [ -z "$probe_rm_missing" ]; then
+    pass "probe remove paths refused and deleted nothing"
+else
+    fail "probe remove refusal deleted:$probe_rm_missing"
+fi
+
 # setup_service_restart writes a systemd drop-in under /etc. Its counterpart
 # disable_auto_restart is gated; gating only the teardown would imply the
 # writing half is the safe one.

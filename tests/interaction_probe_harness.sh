@@ -90,9 +90,16 @@ META
 mkdir -p "$PROBE_HOME/katana_backups"
 : > "$PROBE_HOME/katana_backups/katana_backup_19700101_000000.zip"
 
-# An alternative engine repo, so switch_core gets past its "target repo not
-# found" check and reaches the confirmation that guards the rm -rf.
-mkdir -p "$PROBE_HOME/kalico_repo" "$PROBE_HOME/kalico_env"
+# A plain Klipper install (real ~/klipper and ~/klippy-env) plus a complete
+# alternative engine, so switch_core gets past its "engine not installed" and
+# layout checks and reaches the confirmation that guards the switch, and the
+# probe installers get past their "Klipper tree missing" check.
+mkdir -p "$PROBE_HOME/klipper/klippy/extras" "$PROBE_HOME/klippy-env/bin" \
+         "$PROBE_HOME/kalico_repo/klippy" "$PROBE_HOME/kalico_env/bin"
+: > "$PROBE_HOME/kalico_repo/klippy/klippy.py"
+for py in "$PROBE_HOME/klippy-env/bin/python" "$PROBE_HOME/kalico_env/bin/python"; do
+    [[ -e "$py" ]] || { printf '#!/bin/sh\nexit 0\n' > "$py"; chmod +x "$py"; }
+done
 
 # ------------------------------------------------------------------------------
 # Command stubs.

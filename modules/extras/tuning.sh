@@ -48,7 +48,8 @@ function install_shaketune() {
     fi
     
     log_success "ShakeTune installed."
-    echo "  [!] Initialize with 'AXES_MAP_CALIBRATION' in Klipper."
+    echo "  [!] ACTION REQUIRED: add a [shaketune] section to printer.cfg; it needs a"
+    echo "      working accelerometer and a [resonance_tester] section (upstream README)."
     katana_pause "  Press Enter..."
 }
 
