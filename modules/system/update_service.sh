@@ -426,6 +426,12 @@ us_check_code_paths() {
     for p in "$US_KATANA_ROOT" "$US_KATANA_ROOT/modules" "$US_KATANA_ROOT/modules/system" \
              "$US_SELF_DIR/update_service.sh" "$US_SELF_DIR/update_api.sh" \
              "$US_KATANA_ROOT/core" "$US_KATANA_ROOT/core/integrity.sh"; do
+        # A symlink would make the checks below describe the link target
+        # while whoever owns the link decides what the unit runs.
+        if [[ -L "$p" ]]; then
+            us_err "$p is a symbolic link – the unit only runs regular files of the checkout; replace it with the real file"
+            return 1
+        fi
         if [[ ! -e "$p" ]]; then
             us_err "$p is missing"
             return 1

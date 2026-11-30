@@ -307,6 +307,14 @@ chmod g+w "$K/core/integrity.sh"
 svc install --yes
 expect_rc 1 "group-writable core/integrity.sh (sourced by update-api): refused"
 chmod g-w "$K/core/integrity.sh"
+# A symlink inside the checkout is refused, even if it points at a file that
+# would pass every other check.
+mv "$K/core/integrity.sh" "$T/integrity.real"
+ln -s "$T/integrity.real" "$K/core/integrity.sh"
+svc install --yes
+expect_rc 1 "symlinked core/integrity.sh: install refused"
+expect_grep "core/integrity.sh is a symbolic link" "$ERR" "symlink refusal names the file"
+rm -f "$K/core/integrity.sh"; mv "$T/integrity.real" "$K/core/integrity.sh"
 # A writable parent of the checkout would let others swap it: refused, at
 # install time and by run.
 chmod g+w "$T"
