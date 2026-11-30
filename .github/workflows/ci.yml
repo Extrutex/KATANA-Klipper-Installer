@@ -27,6 +27,8 @@ jobs:
         run: bash tests/test_update_api.sh
       - name: update-service tests (unit, polkit rule, runner; fakes only)
         run: bash tests/test_update_service.sh
+      - name: NEXUS A.Z.M. behaviour tests (sandbox HOME, stubbed systemd)
+        run: bash tests/test_nexus_azm.sh && bash -u tests/test_nexus_azm.sh
       - name: web UI module tests (release checksum, swap failures, nginx ports, HORIZON removal)
         run: bash tests/test_web_ui.sh < /dev/null
 
@@ -61,6 +63,9 @@ jobs:
           apt-get install -y --no-install-recommends \
             bash curl unzip zip nginx util-linux ca-certificates
       - name: Headless install behaviour test (root)
+        env:
+          # Disposable container: the root run may write the real /etc/nginx.
+          KATANA_TEST_ROOT_OK: "1"
         run: bash tests/test_headless_install.sh < /dev/null
 
   interaction-sweep:

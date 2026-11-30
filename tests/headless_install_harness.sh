@@ -64,6 +64,16 @@ if [ -t 0 ]; then
     exit 64
 fi
 
+# --- root guard ----------------------------------------------------------------
+# As root, sudo below becomes a pass-through and the run writes the real
+# /etc/nginx. That is wanted only in a disposable container (the CI job sets
+# KATANA_TEST_ROOT_OK=1); on any other machine running as root is refused.
+if [ "$(id -u)" -eq 0 ] && [ "${KATANA_TEST_ROOT_OK:-0}" != "1" ]; then
+    echo "HARNESS ERROR: running as root would write the real /etc/nginx." >&2
+    echo "               Run as a normal user, or set KATANA_TEST_ROOT_OK=1 in a disposable container." >&2
+    exit 64
+fi
+
 # --- stubs for privileged tooling -------------------------------------------
 katana_install_stubs() {
     if [ "$(id -u)" -eq 0 ]; then

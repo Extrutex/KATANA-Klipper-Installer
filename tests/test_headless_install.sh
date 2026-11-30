@@ -71,6 +71,14 @@ for tool in curl unzip zip; do
     fi
 done
 
+# As root the harness passes sudo through to the real system (/etc/nginx).
+# Allowed only with an explicit opt-in, as set by the CI container job.
+if [ "$(id -u)" -eq 0 ] && [ "${KATANA_TEST_ROOT_OK:-0}" != "1" ]; then
+    echo "  ${RED}[ABORT]${NC} running as root would write the real /etc/nginx." >&2
+    echo "          Run as a normal user, or set KATANA_TEST_ROOT_OK=1 in a disposable container." >&2
+    exit 1
+fi
+
 WORKROOT="$(mktemp -d "${TMPDIR:-/tmp}/katana-headless-test.XXXXXX")"
 cleanup() { rm -rf "$WORKROOT"; }
 trap cleanup EXIT
@@ -141,6 +149,7 @@ run_case() {
         HOME="$CASE_HOME" \
         TERM=dumb \
         KATANA_ROOT="$REPO_ROOT" \
+        KATANA_TEST_ROOT_OK="${KATANA_TEST_ROOT_OK:-0}" \
         LOG_FILE="$WORKROOT/$name/katana.log" \
         KATANA_TEST_UI="$ui" \
         ${url:+"KATANA_${upper}_URL=$url"} \
@@ -386,6 +395,24 @@ fi
 # The release-checksum path (horizon.zip.sha256 of a pinned release), the
 # nginx handling and the uninstall paths are covered in tests/test_web_ui.sh.
 
+# The harness refuses to run as root without the explicit opt-in: as root it
+# would pass sudo through and write the real /etc/nginx. Simulated with an
+# `id` that reports uid 0.
+mkdir -p "$WORKROOT/fakeroot-bin"
+printf '#!/bin/sh\n[ "$1" = "-u" ] && { echo 0; exit 0; }\nexec /usr/bin/id "$@"\n' > "$WORKROOT/fakeroot-bin/id"
+chmod +x "$WORKROOT/fakeroot-bin/id"
+mkdir -p "$WORKROOT/fakeroot/home"
+env -i PATH="$WORKROOT/fakeroot-bin:$PATH" HOME="$WORKROOT/fakeroot/home" TERM=dumb \
+    KATANA_ROOT="$REPO_ROOT" LOG_FILE="$WORKROOT/fakeroot/katana.log" \
+    bash "$HARNESS" ok > "$WORKROOT/fakeroot/out" 2>&1 < /dev/null
+fakeroot_rc=$?
+if [ "$fakeroot_rc" -eq 64 ] && grep -q "KATANA_TEST_ROOT_OK=1" "$WORKROOT/fakeroot/out" \
+        && [ ! -e "$WORKROOT/fakeroot/home/mainsail" ]; then
+    pass "as root without KATANA_TEST_ROOT_OK the harness refuses (exit 64) and installs nothing"
+else
+    fail "harness ran as (simulated) root without the opt-in (rc=$fakeroot_rc)"
+fi
+
 # ------------------------------------------------------------------------------
 # 4. Fail-fast inside a step. A step whose MIDDLE command fails must fail, and
 #    the commands after the failure must not run. This is the property the
@@ -571,6 +598,7 @@ mkdir -p "$SIG_HOME"
         HOME="$SIG_HOME" \
         TERM=dumb \
         KATANA_ROOT="$REPO_ROOT" \
+        KATANA_TEST_ROOT_OK="${KATANA_TEST_ROOT_OK:-0}" \
         LOG_FILE="$SIG_DIR/katana.log" \
         KATANA_MAINSAIL_URL="file://$FIXTURES/mainsail.zip" \
         KATANA_MAINSAIL_SHA256="$(fixture_sha "file://$FIXTURES/mainsail.zip")" \

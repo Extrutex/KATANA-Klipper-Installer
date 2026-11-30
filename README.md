@@ -209,8 +209,11 @@ install an interface that has no released version in `configs/ui_versions.conf`.
 | Update API / update service | Contract tests with local git and release fixtures; systemd and polkit are fakes. |
 | Linux host MCU, diagnostics | Load and syntax checks only. |
 
-Run the suites (none of them installs anything; all external commands are
-stubbed):
+Run the suites as a normal user. External commands are stubbed and
+everything is written below temporary directories. Exception:
+`tests/test_headless_install.sh` run as root passes `sudo` through and writes
+the real `/etc/nginx`; it refuses to run as root unless
+`KATANA_TEST_ROOT_OK=1` is set, which only the disposable CI container does.
 
 ```bash
 python3 -m pytest -q
