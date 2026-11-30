@@ -573,37 +573,71 @@ function uninstall_all_ui() {
 }
 
 function do_remove_ui() {
-    # Had no confirmation at all, while the three functions above it did —
-    # and it deletes the same directories they do.
-    if ! katana_confirm_destructive "  Remove Mainsail and Fluidd? [y/N]: " uninstall; then return 1; fi
-    log_info "Removing UI..."
-    rm -rf "$HOME/mainsail" "$HOME/fluidd"
-    log_success "UI Removed."
-    katana_pause
+    # Same checked path as the uninstall menu: files and vhosts of both UIs,
+    # one nginx restart, an error instead of a success message on any failure.
+    _katana_uninstall_ui_menu "MAINSAIL + FLUIDD" "  Remove Mainsail and Fluidd? [y/N]: " mainsail fluidd
 }
 
-# Ports that the enabled sites in <dir> listen on, one per line, sorted.
-# Sites named in the remaining arguments are ignored. Comments are stripped;
-# `listen 80`, `listen [::]:80`, `listen 0.0.0.0:8080 ssl` all count, unix
-# sockets do not.
+# Ports that nginx already listens on, one per line, sorted: every enabled
+# site in <nginx_dir>/sites-enabled/ (except the names given as further
+# arguments) and every <nginx_dir>/conf.d/*.conf, which nginx.conf includes as
+# well. Comments are stripped; `listen 80`, `listen [::]:80`,
+# `listen 0.0.0.0:8080 ssl` all count, unix sockets do not.
 function katana_nginx_used_ports() {
-    local dir="$1" f name ex skip
+    local nginx_dir="$1" f name ex skip
     shift
-    for f in "$dir"/*; do
-        [ -e "$f" ] || continue
-        name="$(basename "$f")"
-        skip=0
-        for ex in "$@"; do
-            [ "$name" = "$ex" ] && skip=1
+    {
+        for f in "$nginx_dir"/sites-enabled/*; do
+            [ -e "$f" ] || continue
+            name="$(basename "$f")"
+            skip=0
+            for ex in "$@"; do
+                [ "$name" = "$ex" ] && skip=1
+            done
+            [ "$skip" -eq 1 ] && continue
+            sed -e 's/#.*//' "$f"
         done
-        [ "$skip" -eq 1 ] && continue
-        sed -e 's/#.*//' "$f" | awk '
-            $1 == "listen" {
-                v = $2; sub(/;$/, "", v)
-                n = split(v, part, ":")
-                if (part[n] ~ /^[0-9]+$/) print part[n]
-            }'
-    done | sort -un
+        for f in "$nginx_dir"/conf.d/*.conf; do
+            [ -e "$f" ] || continue
+            sed -e 's/#.*//' "$f"
+        done
+    } | awk '
+        $1 == "listen" {
+            v = $2; sub(/;$/, "", v)
+            n = split(v, part, ":")
+            if (part[n] ~ /^[0-9]+$/) print part[n]
+        }' | sort -un
+}
+
+# Puts nginx back into the state setup_nginx found it in: removes the new
+# sites-enabled/<ui> link (or restores the previous one), restores
+# sites-available/<ui> from its backup or removes it when there was none,
+# re-enables 'default' if it was disabled, and runs `nginx -t` again.
+#   _katana_nginx_rollback <cfg_file> <had_cfg 0|1> <enabled_link>
+#                          <previous link target or ""> <default_link>
+#                          <default target or "">
+# Returns 0 when the original state is back and nginx accepts it.
+function _katana_nginx_rollback() {
+    local cfg_file="$1" had_cfg="$2" link="$3" prev_link="$4" default_link="$5" default_target="$6" rc=0
+    if [ -n "$prev_link" ]; then
+        sudo ln -sfn "$prev_link" "$link" || { log_error "Cannot restore $link -> $prev_link."; rc=1; }
+    else
+        sudo rm -f "$link" || { log_error "Cannot remove $link."; rc=1; }
+    fi
+    if [ "$had_cfg" = "1" ]; then
+        sudo cp "$cfg_file.bak" "$cfg_file" || { log_error "Cannot restore $cfg_file from $cfg_file.bak."; rc=1; }
+    else
+        sudo rm -f "$cfg_file" || { log_error "Cannot remove $cfg_file."; rc=1; }
+    fi
+    if [ -n "$default_target" ] && [ ! -e "$default_link" ] && [ ! -L "$default_link" ]; then
+        sudo ln -s "$default_target" "$default_link" || { log_error "Cannot re-enable nginx site 'default'."; rc=1; }
+    fi
+    if [ "$rc" -eq 0 ] && sudo nginx -t >/dev/null 2>&1; then
+        log_warn "nginx configuration restored to its previous state."
+        return 0
+    fi
+    log_error "nginx could not be restored to a passing configuration – check: sudo nginx -t"
+    return 1
 }
 
 # True when <file> (the enabled 'default' site) is byte-identical to the
@@ -667,13 +701,14 @@ function setup_nginx() {
         log_warn "$default_link is a regular file, not a link – left alone; $ui_type takes the next free port."
     fi
 
-    # Port: the lowest port from 80 up that no OTHER enabled site listens on.
+    # Port: the lowest port from 80 up that no OTHER enabled site and no
+    # conf.d/*.conf listens on.
     # This vhost itself is excluded, so a reinstall keeps its port instead of
     # wandering 80 -> 81; so is 'default' when it is about to be disabled.
     local -a exclude=("$ui_type")
     [ "$disable_default" -eq 1 ] && exclude+=("default")
     local used_ports port=80 default_flag=""
-    used_ports="$(katana_nginx_used_ports "$enabled_dir" "${exclude[@]}")"
+    used_ports="$(katana_nginx_used_ports "$nginx_dir" "${exclude[@]}")"
     while printf '%s\n' "$used_ports" | grep -qx "$port"; do
         port=$((port + 1))
     done
@@ -689,10 +724,20 @@ function setup_nginx() {
         return 1
     fi
 
-    # Backup existing config if exists
-    if [ -f "$cfg_file" ] && ! sudo cp "$cfg_file" "$cfg_file.bak"; then
-        log_error "Cannot back up $cfg_file – nothing changed."
+    # State before any change, for the rollback.
+    local had_cfg=0 link="$enabled_dir/$ui_type" prev_link="" default_target=""
+    if [ -L "$link" ]; then
+        prev_link="$(readlink "$link")"
+    elif [ -e "$link" ]; then
+        log_error "$link is not a link – refusing to replace it."
         return 1
+    fi
+    if [ -f "$cfg_file" ]; then
+        had_cfg=1
+        if ! sudo cp "$cfg_file" "$cfg_file.bak"; then
+            log_error "Cannot back up $cfg_file – nothing changed."
+            return 1
+        fi
     fi
 
     # Create nginx config with determined port
@@ -769,6 +814,7 @@ server {
 EOF
     then
         log_error "Cannot write $cfg_file."
+        _katana_nginx_rollback "$cfg_file" "$had_cfg" "$link" "$prev_link" "$default_link" ""
         return 1
     fi
     
@@ -782,20 +828,22 @@ EOF
             || ! sudo chown -R "$run_user":"$run_user" "$root_dir" \
             || ! sudo chmod -R 755 "$root_dir"; then
         log_error "Cannot set permissions on $HOME / $root_dir – nginx would answer 403."
+        _katana_nginx_rollback "$cfg_file" "$had_cfg" "$link" "$prev_link" "$default_link" ""
         return 1
     fi
     
     # Enable site (replaces an older link of the same name)
-    if ! sudo ln -sfn "$cfg_file" "$enabled_dir/$ui_type"; then
+    if ! sudo ln -sfn "$cfg_file" "$link"; then
         log_error "Cannot enable $cfg_file."
+        _katana_nginx_rollback "$cfg_file" "$had_cfg" "$link" "$prev_link" "$default_link" ""
         return 1
     fi
 
-    local default_target=""
     if [ "$disable_default" -eq 1 ]; then
         default_target="$(readlink "$default_link")"
         if ! sudo rm -f "$default_link"; then
             log_error "Cannot disable nginx site 'default'."
+            _katana_nginx_rollback "$cfg_file" "$had_cfg" "$link" "$prev_link" "$default_link" "$default_target"
             return 1
         fi
     fi
@@ -817,8 +865,6 @@ EOF
     # setup_nginx returned 0 on a failed config test.
     log_error "Nginx config test failed — $ui_type is NOT being served."
     sudo nginx -t 2>&1 | head -20
-    if [ -n "$default_target" ] && ! sudo ln -s "$default_target" "$default_link"; then
-        log_warn "Could not re-enable nginx site 'default' ($default_target)."
-    fi
+    _katana_nginx_rollback "$cfg_file" "$had_cfg" "$link" "$prev_link" "$default_link" "$default_target"
     return 1
 }

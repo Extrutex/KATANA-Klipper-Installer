@@ -291,6 +291,66 @@ else
     fail "default disabled without a package record (rc=$rc)"
 fi
 
+# conf.d/*.conf is included by nginx.conf as well: a default_server there
+# holds port 80 just like a site would.
+new_home ng-confd; web_root mainsail
+mkdir -p "$KATANA_NGINX_DIR/conf.d"
+printf 'server {\n    listen 80 default_server;\n}\n' > "$KATANA_NGINX_DIR/conf.d/legacy.conf"
+rc=0; setup_nginx mainsail > "$ROOT/out" 2>&1 || rc=$?
+if [ "$rc" -eq 0 ] && [ "$(port_of mainsail)" = "81" ]; then
+    pass "conf.d/*.conf listening on 80 is respected: UI on port 81"
+else
+    fail "conf.d listener ignored (rc=$rc, port $(port_of mainsail))"
+fi
+
+# A failing `nginx -t` must leave nginx exactly as it was: new link removed,
+# vhost restored from its backup (or removed when there was none), Debian's
+# default re-enabled, and the restored state passes `nginx -t` again.
+nginx_state() {   # listing of the nginx dir: links with targets, files with md5
+    ( cd "$KATANA_NGINX_DIR" && find . | LC_ALL=C sort | while IFS= read -r f; do
+        case "$f" in *.bak) continue ;; esac
+        if [ -L "$f" ]; then printf '%s -> %s\n' "$f" "$(readlink "$f")"
+        elif [ -f "$f" ]; then printf '%s %s\n' "$f" "$(md5sum < "$f" | cut -d' ' -f1)"
+        else printf '%s/\n' "$f"; fi
+    done )
+}
+# nginx -t fails while the broken vhost is enabled, passes otherwise.
+nginx_broken_when_enabled() {
+    eval "nginx() { [ \"\$1\" = \"-t\" ] && [ -e \"\$KATANA_NGINX_DIR/sites-enabled/$1\" ] && return 1; return 0; }"
+}
+
+new_home ng-rollback-fresh; debian_default; web_root mainsail
+before="$(nginx_state)"
+nginx_broken_when_enabled mainsail
+rc=0; setup_nginx mainsail > "$ROOT/out" 2>&1 || rc=$?
+nginx() { return 0; }
+if [ "$rc" -ne 0 ] && [ "$(nginx_state)" = "$before" ] && grep -q "restored to its previous state" "$ROOT/out"; then
+    pass "nginx -t fails on a fresh host: new vhost removed, default re-enabled, state identical"
+else
+    fail "rollback after nginx -t failure incomplete (rc=$rc)"
+    diff <(printf '%s\n' "$before") <(nginx_state) | sed 's/^/        /'
+fi
+
+new_home ng-rollback-reinstall; web_root mainsail
+printf 'server {\n    listen 8080;\n    # previous, working vhost\n}\n' > "$KATANA_NGINX_DIR/sites-available/mainsail"
+ln -s ../sites-available/mainsail "$KATANA_NGINX_DIR/sites-enabled/mainsail"
+before="$(nginx_state)"
+# Fails as soon as the vhost no longer is the previous one.
+nginx() {
+    if [ "$1" = "-t" ] && ! grep -q "previous, working vhost" "$KATANA_NGINX_DIR/sites-available/mainsail" 2>/dev/null; then
+        return 1
+    fi
+    return 0
+}
+rc=0; setup_nginx mainsail > "$ROOT/out" 2>&1 || rc=$?
+nginx() { return 0; }
+if [ "$rc" -ne 0 ] && [ "$(nginx_state)" = "$before" ] && grep -q "restored to its previous state" "$ROOT/out"; then
+    pass "nginx -t fails on a reinstall: previous vhost and link restored byte-identical"
+else
+    fail "reinstall rollback incomplete (rc=$rc)"
+    diff <(printf '%s\n' "$before") <(nginx_state) | sed 's/^/        /'
+fi
+
 # ------------------------------------------------------------------------------
 echo ""
 echo "  ─── 4. HORIZON removal ───"
@@ -340,6 +400,38 @@ if [ "$rc" -ne 0 ] && [ -f "$HOME/horizon/index.html" ]; then
     pass "unattended uninstall without consent: refused, bundle kept"
 else
     fail "unattended uninstall without consent removed the bundle (rc=$rc)"
+fi
+
+# ------------------------------------------------------------------------------
+echo ""
+echo "  ─── 5. do_remove_ui ───"
+new_home rmui-ok; web_root mainsail; web_root fluidd
+for ui in mainsail fluidd; do
+    echo vhost > "$KATANA_NGINX_DIR/sites-available/$ui"
+    ln -s "../sites-available/$ui" "$KATANA_NGINX_DIR/sites-enabled/$ui"
+done
+rc=0; KATANA_ALLOW_DESTRUCTIVE=uninstall do_remove_ui > "$ROOT/out" 2>&1 || rc=$?
+if [ "$rc" -eq 0 ] && [ ! -e "$HOME/mainsail" ] && [ ! -e "$HOME/fluidd" ] \
+        && [ -z "$(ls -A "$KATANA_NGINX_DIR/sites-enabled")" ] && grep -q "SUCCESS" "$ROOT/out"; then
+    pass "do_remove_ui removes both UIs and their vhosts"
+else
+    fail "do_remove_ui incomplete (rc=$rc)"
+fi
+new_home rmui-fail; web_root mainsail; web_root fluidd
+rc=0; STUB_SYSTEMCTL_RC=1 KATANA_ALLOW_DESTRUCTIVE=uninstall do_remove_ui > "$ROOT/out" 2>&1 || rc=$?
+if [ "$rc" -ne 0 ] && ! grep -q "SUCCESS" "$ROOT/out" && grep -q "uninstall incomplete" "$ROOT/out"; then
+    pass "do_remove_ui: failed nginx restart -> error, no success message"
+else
+    fail "do_remove_ui reported success despite a failure (rc=$rc)"
+fi
+new_home rmui-rmfail; web_root mainsail; web_root fluidd
+rm() { case "$*" in *"$HOME/fluidd"*) return 1 ;; esac; command rm "$@"; }
+rc=0; KATANA_ALLOW_DESTRUCTIVE=uninstall do_remove_ui > "$ROOT/out" 2>&1 || rc=$?
+unset -f rm
+if [ "$rc" -ne 0 ] && ! grep -q "SUCCESS" "$ROOT/out" && grep -q "Cannot remove $HOME/fluidd" "$ROOT/out"; then
+    pass "do_remove_ui: failed rm -> error, no success message"
+else
+    fail "do_remove_ui ignored a failed rm (rc=$rc)"
 fi
 
 # ------------------------------------------------------------------------------
