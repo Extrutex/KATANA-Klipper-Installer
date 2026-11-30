@@ -11,7 +11,7 @@
 #   -o pipefail  no pipeline here may hide a failing producer
 set -euo pipefail
 
-# Farben definieren
+# Colours
 GREEN='\033[0;32m'
 RED='\033[0;31m'
 NC='\033[0m'
@@ -25,7 +25,7 @@ if ! command -v git &> /dev/null; then
     sudo apt-get install -y git
 fi
 
-# 2. Zielverzeichnis
+# 2. Target directory
 INSTALL_DIR="$HOME/KATANA-Klipper-Installer"
 REPO_URL="https://github.com/Extrutex/KATANA-Klipper-Installer.git"
 
@@ -52,7 +52,7 @@ fi
 cd "$INSTALL_DIR"
 chmod +x katanaos.sh
 
-# 4. Uebergabe an katanaos.sh
+# 4. Hand over to katanaos.sh
 #
 # Arguments are forwarded. Without this, the documented unattended one-liner
 #

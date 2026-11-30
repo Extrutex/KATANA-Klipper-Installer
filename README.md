@@ -1,244 +1,272 @@
 <div align="center">
-<img width="1065" height="967" alt="KATANAOS (3)" src="https://github.com/user-attachments/assets/b0349cc9-87d3-4dc7-b240-b1a6e9dfb27d" />
+<img width="1065" height="967" alt="KATANAOS" src="https://github.com/user-attachments/assets/b0349cc9-87d3-4dc7-b240-b1a6e9dfb27d" />
 
-
-  <h1>⚔️ KATANAOS v2.6 — Pro-Grade Klipper Suite</h1>
-
+  <h1>KATANAOS v2.6 — Klipper installation and management CLI</h1>
 
   <a href="https://www.gnu.org/licenses/gpl-3.0">
     <img src="https://img.shields.io/badge/License-GPLv3-blueviolet.svg" alt="License">
   </a>
-  <img src="https://img.shields.io/badge/Platform-Debian%20%7C%20Raspbian%20%7C%20Armbian-ff00bf.svg" alt="Platform">
-  <img src="https://img.shields.io/badge/Language-Bash%20Script-00ffff.svg" alt="Language">
-  <img src="https://img.shields.io/badge/Workflow-3%20Phase%20Flash-success.svg" alt="Workflow">
-
-
-  <br/><br/>
-
-
-  <p>
-    <b>Opinionated automation for the modern 3D printing stack.</b><br>
-    Deploys a hardened, fully configured Klipper environment in minutes.
-  </p>
+  <img src="https://img.shields.io/badge/Platform-Debian%20%7C%20Raspberry%20Pi%20OS-ff00bf.svg" alt="Platform">
+  <img src="https://img.shields.io/badge/Language-Bash%20%2B%20Python-00ffff.svg" alt="Language">
 </div>
-
 
 <hr/>
 
+KATANAOS installs and maintains a Klipper printer host from one terminal tool:
+Klipper, Moonraker, a web interface behind nginx, MCU firmware (including
+Katapult and CAN), extras, updates and diagnostics. It runs as an interactive
+menu or fully unattended for provisioning several machines.
 
-## ⚡ Overview
+## Contents
 
-**KATANAOS** is a CLI management suite engineered to streamline the deployment and maintenance of the Klipper ecosystem. Unlike modular toolboxes that require extensive manual menu navigation, KATANAOS utilizes an **"Auto-Pilot" workflow** to provision the entire stack (Firmware, API, Reverse Proxy, HMI) in a single execution pass.
+- [What it does](#what-it-does)
+- [Quick start](#quick-start)
+- [Unattended install](#unattended-install)
+- [Supported setups](#supported-setups)
+- [Safety model](#safety-model)
+- [Testing status](#testing-status)
+- [Troubleshooting](#troubleshooting)
+- [Contributing](#contributing)
+- [License](#license)
 
-It is designed for users who treat their 3D printer as a production appliance, prioritizing **speed, stability, and reproducible configuration** over manual tinkering.
+## What it does
 
-
-## 🛠️ Installation
-
-```bash
-sudo apt-get update && sudo apt-get full-upgrade -y
-sudo apt-get install -y git
-
-cd ~
-git clone https://github.com/Extrutex/KATANA-Klipper-Installer.git katana-os
-cd katana-os
-chmod +x katanaos.sh
-./katanaos.sh
-```
-
-## NUR ÖFFNEN 
+Main menu:
 
 ```
-cd katana-os
-./katanaos.sh
+[1]  QUICK START     Full install wizard
+[2]  FORGE           Build & flash firmware
+[3]  EXTRAS          Install extensions
+[4]  UPDATE          Update all components
+[5]  DIAGNOSE        Service / logs / repair
+[6]  SETTINGS        Profile / theme / network
+[X]  Exit
 ```
 
-## 📊 Main Menu
+**Quick start** — installs Klipper, Moonraker, one web interface and the nginx
+site, systemd services and PolicyKit rules in one pass, each step checked
+before the next one starts.
+
+**Web interfaces** — Mainsail, Fluidd or HORIZON. Every interface is installed
+at a fixed version and verified against a SHA-256 before it is extracted
+(`configs/ui_versions.conf`, the only place versions and checksums are kept).
+A missing version or checksum aborts the installation. HORIZON has no
+published release yet, so selecting it stops with that reason before anything
+is downloaded. On a fresh Debian / Raspberry Pi OS host the unmodified nginx
+`default` site is disabled so the first interface gets port 80; a modified
+`default` is only disabled after an explicit confirmation. If nginx rejects the
+new configuration, KATANA restores the previous nginx state.
+
+**FORGE (MCU firmware)**
 
 ```
-╔══════════════════════════════════════════════════════════════╗
-║                  KATANAOS v2.6 — MAIN MENU                   ║
-╠══════════════════════════════════════════════════════════════╣
-║                                                              ║
-║  [1]  QUICK START         Auto-Pilot Installation            ║
-║  [2]  FORGE               Build & Flash MCU Firmware         ║
-║  [3]  EXTRAS              Vision / Probes / Tuning / Tools   ║
-║  [4]  UPDATE              Klipper & Moonraker                ║
-║  [5]  DIAGNOSE            Service Status / Logs / Repair     ║
-║  [6]  SETTINGS            Profile / Engine / CAN / Uninstall ║
-║                                                              ║
-║  [X]  EXIT                                                   ║
-╚══════════════════════════════════════════════════════════════╝
+[1]  Katapult (Bootloader)      (STEP 1: flash bootloader)
+[2]  Build Klipper Firmware     (STEP 2: build & flash firmware)
+[3]  Saved Boards Manager       (saved configs)
+[4]  Linux Host MCU             (Raspberry Pi as MCU)
+[5]  CAN Bus Setup              (network & interface)
+[6]  MCU Scanner                (show all CAN/USB devices)
+[C]  Clear Workflow State       (reset)
 ```
 
+Three-phase build & flash (preparation, configure & build, flash & verify),
+saved board configurations for later rebuilds, an MCU scanner that prints the
+`canbus_uuid` / `serial` lines for `printer.cfg`, and a post-flash check that
+looks for the MCU again. Boards come from the HATCH registry
+(`~/.config/katana/registry/`); KATANA keeps no board list of its own.
 
-## 📦 Features
-
-
-### ⚡ [1] Quick Start (Auto-Pilot)
-One-click installation of the full Klipper stack.
-- **Profiles:** `minimal` (Klipper + Moonraker), `standard` (+ web UI)
-- **Includes:** Klipper, Moonraker, Mainsail/Fluidd/HORIZON, Nginx, PolicyKit, systemd services
-- **Pinned web UIs:** every web UI is installed at a fixed version and verified against a SHA-256
-  before extraction (`configs/ui_versions.conf`). A missing version or checksum aborts the install.
-  HORIZON has no published release yet, so selecting it stops with that reason.
-
-
-### 🔥 [2] THE FORGE — MCU Firmware Manager
-
-```
-  [1]  Katapult (Bootloader)      (Step 1: Flash Bootloader)
-  [2]  Build Klipper Firmware     (Step 2: Build & Flash Klipper)
-  [3]  Saved Boards Manager       (Manage saved configs)
-  [4]  Linux Host MCU             (Raspberry Pi as MCU)
-  [5]  CAN-Bus Setup              (Network & Interface)
-  [6]  MCU Scanner                (Show all CAN/USB devices)
-
-  [C]  Clear Workflow State       (Reset)
-```
-
-**Key Features:**
-- **3-Phase Build & Flash Workflow** — Phase 1: Pre-Flight, Phase 2: Configure & Build, Phase 3: Flash & Verify
-- **Workflow State Persistence** — Remembers what you did last. After flashing Katapult, it suggests continuing with Klipper
-- **MCU Scanner** — Shows all CAN UUIDs and USB serial paths, ready to copy-paste into `printer.cfg`
-- **Post-Flash Verification** — After flashing, automatically scans for the MCU to prove it's online
-- **CAN-Bus Setup** — Configure `can0` interface directly from FORGE (no longer hidden in Settings)
-
-> **Test status:** Katapult and CAN are built and stub-tested (flash tools, `ip` and `systemctl`
-> replaced by recorders; proves nothing is flashed without consent and failures are not reported as
-> success). Acceptance on real hardware is still pending.
-
-
-### 🧩 [3] Extras
-
-All extras support both **Install and Remove**:
+**Extras** (install and remove):
 
 | Category | Tools |
 |---|---|
-| **Smart Probes** | Beacon, Cartographer, BTT Eddy |
-| **Tuning** | ShakeTune (Input Shaper), Log2Ram |
-| **Print Macros** | KATANA-FLOW (START → PARK → PURGE → END) |
-| **Multi-Material** | Happy Hare (ERCF), StealthChanger, MADMAX |
-| **Toolchanger** | Quick Setup (2/4/6 tools), Custom |
-| **Vision** | Crowsnest, KlipperScreen |
+| Web UI | Mainsail, Fluidd, HORIZON |
+| Vision | Crowsnest, KlipperScreen |
+| Probes | Smart Probe, Cartographer, Beacon, BTT Eddy, Bed Distance Sensor |
+| Multi-material / toolchanger | Happy Hare, StealthChanger, MADMAX |
+| Tuning / macros | KATANA Flow, NEXUS A.Z.M., ShakeTune, OctoPrint |
+| System | Log2Ram, backup, restore |
+| Security | firewall, SSH, PolicyKit |
 
+**Settings** — install profile (`minimal`, `standard`), engine switch between
+Klipper, Kalico and RatOS (the existing checkout is kept, nothing is deleted;
+every MCU then needs firmware built from the new engine — KATANA says so and
+never flashes on its own), instance manager, uninstaller.
 
-### ♻️ [4] Update Manager
-- Updates Klipper, Moonraker, UI, or all at once
-- Auto-detects git branch (`master` vs `main`)
+**Update API** — `./katanaos.sh update-api contract|status|refresh|upgrade|rollback [-- NAME]`
+speaks the `fluxraker-update/1` contract for Klipper/Kalico, FLUXRAKER, HORIZON
+and KATANA itself; `upgrade` records the previous state and `rollback -- NAME`
+restores it. `./katanaos.sh update-service install --yes` installs a
+`katana-update@.service` unit and a narrow polkit rule so FLUXRAKER can start
+update runs. Details: [`docs/UPDATE_API.md`](docs/UPDATE_API.md),
+[`docs/UPDATE_SERVICE.md`](docs/UPDATE_SERVICE.md).
 
+## Quick start
 
-### 🩺 [5] Diagnostics
-- **Service Status** — Check all running services
-- **Log Viewer** — Klipper, Moonraker, dmesg logs
-- **Repair** — Restart services, validate config
-- **Emergency** — Full reinstall or complete uninstall
-
-
-### ⚙️ [6] Settings
-- Profile management (minimal / standard)
-- Engine Switch (Klipper ↔ Kalico ↔ RatOS)
-- Instance Manager
-- Uninstall
-
-
-### 🤖 Unattended Installation (Headless)
-
-Provision a machine without the menu — for fleets, reimages and CI.
+On the printer host, as the normal user that will run Klipper (not root):
 
 ```bash
-./katanaos.sh install --profile standard --dry-run          # show the plan only
+sudo apt-get update
+sudo apt-get install -y git
+
+cd ~
+git clone https://github.com/Extrutex/KATANA-Klipper-Installer.git
+cd KATANA-Klipper-Installer
+./katanaos.sh
+```
+
+Start it again later with `cd ~/KATANA-Klipper-Installer && ./katanaos.sh`.
+`./katanaos.sh --help` lists all commands.
+
+Recommended order for a new machine:
+
+1. `[1] QUICK START` — Klipper, Moonraker, web interface
+2. `[2] FORGE → [4] Linux Host MCU` — if the Raspberry Pi itself is an MCU
+3. `[2] FORGE → [1] Katapult` — bootloader on the board
+4. `[2] FORGE → [2] Build Klipper Firmware` — build, flash, copy the MCU line
+   shown by the scanner into `printer.cfg`
+
+Later firmware updates: `[2] FORGE → [3] Saved Boards Manager`.
+
+## Unattended install
+
+```bash
+./katanaos.sh install --profile standard --dry-run            # print the plan, change nothing
 ./katanaos.sh install --profile standard --ui mainsail --yes
-./katanaos.sh install --profile minimal --ui none --yes     # core only
+./katanaos.sh install --profile minimal --ui none --yes       # Klipper + Moonraker only
 ```
 
 | Flag | Values | Default |
 |---|---|---|
-| `--profile` | `minimal` · `standard` | `standard` |
+| `--profile` | `minimal` (Klipper + Moonraker) · `standard` (+ web UI) | `standard` |
 | `--ui` | `mainsail` · `fluidd` · `horizon` · `none` | `mainsail` |
-
-`--profile power` was removed (it was identical to `standard`) and now fails with exit code `2`.
-Mirrors: `KATANA_<UI>_URL` (https:// or file://) replaces the GitHub source and always needs
-`KATANA_<UI>_SHA256` (a checksum from the same mirror proves nothing). A UI without a released
-version in `configs/ui_versions.conf` cannot be installed from a mirror either.
-On a fresh Debian/Pi OS host the unmodified nginx `default` site is disabled so the first web UI
-gets port 80; a modified `default` is only disabled after an explicit confirmation.
 | `--yes`, `-y` | required for an actual install | — |
 | `--dry-run` | print the plan, change nothing | — |
 
-Exit codes: `0` success · `1` a step failed (named on stderr) · `2` bad
-invocation · `3` `--yes` missing. An unknown flag aborts instead of being
-ignored — for an unattended tool, silently ignoring an option is the worst
-failure mode, because it reports success for something it never did.
+Exit codes: `0` success · `1` a step failed (named on stderr) · `2` invalid
+invocation (unknown flag, missing value, removed profile `power`) · `3`
+`--yes` missing. An unknown flag aborts instead of being ignored.
 
-> KIAUH has carried this as issue #594 (“Make a headless mode”) for years.
-> See `docs/KATANAOS_vs_KIAUH.md` for the verified comparison — including the
-> points where KIAUH is ahead.
+Unattended runs never ask: plain questions take their documented default,
+menus end, and destructive steps are refused unless
+`KATANA_ALLOW_DESTRUCTIVE` names their class (see [Safety model](#safety-model)).
 
-### 🔁 Update API (machine interface)
+Installing a web UI from an internal mirror: set `KATANA_<UI>_URL`
+(`https://` or `file://`) **and** `KATANA_<UI>_SHA256`, e.g.
+`KATANA_MAINSAIL_URL` / `KATANA_MAINSAIL_SHA256`. A URL without its checksum is
+refused (a checksum from the same mirror proves nothing), and a mirror cannot
+install an interface that has no released version in `configs/ui_versions.conf`.
 
-`./katanaos.sh update-api contract|status|refresh|upgrade|rollback [-- NAME]`
-speaks the `fluxraker-update/1` contract, so FLUXRAKER (or any script) can show
-and run updates for Klipper/Kalico, FLUXRAKER, HORIZON and KATANA itself.
-`status` prints JSON in Moonraker's `version_info` shape without network access;
-`upgrade` saves the previous state first and `rollback -- NAME` restores it.
-Exit codes: `0` ok · `1` a step failed or another run is active · `2` bad
-invocation. Details, configuration and limits: `docs/UPDATE_API.md`.
+## Supported setups
 
-FLUXRAKER stays sandboxed (`ProtectHome=read-only`, `NoNewPrivileges`), so the
-writing actions run as their own unit: `./katanaos.sh update-service install --yes`
-installs `katana-update@.service` and a polkit rule that lets exactly the
-FLUXRAKER user start/stop exactly these instances (`--dry-run` shows both files
-first; `uninstall`, `check`). Details: `docs/UPDATE_SERVICE.md`.
+- **OS:** Debian-based systems — Raspberry Pi OS Lite (Bookworm/Bullseye),
+  Debian. Other distributions get a warning from the environment check.
+- **Hardware:** Raspberry Pi 3/4/5/Zero 2, other single-board computers or a
+  generic Linux host.
+- **User:** a normal user with `sudo` rights; `sudo` is used for packages,
+  services, nginx and system configuration.
+- **Tools:** `bash`, `git`, `curl` or `wget`, `unzip`. `python3` (standard
+  library only) enables the Python core for environment and config checks;
+  without it the Bash fallback is used.
+- **Multiple instances:** the instance manager creates additional
+  `printer_data` instances; NEXUS stops only the Klipper unit that reads the
+  `printer.cfg` it edits.
 
-## 🚀 First Time Setup
+## Safety model
 
-Follow this order for a clean installation:
+- **Destructive steps need explicit consent.** Flashing, deleting, overwriting
+  `printer.cfg`, engine switches, uninstalling, restoring backups and
+  auto-restart changes go through one confirmation gate. `--yes` is consent to
+  the requested installation only. Unattended, each class must be named:
+  `KATANA_ALLOW_DESTRUCTIVE=flash,uninstall` (classes: `flash`, `delete`,
+  `overwrite`, `uninstall`, `reinstall`, `restore`, `repair`, `reset`). There is
+  no value that means "all".
+- **No silent success.** Network downloads check their exit code, archives are
+  verified (SHA-256, CRC, no absolute paths, `..` or symlinks) before
+  extraction, and a failed step reports failure — also in the uninstall paths.
+- **`printer.cfg` is protected.** The config wizard writes a timestamped backup
+  before replacing a file and stops if the backup fails. NEXUS edits keep the
+  `SAVE_CONFIG` block intact and require the owning Klipper instance to be
+  stopped.
+- **Only own files are removed.** HORIZON is only replaced or removed when the
+  directory is a managed bundle; a developer checkout at `~/horizon` is left
+  alone. Foreign systemd units or polkit rules with the same name are never
+  overwritten.
+- **Update service.** The unit runs as the normal user; the executed scripts
+  and every parent directory must not be writable by others. On hosts with
+  passwordless `sudo` (the Raspberry Pi OS default) an update run can reach
+  root — see `docs/UPDATE_SERVICE.md`.
 
+## Testing status
+
+| Area | Status |
+|---|---|
+| Unattended install (`install --yes`) | Real run with stdin closed in a temporary prefix; sudo/systemd/apt stubbed. A CI job additionally runs it as root with real nginx in a Debian container. |
+| Web UI install, nginx handling, uninstall | Behaviour tests with local fixtures and a stubbed nginx/dpkg (`tests/test_web_ui.sh`). |
+| Destructive paths (flash, CAN, uninstall, restore) | Interaction sweep: every entry point terminates without a terminal and refuses without consent; flash tools are recording stubs. |
+| **Katapult, CAN bus** | **Built, stub-tested, hardware acceptance pending.** Proven: nothing is flashed without consent and failures are not reported as success. Not proven: firmware arriving on a real board, a real CAN bus coming up. |
+| Engine switch Klipper ↔ Kalico ↔ RatOS | Stub-tested (`tests/test_engine_and_probes.sh`); not accepted on a real host. |
+| NEXUS A.Z.M. install/remove | Behaviour tests on sample `printer.cfg` files (`tests/test_nexus_azm.sh`). |
+| Update API / update service | Contract tests with local git and release fixtures; systemd and polkit are fakes. |
+| Linux host MCU, diagnostics | Load and syntax checks only. |
+
+Run the suites (none of them installs anything; all external commands are
+stubbed):
+
+```bash
+python3 -m pytest -q
+bash tests/test_modules.sh
+bash tests/test_headless_install.sh < /dev/null
+bash tests/test_interaction_sweep.sh < /dev/null
+bash tests/test_web_ui.sh < /dev/null
+bash tests/test_engine_and_probes.sh < /dev/null
+bash tests/test_update_api.sh
+bash tests/test_update_service.sh
+bash tests/test_nexus_azm.sh
+find . -name '*.sh' -not -path './.git/*' -print0 | xargs -0 shellcheck -S error
 ```
-Step 1:  [1] QUICK START              → Install Klipper, Moonraker, UI
-Step 2:  [2] FORGE → [4] Linux MCU    → Flash Raspberry Pi as Host MCU
-Step 3:  [2] FORGE → [1] Katapult     → Flash Bootloader on your board
-Step 4:  [2] FORGE → [2] Build Klipper → Build & Flash Klipper firmware
-```
 
-> ⚠️ **CRITICAL ORDER:**
-> 1. **Quick Start** first — installs Klipper source code
-> 2. **Linux Host MCU** before anything else
-> 3. **Katapult** (Bootloader) before Klipper firmware
-> 4. KATANAOS remembers your progress — stop after any step and resume later
+The same set runs in CI (`.github/workflows/ci.yml`).
 
+## Troubleshooting
 
-### 📖 Adding a Board (CAN or USB)
+- **Log file:** `katana.log` in the KATANA directory.
+- **"has Windows line endings (CRLF)":** the checkout was converted. Run the
+  `sed` command printed by the error, or re-clone after
+  `git config --global core.autocrlf false`.
+- **"HATCH is not available":** firmware/board functions need HATCH. KATANA
+  looks for `hatch/hatch.sh`, then `$KATANA_HATCH_REPO_DIR/hatch.sh`, then
+  `~/.local/share/katana/hatch/hatch.sh`.
+- **Web interface on port 81 instead of 80:** another site or a
+  `conf.d/*.conf` already listens on port 80, or a modified nginx `default`
+  site was kept. Check with `sudo nginx -T | grep listen`.
+- **"no released version pinned" for HORIZON:** expected until a HORIZON
+  release with `horizon.zip` and `horizon.zip.sha256` is published and entered
+  in `configs/ui_versions.conf`.
+- **Unattended run exits with 1 and "REFUSED":** a destructive step needs
+  `KATANA_ALLOW_DESTRUCTIVE=<class>`; the message names the class.
+- **Klipper does not start after an engine switch:** rebuild and flash every
+  MCU with firmware from the new engine (`[2] FORGE → [2]`), then check
+  `journalctl -u klipper`.
 
-**Step 1 — Bootloader (Katapult):**
-1. Connect board via USB (hold Boot button)
-2. `[2] FORGE → [1] Katapult → Build → Flash`
+## Contributing
 
-**Step 2 — Firmware (Klipper):**
-1. `[2] FORGE → [2] Build Klipper Firmware`
-2. Configure in menuconfig → Build → Flash
-3. MCU Scanner shows UUID/Serial → copy into `printer.cfg`
-
-**Future Updates:**
-1. `[2] FORGE → [3] Saved Boards → Update`
-2. No boot buttons. No jumpers.
-
-
-## Requirements
-
-- **Hardware:** Raspberry Pi (3/4/5/Zero2), Orange Pi, or generic Linux host
-- **OS:** Raspberry Pi OS Lite (Bookworm/Bullseye) or Debian-based
-- **User:** Standard user with `sudo` privileges
-
+- Work on a branch, one topic per pull request; `main` stays green.
+- Every prompt goes through the `katana_*` helpers in `core/interaction.sh`
+  (`katana_confirm`, `katana_read_value`, `katana_read_menu`,
+  `katana_confirm_destructive`), never a bare `read`. New destructive paths
+  need a case in `tests/test_interaction_sweep.sh`.
+- A new module goes into the loader list in `katanaos.sh` and into
+  `OPT_MODULES` in `tests/test_modules.sh`.
+- Check the exit code of every network call; a failure must never be reported
+  as success.
+- Run the test suites and `shellcheck -S error` (see
+  [Testing status](#testing-status)) before opening a pull request.
+- User-facing output, comments and documentation are in English.
 
 ## License
 
-KATANAOS is free software distributed under the terms of the GNU GPLv3 license.
+KATANAOS is free software under the GNU General Public License v3
+([`LICENSE.txt`](LICENSE.txt)).
 
-
-## Author
-
-**KATANAOS** created by **Extrutex**.
-
+Created by **Extrutex**.
 [![Buy Me A Coffee](https://img.shields.io/badge/Buy%20Me%20A%20Coffee-support-yellow.svg)](https://Ko-fi.com/3dw_sebastianwindt)

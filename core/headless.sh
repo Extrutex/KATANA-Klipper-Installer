@@ -4,11 +4,10 @@
 # Non-interactive provisioning: one command, no menu, no prompt, an exit code
 # that a script can branch on.
 #
-# Why this exists. KATANA's whole claim against KIAUH is fleet provisioning,
-# and neither tool could do it: KIAUH has carried "Make a headless mode"
-# (issue #594) open for years, and KATANA had a menu and three flags. A shop
-# with eight printers reimages a host by hand either way. This closes it on
-# our side, and it is the one differentiator that is checkable from a CI job.
+# Why this exists. Provisioning several printers means reimaging hosts without
+# anybody at a menu. Before this, KATANA had a menu and three flags, and a
+# shop with eight printers set every host up by hand. This path makes the
+# installation scriptable and checkable from a CI job.
 #
 # The install steps themselves are NOT reimplemented here. do_install_klipper,
 # do_install_moonraker and do_install_mainsail/fluidd/horizon are the same functions

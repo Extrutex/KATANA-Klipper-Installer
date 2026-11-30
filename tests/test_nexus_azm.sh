@@ -602,7 +602,7 @@ STUB_KLIPPER_OWNER="klipper.service"
 STUB_KLIPPER_UNKNOWN_CFG=""
 
 # The real owner detection (the cases above stub it): ExecStart naming the
-# printer.cfg, a KIAUH-style environment file, and a sibling instance whose
+# printer.cfg, a KLIPPER_ARGS environment file, and a sibling instance whose
 # path only shares a prefix.
 owner_check() {   # owner_check <unit> <printer.cfg>  -> exit status of the real function
     (

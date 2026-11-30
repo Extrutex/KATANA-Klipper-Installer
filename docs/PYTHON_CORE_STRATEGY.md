@@ -2,8 +2,9 @@
 
 > Decision 2026-06-11: KATANA migrates to Python **incrementally** (strangler
 > pattern), not via big-bang rewrite. Bash stays the live product throughout.
-> Rationale: KIAUH v6 proved the Python end-state; KATANA's advantage is that
-> it ships today. A rewrite freeze would kill the only live product.
+> Rationale: a typed Python core is easier to maintain than a large Bash code
+> base, but the Bash tool ships today. A rewrite freeze would stop the only
+> live product.
 
 ## Principles
 
