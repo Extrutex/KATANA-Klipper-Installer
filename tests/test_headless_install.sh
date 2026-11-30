@@ -485,7 +485,13 @@ export KATANA_NONINTERACTIVE=1
 katana_pause "  Press Enter..."
 echo "PAUSE_RETURNED_\$?"
 EOF
-    pty_out="$(timeout 10 script -qec "bash $pty_probe" /dev/null 2>&1)"
+    # util-linux script (CI) takes the command via -c, BSD/macOS script as
+    # trailing arguments and has no -c.
+    if script --version 2>/dev/null | grep -q 'util-linux'; then
+        pty_out="$(timeout 10 script -qec "bash $pty_probe" /dev/null 2>&1)"
+    else
+        pty_out="$(timeout 10 script -q /dev/null bash "$pty_probe" 2>&1)"
+    fi
     pty_rc=$?
 
     if [ "$pty_rc" -eq 124 ]; then
