@@ -427,6 +427,28 @@ if [[ -e "$T/victim" ]]; then fail "archive with symlink: file written outside";
 expect_eq "$(cat "$H/horizon/.version")" "v0.1.0" "archive with symlink: bundle unchanged"
 echo v0.2.0 >"$REL/LATEST"
 
+# A failing rename inside the swap must fail the upgrade and leave the previous
+# state in place. update-api runs these steps under `|| rc=1`, where errexit is
+# off, so this proves the explicit checks. The mv wrapper fails once, for the
+# destination named in $T/mv.fail; the restore that follows succeeds.
+cat >"$BIN/mv" <<EOF
+#!/bin/bash
+if [[ -f "$T/mv.fail" && "\${!#}" == "\$(cat "$T/mv.fail")" ]]; then rm -f "$T/mv.fail"; exit 1; fi
+exec /bin/mv "\$@"
+EOF
+chmod +x "$BIN/mv"
+printf '%s' "$H/horizon" >"$T/mv.fail"
+api upgrade -- horizon
+expect_rc 1 "swap: new bundle cannot be moved in -> failure"
+expect_eq "$(cat "$H/horizon/.version")" "v0.1.0" "swap failure: previous bundle restored"
+expect_eq "$(cat "$H/horizon.old/.version")" "v0.2.0" "swap failure: horizon.old restored"
+printf '%s' "$H/horizon.old" >"$T/mv.fail"
+api upgrade -- horizon
+expect_rc 1 "swap: current bundle cannot be moved aside -> failure"
+expect_eq "$(cat "$H/horizon/.version")" "v0.1.0" "swap failure (aside): bundle unchanged"
+expect_eq "$(cat "$H/horizon.old/.version")" "v0.2.0" "swap failure (aside): horizon.old unchanged"
+rm -f "$T/mv.fail" "$BIN/mv"
+
 # Rollback swap interrupted after the second rename (journal present)
 api upgrade -- horizon
 expect_rc 0 "setup: horizon v0.2.0"

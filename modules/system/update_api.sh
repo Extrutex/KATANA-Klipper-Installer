@@ -16,6 +16,9 @@
 #
 # This file is executed, not sourced by the menu loader.
 # ==============================================================================
+# errexit only covers top-level statements: every upgrade/rollback function
+# runs under `|| rc=1`, where Bash disables -e for the whole call. Each step
+# that changes state therefore checks its own exit status.
 set -euo pipefail
 
 readonly UA_CONTRACT="fluxraker-update/1"
@@ -909,10 +912,14 @@ ua_web_upgrade() {
         ua_say "ERROR: $name: $UA_W_OLD exists but is not a managed bundle – refused"
         return 1
     fi
-    if [[ -n "$_UA_STAGE" && -d "$_UA_STAGE" ]]; then rm -rf "$_UA_STAGE"; fi
+    if [[ -n "$_UA_STAGE" && -d "$_UA_STAGE" ]]; then
+        rm -rf "$_UA_STAGE" || { ua_say "ERROR: $name: cannot remove $_UA_STAGE"; return 1; }
+    fi
     _UA_STAGE=""
     for stale in "$parent"/."$(basename "$UA_W_PATH")".katana-stage.*; do
-        [[ -d "$stale" ]] && rm -rf "$stale"
+        if [[ -d "$stale" ]]; then
+            rm -rf "$stale" || { ua_say "ERROR: $name: cannot remove stale $stale"; return 1; }
+        fi
     done
     ua_say "$name: fetching from $UA_W_BASE"
     ua_web_refresh "$name" || { ua_say "ERROR: $name: fetch failed"; return 1; }
@@ -942,16 +949,19 @@ ua_web_upgrade() {
         ua_say "ERROR: $name: archive corrupt or containing disallowed paths"
         return 1
     fi
-    mkdir -p "$payload"
+    mkdir -p "$payload" || { ua_say "ERROR: $name: cannot create $payload"; return 1; }
     if ! unzip -qq "$zip" -d "$payload" || ! katana_tree_plain "$payload" || [[ ! -f "$payload/index.html" ]]; then
         ua_say "ERROR: $name: extraction failed, disallowed entries or index.html missing"
         return 1
     fi
     if [[ ! -f "$payload/.version" ]]; then
-        printf '%s\n' "$tag" >"$payload/.version"
+        printf '%s\n' "$tag" >"$payload/.version" || { ua_say "ERROR: $name: cannot write .version"; return 1; }
     fi
-    rm -f "$payload/.horizon-install"
-    printf 'managed by KATANA update-api\n' >"$payload/.horizon-install"
+    if ! rm -f "$payload/.horizon-install" \
+            || ! printf 'managed by KATANA update-api\n' >"$payload/.horizon-install"; then
+        ua_say "ERROR: $name: cannot write the bundle marker"
+        return 1
+    fi
     ua_say "$name: $UA_W_VERSION → $tag"
     trash=""
     if [[ -e "$UA_W_OLD" ]]; then
@@ -959,13 +969,25 @@ ua_web_upgrade() {
         mv "$UA_W_OLD" "$trash" || { ua_say "ERROR: $name: cannot move $UA_W_OLD"; return 1; }
     fi
     if ! mv "$UA_W_PATH" "$UA_W_OLD"; then
-        [[ -n "$trash" ]] && mv "$trash" "$UA_W_OLD"
+        if [[ -n "$trash" ]] && ! mv "$trash" "$UA_W_OLD"; then
+            ua_say "ERROR: $name: swap failed and $UA_W_OLD could not be restored from $trash"
+            _UA_STAGE=""   # keep the staging directory: it holds the only copy
+            return 1
+        fi
         ua_say "ERROR: $name: swap failed, nothing changed"
         return 1
     fi
     if ! mv "$payload" "$UA_W_PATH"; then
-        mv "$UA_W_OLD" "$UA_W_PATH" || true
-        [[ -n "$trash" ]] && mv "$trash" "$UA_W_OLD"
+        if ! mv "$UA_W_OLD" "$UA_W_PATH"; then
+            ua_say "ERROR: $name: swap failed and $UA_W_PATH could not be restored – rollback: katanaos.sh update-api rollback -- $name"
+            _UA_STAGE=""   # keep the staging directory: previous-old may be in it
+            return 1
+        fi
+        if [[ -n "$trash" ]] && ! mv "$trash" "$UA_W_OLD"; then
+            ua_say "ERROR: $name: swap failed; $UA_W_PATH restored, previous $UA_W_OLD left in $trash"
+            _UA_STAGE=""   # keep the staging directory: it holds the only copy
+            return 1
+        fi
         ua_say "ERROR: $name: swap failed, previous state restored"
         return 1
     fi
