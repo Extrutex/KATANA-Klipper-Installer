@@ -372,10 +372,13 @@ function _nexus_locked() {
 # The checksum comparison in _nexus_commit_cfg only narrows the window in which
 # a concurrent SAVE_CONFIG could be lost; it cannot close it. A stopped Klipper
 # can. Only the instance that reads THIS printer.cfg is stopped: on a
-# multi-instance host (klipper, klipper-2, ...) the other printers keep
-# running. The owning unit is the one whose command line or environment file
-# (KIAUH-style KLIPPER_ARGS) names the printer.cfg path. The host MCU service
-# (klipper-mcu / klipper_mcu) is not Klipper and is ignored.
+# multi-instance host (klipper, klipper-2, klipper@name, ...) the other
+# printers keep running. Each active unit's config file is read from the
+# argument after klippy.py, in ExecStart or in one of its EnvironmentFiles
+# (the KLIPPER_ARGS environment-file layout). A unit whose config cannot be
+# determined might be the one for this printer.cfg: Klipper then does NOT
+# count as stopped. The host MCU service (klipper-mcu / klipper_mcu) is not
+# Klipper and is ignored.
 # ------------------------------------------------------------------------------
 
 # Prints the active Klipper units, one per line. Exit 0 = state known (the
@@ -384,22 +387,23 @@ function _nexus_klipper_active_units() {
     command -v systemctl >/dev/null 2>&1 || return 1
     local units
     units=$(systemctl list-units --type=service --state=active --no-legend --plain \
-                'klipper.service' 'klipper-*.service' 2>/dev/null) || return 1
+                'klipper.service' 'klipper-*.service' 'klipper@*.service' 2>/dev/null) || return 1
     printf '%s\n' "$units" | awk '$1 != "" && $1 != "klipper-mcu.service" && $1 != "klipper_mcu.service" { print $1 }'
 }
 
-# True when <unit> starts Klipper with <printer.cfg>: the path appears as a
-# whole token in ExecStart or in one of the unit's EnvironmentFiles.
-function _nexus_unit_uses_cfg() {
-    local unit="$1" pcfg="$2" text envs f
-    text="$(systemctl show -p ExecStart --value "$unit" 2>/dev/null)" || return 1
+# Prints the config file <unit> starts Klipper with (the token after
+# klippy.py). Prints nothing when it cannot be determined.
+function _nexus_unit_config() {
+    local unit="$1" text envs f
+    text="$(systemctl show -p ExecStart --value "$unit" 2>/dev/null)" || text=""
     envs="$(systemctl show -p EnvironmentFiles --value "$unit" 2>/dev/null)" || envs=""
     for f in $envs; do
         case "$f" in
             /*) [ -r "$f" ] && text="$text"$'\n'"$(cat "$f")" ;;
         esac
     done
-    printf '%s\n' "$text" | tr ' \t"=;' '\n\n\n\n\n' | grep -Fxq -- "$pcfg"
+    printf '%s\n' "$text" | tr ' \t"=;' '\n\n\n\n\n' \
+        | awk 'next_is_cfg && $0 != "" { print; exit } /klippy\.py$/ { next_is_cfg = 1 }'
 }
 
 function _nexus_stop_klipper_units() {
@@ -410,8 +414,8 @@ function _nexus_stop_klipper_units() {
 # stopped (or unknown and not confirmed). Sets NEXUS_STOPPED_UNITS when KATANA
 # stopped Klipper itself.
 function _nexus_require_klipper_stopped() {
-    local pcfg="$1" units rc=0 u
-    local -a list=() others=()
+    local pcfg="$1" units rc=0 u cfg
+    local -a list=() others=() unknown=()
 
     units=$(_nexus_klipper_active_units) || rc=$?
     if [ "$rc" -ne 0 ]; then
@@ -426,7 +430,10 @@ function _nexus_require_klipper_stopped() {
     fi
     while IFS= read -r u; do
         [ -n "$u" ] || continue
-        if _nexus_unit_uses_cfg "$u" "$pcfg"; then
+        cfg="$(_nexus_unit_config "$u")"
+        if [ -z "$cfg" ]; then
+            unknown+=("$u")
+        elif [ "$cfg" = "$pcfg" ]; then
             list+=("$u")
         else
             others+=("$u")
@@ -434,20 +441,22 @@ function _nexus_require_klipper_stopped() {
     done <<EOF
 $units
 EOF
-    if [ "${#list[@]}" -eq 0 ]; then
-        [ "${#others[@]}" -eq 0 ] && return 0
-        # Klipper runs, but no unit could be tied to this printer.cfg (custom
-        # unit layout). Stopping all of them would take other printers down;
-        # stopping none silently would risk the SAVE_CONFIG race.
-        log_warn "Klipper is running (${others[*]}), but no unit could be matched to $pcfg."
-        echo "  printer.cfg must not be rewritten while its Klipper instance runs."
-        if _nexus_ask_yn "  Is the Klipper instance for $pcfg stopped? [y/N]: "; then
-            return 0
-        fi
-        log_error "Stop the Klipper instance for $pcfg first, then retry. Nothing changed."
-        return 1
-    fi
     [ "${#others[@]}" -gt 0 ] && log_info "Other Klipper instances keep running: ${others[*]}"
+
+    if [ "${#unknown[@]}" -gt 0 ]; then
+        # Running, but its config could not be determined (custom unit
+        # layout). Stopping it blindly could take another printer down;
+        # treating it as "not ours" could lose a SAVE_CONFIG. Ask; unattended
+        # this is a refusal.
+        log_warn "Klipper unit(s) running whose config could not be determined: ${unknown[*]}"
+        echo "  printer.cfg must not be rewritten while its Klipper instance runs."
+        if ! _nexus_ask_yn "  Do none of ${unknown[*]} use $pcfg? [y/N]: "; then
+            log_error "Klipper may still be running for $pcfg - nothing changed."
+            echo "  Stop the instance for $pcfg manually, then retry."
+            return 1
+        fi
+    fi
+    [ "${#list[@]}" -eq 0 ] && return 0
 
     log_warn "Klipper is running: ${list[*]}"
     echo "  printer.cfg must not be rewritten while Klipper runs: a SAVE_CONFIG"

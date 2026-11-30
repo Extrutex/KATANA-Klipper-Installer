@@ -59,9 +59,19 @@ _nexus_klipper_active_units() {
     [ -n "$STUB_KLIPPER_UNITS" ] && printf '%s\n' "$STUB_KLIPPER_UNITS"
     return 0
 }
-# STUB_KLIPPER_OWNER names the unit that runs this sandbox's printer.cfg.
+# STUB_KLIPPER_OWNER names the unit that runs this sandbox's printer.cfg;
+# units listed in STUB_KLIPPER_UNKNOWN_CFG have no determinable config; every
+# other unit runs another printer's config.
 STUB_KLIPPER_OWNER="klipper.service"
-_nexus_unit_uses_cfg() { [ "$1" = "$STUB_KLIPPER_OWNER" ]; }
+STUB_KLIPPER_UNKNOWN_CFG=""
+_nexus_unit_config() {
+    case " $STUB_KLIPPER_UNKNOWN_CFG " in *" $1 "*) return 0 ;; esac
+    if [ "$1" = "$STUB_KLIPPER_OWNER" ]; then
+        printf '%s\n' "$HOME/printer_data/config/printer.cfg"
+    else
+        printf '%s\n' "/elsewhere/$1/printer.cfg"
+    fi
+}
 # Stopping removes exactly the named units from the active list.
 _nexus_stop_klipper_units() {
     local u
@@ -553,18 +563,43 @@ check "two instances: only the owning unit is stopped" \
 check "two instances: the other instance is named as still running" \
     'grep -q "Other Klipper instances keep running: klipper.service" "$HOME/out.log"'
 
-# Running units, none tied to this printer.cfg: nothing is stopped, the
-# operator is asked; unattended (EOF) means refusal.
+# Other instances only (each with its own config): Klipper for THIS
+# printer.cfg is not running, nothing is stopped, install proceeds.
+new_sandbox
+write_cfg_body
+STUB_KLIPPER_UNITS="$(printf 'klipper-2.service\nklipper@voron.service')"
+STUB_KLIPPER_OWNER="none"
+do_install 'y\n\n'
+check "only other instances run: nothing stopped, installed" \
+    '[ "$RC" -eq 0 ] && [ ! -e "$HOME/stopped.log" ] && [ "$(include_count "$PCFG")" -eq 1 ]'
+
+# A running unit whose config cannot be determined: Klipper does not count
+# as stopped; declined (here: EOF after the install answer) = refusal.
 new_sandbox
 write_cfg_body
 cp "$PCFG" "$ROOT/orig_j4"
-STUB_KLIPPER_UNITS="$(printf 'klipper.service\nklipper-2.service')"
+STUB_KLIPPER_UNITS="$(printf 'klipper@custom.service\nklipper-2.service')"
 STUB_KLIPPER_OWNER="none"
+STUB_KLIPPER_UNKNOWN_CFG="klipper@custom.service"
 do_install 'y\n'
-check "no owning unit: nothing stopped, install refused" \
-    '[ "$RC" -eq 1 ] && [ ! -e "$HOME/stopped.log" ] && cmp -s "$ROOT/orig_j4" "$PCFG" && grep -q "no unit could be matched" "$HOME/out.log"'
+check "undeterminable unit: nothing stopped, install refused" \
+    '[ "$RC" -eq 1 ] && [ ! -e "$HOME/stopped.log" ] && cmp -s "$ROOT/orig_j4" "$PCFG" && grep -q "config could not be determined: klipper@custom.service" "$HOME/out.log"'
+# Same, but the operator confirms none of them uses this printer.cfg.
+do_install 'y\ny\n\n'
+check "undeterminable unit, operator confirms: installed, nothing stopped" \
+    '[ "$RC" -eq 0 ] && [ ! -e "$HOME/stopped.log" ] && [ "$(include_count "$PCFG")" -eq 1 ]'
+# Template unit owning this printer.cfg is stopped like any other.
+new_sandbox
+write_cfg_body
+STUB_KLIPPER_UNITS="$(printf 'klipper@voron.service\nklipper-2.service')"
+STUB_KLIPPER_OWNER="klipper@voron.service"
+STUB_KLIPPER_UNKNOWN_CFG=""
+do_install 'y\ny\n\n'
+check "template unit klipper@voron owns printer.cfg: only it is stopped" \
+    '[ "$RC" -eq 0 ] && [ "$(cat "$HOME/stopped.log")" = "klipper@voron.service" ]'
 STUB_KLIPPER_UNITS=""
 STUB_KLIPPER_OWNER="klipper.service"
+STUB_KLIPPER_UNKNOWN_CFG=""
 
 # The real owner detection (the cases above stub it): ExecStart naming the
 # printer.cfg, a KIAUH-style environment file, and a sibling instance whose
@@ -583,13 +618,14 @@ owner_check() {   # owner_check <unit> <printer.cfg>  -> exit status of the real
                 *) echo "" ;;
             esac
         }
-        _nexus_unit_uses_cfg "$1" "$2"
+        [ "$(_nexus_unit_config "$1")" = "$2" ]
     )
 }
 printf 'KLIPPER_ARGS="/h/klipper/klippy/klippy.py /h/printer_data_2/config/printer.cfg -a /h/printer_data_2/comms/klippy.sock"\n' > "$ROOT/klipper2.env"
 check "owner detection: ExecStart with the printer.cfg path" 'owner_check klipper.service /h/printer_data/config/printer.cfg'
 check "owner detection: KLIPPER_ARGS in the environment file" 'owner_check klipper-2.service /h/printer_data_2/config/printer.cfg'
 check "owner detection: a sibling instance does not match" '! owner_check klipper-2.service /h/printer_data/config/printer.cfg && ! owner_check klipper.service /h/printer_data_2/config/printer.cfg'
+check "owner detection: a unit without klippy.py yields no config" '[ -z "$( ( source "$KATANA_ROOT/modules/extras/nexus_azm.sh"; systemctl() { echo "{ argv[]=/usr/bin/custom-klipper-wrapper ; }"; }; _nexus_unit_config klipper@x.service ) )" ]'
 
 # ------------------------------------------------------------------------------
 echo ""
