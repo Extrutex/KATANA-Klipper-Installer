@@ -77,8 +77,11 @@ cd katana-os
 
 ### ⚡ [1] Quick Start (Auto-Pilot)
 One-click installation of the full Klipper stack.
-- **Profiles:** `minimal` (Klipper + Moonraker), `standard` (+ Mainsail), `power` (everything)
-- **Includes:** Klipper, Moonraker, Mainsail/Fluidd, Nginx, PolicyKit, systemd services
+- **Profiles:** `minimal` (Klipper + Moonraker), `standard` (+ web UI)
+- **Includes:** Klipper, Moonraker, Mainsail/Fluidd/HORIZON, Nginx, PolicyKit, systemd services
+- **Pinned web UIs:** every web UI is installed at a fixed version and verified against a SHA-256
+  before extraction (`configs/ui_versions.conf`). A missing version or checksum aborts the install.
+  HORIZON has no published release yet, so selecting it stops with that reason.
 
 
 ### 🔥 [2] THE FORGE — MCU Firmware Manager
@@ -100,6 +103,10 @@ One-click installation of the full Klipper stack.
 - **MCU Scanner** — Shows all CAN UUIDs and USB serial paths, ready to copy-paste into `printer.cfg`
 - **Post-Flash Verification** — After flashing, automatically scans for the MCU to prove it's online
 - **CAN-Bus Setup** — Configure `can0` interface directly from FORGE (no longer hidden in Settings)
+
+> **Test status:** Katapult and CAN are built and stub-tested (flash tools, `ip` and `systemctl`
+> replaced by recorders; proves nothing is flashed without consent and failures are not reported as
+> success). Acceptance on real hardware is still pending.
 
 
 ### 🧩 [3] Extras
@@ -129,7 +136,7 @@ All extras support both **Install and Remove**:
 
 
 ### ⚙️ [6] Settings
-- Profile management (minimal / standard / power)
+- Profile management (minimal / standard)
 - Engine Switch (Klipper ↔ Kalico ↔ RatOS)
 - Instance Manager
 - Uninstall
@@ -147,8 +154,12 @@ Provision a machine without the menu — for fleets, reimages and CI.
 
 | Flag | Values | Default |
 |---|---|---|
-| `--profile` | `minimal` · `standard` · `power` | `standard` |
-| `--ui` | `mainsail` · `fluidd` · `none` | `mainsail` |
+| `--profile` | `minimal` · `standard` | `standard` |
+| `--ui` | `mainsail` · `fluidd` · `horizon` · `none` | `mainsail` |
+
+`--profile power` was removed (it was identical to `standard`) and now fails with exit code `2`.
+Mirrors: `KATANA_<UI>_URL` (https:// or file://) replaces the GitHub source, optionally with
+`KATANA_<UI>_SHA256`; otherwise the pinned checksum applies.
 | `--yes`, `-y` | required for an actual install | — |
 | `--dry-run` | print the plan, change nothing | — |
 

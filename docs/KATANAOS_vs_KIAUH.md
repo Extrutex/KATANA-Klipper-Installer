@@ -41,14 +41,21 @@ Dazu, entgegen der alten Fassung dieses Dokuments, **sehr wohl**:
 
 ## Die belegten Lücken — hier und nur hier ist KATANA vorn
 
-| Punkt | KIAUH | KATANAOS | Beleg |
-|---|:---:|:---:|---|
-| **Katapult-Bootloader** | ❌ | ✅ Build + Flash | Issues #439, #480, #757 — alle **offen** |
-| **CAN-Bus** | ❌ | ✅ Wizard + can0-Setup | `FlashMethod` kennt nur Regular/SD-Card, `ConnectionType` kein CAN |
-| **Unbeaufsichtigte Installation** | ❌ | ✅ `katanaos.sh install --yes` | KIAUH Issue #594 „Make a headless mode" — **offen** |
-| **Engine-Switch Klipper ↔ Kalico ↔ RatOS** | ❌ | ✅ | KIAUH bricht auf RatOS aktiv ab (`check_if_ratos`) |
-| **Linux Host MCU** | ❌ | ✅ auto-configure + Service | keine Entsprechung in `components/` |
-| **Diagnose-Ebene** (Service-Status, dmesg, Repair) | ❌ | ✅ | keine Entsprechung in `components/` |
+| Punkt | KIAUH | KATANAOS | Prüfstand KATANA | Beleg (KIAUH-Seite) |
+|---|:---:|:---:|---|---|
+| **Katapult-Bootloader** | ❌ | Build + Flash | gebaut, Stub-getestet, **Hardware-Abnahme ausstehend** | Issues #439, #480, #757 — alle **offen** |
+| **CAN-Bus** | ❌ | Wizard + can0-Setup | gebaut, Stub-getestet, **Hardware-Abnahme ausstehend** | `FlashMethod` kennt nur Regular/SD-Card, `ConnectionType` kein CAN |
+| **Unbeaufsichtigte Installation** | ❌ | `katanaos.sh install --yes` | echter Lauf mit geschlossenem stdin in einem Temp-Prefix (sudo/systemd/apt gestubbt), CI | KIAUH Issue #594 „Make a headless mode" — **offen** |
+| **Engine-Switch Klipper ↔ Kalico ↔ RatOS** | ❌ | vorhanden | Stub-getestet (`tests/test_engine_and_probes.sh`), auf einem echten Host nicht abgenommen | KIAUH bricht auf RatOS aktiv ab (`check_if_ratos`) |
+| **Linux Host MCU** | ❌ | auto-configure + Service | nur Lade-/Syntaxprüfung (`tests/test_modules.sh`), kein Verhaltenstest | keine Entsprechung in `components/` |
+| **Diagnose-Ebene** (Service-Status, dmesg, Repair) | ❌ | vorhanden | nur Lade-/Syntaxprüfung, Repair-Pfad gegen Rückfrage abgesichert (Sweep) | keine Entsprechung in `components/` |
+
+„Stub-getestet" heißt: Die Abläufe laufen mit ersetzten Werkzeugen
+(`dfu-util`, `flashtool.py`, `make flash`, `ip`, `systemctl` zeichnen nur auf).
+Belegt ist damit, dass ohne Freigabe nichts geflasht wird und Fehler nicht als
+Erfolg gemeldet werden — **nicht**, dass Firmware auf einem echten Board
+ankommt oder ein CAN-Bus tatsächlich hochkommt. Das braucht eine Abnahme an
+echter Hardware und ist noch nicht erfolgt.
 
 Das sind **sechs** Punkte, nicht vierzehn. Sie tragen trotzdem, weil sie genau
 die Fälle abdecken, die einen Werkstattbetrieb Zeit kosten: ein neues Board mit
@@ -70,7 +77,8 @@ Katapult über CAN in Betrieb nehmen, und eine Maschine ohne Menü provisioniere
 
 > KIAUH installiert den Stack und kann Firmware bauen und flashen. KATANAOS
 > deckt zusätzlich die Fälle ab, an denen KIAUH heute aussteigt: Katapult, CAN,
-> RatOS/Kalico und die unbeaufsichtigte Installation ganzer Flotten.
+> RatOS/Kalico und die unbeaufsichtigte Installation ganzer Flotten — Katapult
+> und CAN bislang ohne Abnahme an echter Hardware.
 
 Alles darüber hinaus — „ersetzt KIAUH vollständig", „KIAUH kann keine Firmware" —
 ist nicht haltbar und schadet mehr, als es nützt.
@@ -87,6 +95,16 @@ ist nicht haltbar und schadet mehr, als es nützt.
 # Nur der Kern, keine Weboberfläche
 ./katanaos.sh install --profile minimal --ui none --yes
 ```
+
+Profile: `minimal` (Klipper + Moonraker) und `standard` (+ Weboberfläche).
+Das frühere Profil `power` war identisch mit `standard` und ist entfernt; ein
+Aufruf damit endet mit Exit-Code `2` und dem Hinweis auf `standard`.
+
+Weboberflächen (`--ui mainsail|fluidd|horizon|none`) werden in einer festen
+Version installiert und vor dem Entpacken gegen eine SHA-256 geprüft
+(`configs/ui_versions.conf`). Für HORIZON ist noch kein Release
+veröffentlicht; `--ui horizon` bricht deshalb mit Exit-Code `1` und diesem
+Grund ab, bevor etwas geladen wird.
 
 Exit-Codes, weil ein Skript nur darauf reagieren kann:
 `0` erfolgreich · `1` ein Schritt fehlgeschlagen (Name auf stderr) ·
