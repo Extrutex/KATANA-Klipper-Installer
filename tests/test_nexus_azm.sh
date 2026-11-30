@@ -38,6 +38,13 @@ trap 'rm -rf "$ROOT"' EXIT
 
 # shellcheck source=../core/logging.sh
 source "$KATANA_ROOT/core/logging.sh" || exit 1
+# shellcheck source=../core/interaction.sh
+source "$KATANA_ROOT/core/interaction.sh" || exit 1
+# The cases below play the operator by piping answers into stdin. The prompt
+# primitives only read when a human is present (a TTY), so that presence is
+# asserted here explicitly. The unattended behaviour of the same functions is
+# covered by tests/test_interaction_sweep.sh.
+katana_is_interactive() { true; }
 # shellcheck source=../modules/extras/nexus_azm.sh
 source "$KATANA_ROOT/modules/extras/nexus_azm.sh" || exit 1
 draw_header() { :; }

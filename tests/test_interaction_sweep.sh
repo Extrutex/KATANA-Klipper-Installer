@@ -243,6 +243,29 @@ else
     fail "probe remove refusal deleted:$probe_rm_missing"
 fi
 
+# NEXUS A.Z.M. rewrites printer.cfg on install and deletes its config tree on
+# removal. Unattended, the install question defaults to no and both remove
+# paths are `uninstall`-class refusals. The remove cases run against a prefix
+# that has NEXUS installed, and the tree and the include must survive.
+assert_terminates "install_nexus_azm (menu)" install_nexus_azm
+assert_refuses "do_install_nexus"      do_install_nexus
+nexus_home="$WORKROOT/nexus/home"
+mkdir -p "$nexus_home/printer_data/config/nexus_azm"
+printf '[printer]\nkinematics: none\n\n# --- NEXUS A.Z.M. ---\n[include nexus_azm/*.cfg]\n' \
+    > "$nexus_home/printer_data/config/printer.cfg"
+cp "$REPO_ROOT/configs/nexus_azm/nexus_azm.cfg" "$REPO_ROOT/configs/nexus_azm/nexus_kamp_compat.cfg" \
+    "$nexus_home/printer_data/config/nexus_azm/"
+nexus_pcfg_before="$(cat "$nexus_home/printer_data/config/printer.cfg")"
+PROBE_HOME_DIR="$nexus_home" assert_refuses "do_remove_nexus" do_remove_nexus
+PROBE_HOME_DIR="$nexus_home" assert_refuses "do_toggle_kamp_compat (remove layer)" do_toggle_kamp_compat
+if [ -f "$nexus_home/printer_data/config/nexus_azm/nexus_azm.cfg" ] \
+        && [ -f "$nexus_home/printer_data/config/nexus_azm/nexus_kamp_compat.cfg" ] \
+        && [ "$(cat "$nexus_home/printer_data/config/printer.cfg")" = "$nexus_pcfg_before" ]; then
+    pass "NEXUS remove paths refused and changed nothing"
+else
+    fail "NEXUS refusal removed files or rewrote printer.cfg"
+fi
+
 # setup_service_restart writes a systemd drop-in under /etc. Its counterpart
 # disable_auto_restart is gated; gating only the teardown would imply the
 # writing half is the safe one.
@@ -459,8 +482,30 @@ fi
 echo ""
 echo "  ─── Prompts on a pty with nobody watching ───"
 
-PTY_OK=0
+# script(1) comes in two dialects. util-linux (CI, Debian) takes the command
+# via -c; BSD/macOS takes it as trailing arguments and has no -c. Both can
+# provide a pty for a run with nobody typing. Only util-linux forwards piped
+# answers reliably (BSD script races the trailing EOF against the reads), so
+# the answered cases further down need it and are skipped elsewhere.
+SCRIPT_DIALECT="none"
 if command -v script >/dev/null 2>&1; then
+    if script --version 2>/dev/null | grep -q 'util-linux'; then
+        SCRIPT_DIALECT="util-linux"
+    else
+        SCRIPT_DIALECT="bsd"
+    fi
+fi
+# pty_run <command string>
+pty_run() {
+    if [ "$SCRIPT_DIALECT" = "util-linux" ]; then
+        script -qec "$1" /dev/null
+    else
+        script -q /dev/null bash -c "$1"
+    fi
+}
+
+PTY_OK=0
+if [ "$SCRIPT_DIALECT" != "none" ]; then
     pty_probe="$WORKROOT/pty_probe.sh"
     cat > "$pty_probe" <<EOF
 source "$REPO_ROOT/core/interaction.sh"
@@ -472,7 +517,7 @@ katana_confirm_destructive "  sure? " flash 2>/dev/null; echo "DESTRUCTIVE_\$?"
 katana_confirm "  ok? " no; echo "CONFIRM_\$?"
 katana_pause "  Press Enter..."; echo "PAUSE_\$?"
 EOF
-    pty_out="$(timeout 20 script -qec "bash $pty_probe" /dev/null 2>&1)"
+    pty_out="$(timeout 20 bash -c "$(declare -f pty_run); SCRIPT_DIALECT=$SCRIPT_DIALECT; pty_run 'bash $pty_probe'" 2>&1)"
     pty_rc=$?
 
     if [ "$pty_rc" -eq 124 ]; then
@@ -544,7 +589,9 @@ assert_cfg_replaced() {
     fi
 }
 
-if [ "$PTY_OK" -eq 1 ]; then
+if [ "$PTY_OK" -eq 1 ] && [ "$SCRIPT_DIALECT" != "util-linux" ]; then
+    info "script(1) is not util-linux — answered pty cases skipped (they run in CI)"
+elif [ "$PTY_OK" -eq 1 ]; then
     cfg_pty "ender3-no" create_ender3_printer_cfg 'n\n'
     assert_cfg_declined "template generator, answer 'n'"
 

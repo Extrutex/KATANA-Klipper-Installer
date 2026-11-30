@@ -183,11 +183,8 @@ function install_nexus_azm() {
         echo ""
         echo "  [B] Back"
         echo ""
-        if ! read -r -p "  >> COMMAND: " ch; then
-            # stdin closed: leave the menu instead of spinning on EOF.
-            echo ""
-            return 1
-        fi
+        # No terminal or EOF: leave the menu instead of spinning.
+        katana_read_menu ch "  >> COMMAND: " "NEXUS A.Z.M." || return 1
 
         case $ch in
             1) do_install_nexus ;;
@@ -201,21 +198,28 @@ function install_nexus_azm() {
 }
 
 # ------------------------------------------------------------------------------
-# Prompts. EOF on stdin always counts as "no".
+# Prompts. All input goes through the core/interaction.sh primitives, so the
+# module behaves like every other one on the unattended path:
+#   _nexus_ask_yn           plain question, default "no" without a human
+#   _nexus_ask_destructive  refused without a human unless
+#                           KATANA_ALLOW_DESTRUCTIVE names the class
+#   _nexus_pause            never blocks, never decides a return value
+# EOF on stdin always counts as "no".
 # ------------------------------------------------------------------------------
 function _nexus_ask_yn() {
-    local ans=""
-    if ! read -r -p "$1" ans; then
-        echo ""
-        return 1
-    fi
-    [[ "$ans" =~ ^[yY]$ ]]
+    katana_confirm "$1" no
+}
+
+# $1 prompt, $2 operation class (see katana_confirm_destructive):
+#   overwrite  stopping Klipper so printer.cfg can be rewritten, replacing an
+#              edited NEXUS config
+#   uninstall  removing NEXUS or its KAMP migration layer
+function _nexus_ask_destructive() {
+    katana_confirm_destructive "$1" "$2"
 }
 
 function _nexus_pause() {
-    local enter=""
-    read -r -p "  Press Enter..." enter || echo ""
-    : "$enter"
+    katana_pause
 }
 
 # ------------------------------------------------------------------------------
@@ -414,7 +418,7 @@ EOF
     echo "  printer.cfg must not be rewritten while Klipper runs: a SAVE_CONFIG"
     echo "  in that moment would be lost. A running print would be aborted by"
     echo "  stopping it - check the printer first."
-    if ! _nexus_ask_yn "  Stop ${list[*]} now? [y/N]: "; then
+    if ! _nexus_ask_destructive "  Stop ${list[*]} now? [y/N]: " overwrite; then
         log_error "Klipper still running - nothing changed."
         echo "  Stop it manually:  sudo systemctl stop ${list[*]}"
         echo "  then retry."
@@ -1081,7 +1085,7 @@ function _nexus_install_locked() {
         echo "  It may hold machine-specific values in [gcode_macro _NEXUS_AZM_CONF]"
         echo "  (brush position, mesh spacing, offset coefficients, ...)."
         echo "  Default: keep it active and write v$version next to it."
-        if _nexus_ask_yn "  Replace it with v$version instead (a backup is kept)? [y/N]: "; then
+        if _nexus_ask_destructive "  Replace it with v$version instead (a backup is kept)? [y/N]: " overwrite; then
             replace="yes"
         fi
     fi
@@ -1224,7 +1228,7 @@ EOF
             return 1
         fi
         _nexus_check_other_refs "$cfg_dir" || return 1
-        if ! _nexus_ask_yn "  Remove it? [y/N]: "; then
+        if ! _nexus_ask_destructive "  Remove it? [y/N]: " uninstall; then
             return 2
         fi
         if ! rm -f -- "$dst"; then
@@ -1297,7 +1301,7 @@ function _nexus_remove_run() {
     echo ""
     log_warn "The slicer start G-code must be switched back before the next job."
     echo ""
-    if ! _nexus_ask_yn "  Remove NEXUS A.Z.M. completely? [y/N]: "; then
+    if ! _nexus_ask_destructive "  Remove NEXUS A.Z.M. completely? [y/N]: " uninstall; then
         return 2
     fi
 
