@@ -602,9 +602,9 @@ for c in json.load(sys.stdin)["checks"]:
 
 function run_emergency_menu() {
     while true; do
-        draw_header "NOTFALL"
-        echo "  [1] Komplette Neuinstallation"
-        echo "  [2] Vollstaendige Deinstallation"
+        draw_header "EMERGENCY"
+        echo "  [1] Complete reinstall"
+        echo "  [2] Complete uninstall"
         echo "  [B] Back"
         
         local ch

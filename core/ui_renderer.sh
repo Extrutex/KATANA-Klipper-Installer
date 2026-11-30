@@ -520,7 +520,7 @@ function run_extras_menu() {
     while true; do
         draw_header "EXTRAS - EXTENSIONS"
 
-        echo "  ${C_GREEN}[1]${NC}  WEB UI              Mainsail / Fluidd"
+        echo "  ${C_GREEN}[1]${NC}  WEB UI              Mainsail / Fluidd / HORIZON"
         echo "  ${C_NEON}[2]${NC}  VISION              Crowsnest / KlipperScreen"
         echo "  ${C_NEON}[3]${NC}  SMART PROBES        Smart Probe / Carto / Beacon / Eddy"
         echo "  ${C_NEON}[4]${NC}  BED DISTANCE        Bed Distance Sensor"
@@ -557,9 +557,9 @@ function run_extras_webui() {
         local fluidd
         fluidd=$(check_dir_status "$HOME/fluidd")
 
-        echo "  ${C_GREEN}[1]${NC}  Mainsail installieren    [$mainsail]"
-        echo "  ${C_NEON}[2]${NC}  Fluidd installieren       [$fluidd]"
-        echo "  ${C_NEON}[3]${NC}  Zwischen UI wechseln"
+        echo "  ${C_GREEN}[1]${NC}  Install Mainsail       [$mainsail]"
+        echo "  ${C_NEON}[2]${NC}  Install Fluidd         [$fluidd]"
+        echo "  ${C_NEON}[3]${NC}  Switch / manage web UIs (incl. HORIZON)"
         echo ""
         echo "  [B] Back"
         echo ""

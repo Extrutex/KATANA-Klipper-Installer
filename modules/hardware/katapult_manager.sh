@@ -94,7 +94,7 @@ function flash_katapult_dfu() {
 
     log_info "Flashing via DFU..."
     if make flash; then
-        log_success "Katapult geflasht!"
+        log_success "Katapult flashed!"
         save_workflow_state "KATAPULT_FLASHED" "$(basename "$PWD")" "Bootloader flashed. Next step: build & flash Klipper."
         echo ""
         echo "  ${C_GREEN}>>> Next step: go to FORGE → [1] Build New Firmware${NC}"

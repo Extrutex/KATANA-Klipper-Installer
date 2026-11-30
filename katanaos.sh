@@ -237,7 +237,7 @@ handle_args() {
             --version)  echo "KATANAOS $KATANA_VERSION ($BUILD)"; exit 0 ;;
             --help|-h)  show_help; exit 0 ;;
             *)
-                echo "Unbekannte Option: $1" >&2
+                echo "Unknown option: $1" >&2
                 echo "Help: ./katanaos.sh --help" >&2
                 exit 2
                 ;;
@@ -384,7 +384,7 @@ main() {
     
     echo ""
     # C_PURPLE etc. come from the core palette
-    echo -e "  ${C_PURPLE}KATANAOS $KATANA_VERSION${NC} | Profil: ${C_NEON}$INSTALL_PROFILE${NC}"
+    echo -e "  ${C_PURPLE}KATANAOS $KATANA_VERSION${NC} | Profile: ${C_NEON}$INSTALL_PROFILE${NC}"
     echo ""
     sleep 1 # short delay so the message is visible
     
@@ -402,7 +402,7 @@ main() {
         # the same two conditions, handled in one place. katana_read_menu also
         # does the whitespace trim that used to be repeated here and in every
         # submenu, and forgotten in about half of them.
-        if ! katana_read_menu choice "  >> COMMAND: " "HAUPTMENUE"; then
+        if ! katana_read_menu choice "  >> COMMAND: " "MAIN MENU"; then
             log_info "Session ended (no interactive terminal or EOF)."
             break
         fi
