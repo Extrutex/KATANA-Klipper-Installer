@@ -69,8 +69,8 @@ function setup_service_restart() {
     # systemd drop-in under /etc and changes how the machine behaves after a
     # crash. Both halves, one operation name.
     if ! katana_confirm_destructive \
-        "  systemd-Override fuer '${service}' schreiben? [y/N]: " reset; then
-        log_info "Auto-Restart fuer '${service}' nicht konfiguriert."
+        "  Write the systemd override for '${service}'? [y/N]: " reset; then
+        log_info "Auto-restart for '${service}' not configured."
         return 1
     fi
 
@@ -100,7 +100,7 @@ function disable_auto_restart() {
     # Deletes systemd drop-in directories under /etc. Reversible by re-running
     # the enable path, but it silently changes how a printer behaves after a
     # crash, so it is not something an unattended run should decide.
-    if ! katana_confirm_destructive "  Auto-Restart fuer alle Dienste deaktivieren? [y/N]: " reset; then
+    if ! katana_confirm_destructive "  Disable auto-restart for all services? [y/N]: " reset; then
         return 1
     fi
     log_info "Disabling auto-restart for all services..."

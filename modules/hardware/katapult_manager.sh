@@ -88,7 +88,7 @@ function flash_katapult_dfu() {
     # into `make flash` and overwrote the bootloader of whatever board happened
     # to be in DFU mode. This is the gate.
     if ! katana_confirm_destructive "  Katapult-Bootloader jetzt flashen? [y/N]: " flash; then
-        log_info "Flash abgebrochen — Board unveraendert."
+        log_info "Flash cancelled — board unchanged."
         return 1
     fi
 

@@ -19,7 +19,7 @@ function run_autopilot() {
     echo ""
     echo "  ${C_NEON}[1]${NC}  Mainsail   (Recommended)"
     echo "  ${C_NEON}[2]${NC}  Fluidd"
-    echo "  ${C_NEON}[3]${NC}  HORIZON    (nur mit freigegebenem Release, configs/ui_versions.conf)"
+    echo "  ${C_NEON}[3]${NC}  HORIZON    (only with a pinned release, configs/ui_versions.conf)"
     echo ""
     
     # One of the few value prompts with a default that is already documented
@@ -331,7 +331,7 @@ function update_klipper_only() {
     log_info "Pulling latest Klipper changes..."
     if ! git pull; then
         log_error "Git pull failed. Please check your config."
-        katana_pause "  Drücke Enter..."
+        katana_pause "  Press Enter..."
         return 1
     fi
     
@@ -347,16 +347,16 @@ function update_klipper_only() {
     # the update, and declining it still leaves the host updated.
     if ! katana_confirm_destructive \
         "  Gebaute Firmware jetzt auf den MCU flashen? [y/N]: " flash; then
-        log_info "Klipper aktualisiert und gebaut. Firmware NICHT geflasht."
-        log_info "Flashen spaeter ueber FORGE -> Build & Flash."
-        katana_pause "  Drücke Enter..."
+        log_info "Klipper updated and built. Firmware NOT flashed."
+        log_info "Flash later via FORGE -> Build & Flash."
+        katana_pause "  Press Enter..."
         return 0
     fi
 
     log_info "Attempting to flash (assuming USB/default make flash)..."
     sudo make flash || log_warn "Automated flash failed or not applicable."
 
-    katana_pause "  Drücke Enter..."
+    katana_pause "  Press Enter..."
 }
 
 function update_moonraker_only() {
@@ -371,14 +371,14 @@ function update_moonraker_only() {
     log_info "Pulling latest Moonraker changes..."
     if ! git pull; then
         log_error "Git pull failed."
-        katana_pause "  Drücke Enter..."
+        katana_pause "  Press Enter..."
         return 1
     fi
     
     ./scripts/install.sh
     sudo systemctl restart moonraker
     log_success "Moonraker updated and restarted."
-    katana_pause "  Drücke Enter..."
+    katana_pause "  Press Enter..."
 }
 
 function update_ui_only() {
@@ -394,7 +394,7 @@ function update_ui_only() {
         *) return ;;
     esac
     log_success "UI Updated."
-    katana_pause "  Drücke Enter..."
+    katana_pause "  Press Enter..."
 }
 
 function update_extras_only() {
@@ -483,7 +483,7 @@ function check_all_services() {
     draw_header "SERVICE STATUS"
     systemctl status klipper --no-pager || true
     systemctl status moonraker --no-pager || true
-    katana_pause "  Drücke Enter..."
+    katana_pause "  Press Enter..."
 }
 
 function show_logs_menu() {
@@ -503,7 +503,7 @@ function show_logs_menu() {
             [bB]) return ;;
             *) log_error "Invalid Selection" ; sleep 1 ; continue ;;
         esac
-        katana_pause "  Drücke Enter..."
+        katana_pause "  Press Enter..."
     done
 }
 
@@ -692,18 +692,18 @@ function change_profile() {
         *) log_error "Abbruch." ; sleep 1 ; return ;;
     esac
     log_success "Profile Changed to $INSTALL_PROFILE"
-    katana_pause "  Drücke Enter..."
+    katana_pause "  Press Enter..."
 }
 
 function change_theme() {
     draw_header "THEME"
     echo "  Theme switching coming soon..."
-    katana_pause "  Drücke Enter..."
+    katana_pause "  Press Enter..."
 }
 
 function show_info() {
     draw_header "KATANAOS INFO"
     echo "  Building modern deployments."
     echo "  Profile: $INSTALL_PROFILE"
-    katana_pause "  Drücke Enter..."
+    katana_pause "  Press Enter..."
 }

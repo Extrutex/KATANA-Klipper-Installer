@@ -159,7 +159,7 @@ function run_hal_flasher() {
                     echo "  ${C_ORANGE}│${NC}  ${C_GREEN}→ Nächster Schritt: KLIPPER BAUEN & FLASHEN${NC}"
                     echo "  ${C_ORANGE}└────────────────────────────────────────────────┘${NC}"
                     echo ""
-                    if katana_confirm_destructive "  Klipper-Flash jetzt fortsetzen? [y/N]: " flash; then
+                    if katana_confirm_destructive "  Continue with the Klipper flash now? [y/N]: " flash; then
                         run_build_and_flash
                         continue
                     fi
@@ -169,7 +169,7 @@ function run_hal_flasher() {
                     echo "  ${C_ORANGE}│${NC}  ${C_GREEN}→ Nächster Schritt: FIRMWARE FLASHEN${NC}"
                     echo "  ${C_ORANGE}└────────────────────────────────────────────────┘${NC}"
                     echo ""
-                    if katana_confirm_destructive "  Flash-Vorgang jetzt fortsetzen? [y/N]: " flash; then
+                    if katana_confirm_destructive "  Continue flashing now? [y/N]: " flash; then
                         run_build_and_flash
                         continue
                     fi
@@ -498,7 +498,7 @@ function run_build_and_flash() {
     echo "  2a) MCU konfigurieren (menuconfig)"
     echo "      Wähle Architektur, Prozessor, Kommunikation."
     echo ""
-    katana_pause "  Enter drücken für menuconfig..."
+    katana_pause "  Press Enter for menuconfig..."
 
     if ! make menuconfig; then
         log_error "Menuconfig abgebrochen."
@@ -558,7 +558,7 @@ function run_build_and_flash() {
     # 3a) Config speichern
     echo "  3a) Board-Konfiguration speichern"
     echo "  ─────────────────────────────────────────"
-    if katana_confirm "  Config für spätere Updates speichern? [y/N]: " no; then
+    if katana_confirm "  Save config for later updates? [y/N]: " no; then
         save_board_config
     fi
 
@@ -705,7 +705,7 @@ function save_board_config() {
     # would collide across hosts and silently overwrite another board's saved
     # config on the next save.
     katana_read_value board_name "  >> Name: " "" \
-        "Board interaktiv benennen" || return 1
+        "name the board interactively" || return 1
 
 
     # Sanitize name (alphanumeric + underscore only)

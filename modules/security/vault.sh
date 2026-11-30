@@ -88,7 +88,7 @@ function vault_restore() {
     # default, and the refusal is the whole point on an unattended run.
     local choice=""
     katana_read_value choice "  >> SELECT RESTORE POINT: " "" \
-        "Restore-Punkt interaktiv waehlen" || return 1
+        "choose the restore point interactively" || return 1
 
     if [[ "$choice" =~ ^[0-9]+$ ]] && [ "$choice" -ge 1 ] && [ "$choice" -le "${#backups[@]}" ]; then
         local target="${backups[$((choice-1))]}"

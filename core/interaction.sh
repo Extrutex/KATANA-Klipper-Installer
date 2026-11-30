@@ -174,10 +174,10 @@ katana_read_value() {
         return 0
     fi
 
-    printf '%s\n' "  [non-interaktiv] Eingabe erforderlich, aber kein Terminal verfuegbar:" >&2
+    printf '%s\n' "  [non-interactive] input required, but no terminal available:" >&2
     printf '%s\n' "  ${__katana_rv_prompt#"${__katana_rv_prompt%%[![:space:]]*}"}" >&2
     if [[ -n "$__katana_rv_source" ]]; then
-        printf '%s\n' "  Abhilfe: $__katana_rv_source" >&2
+        printf '%s\n' "  Remedy: $__katana_rv_source" >&2
     fi
     return 1
 }
@@ -205,11 +205,11 @@ katana_read_value() {
 katana_read_menu() {
     local __katana_rm_name="$1"
     local __katana_rm_prompt="$2"
-    local __katana_rm_label="${3:-Menue}"
+    local __katana_rm_label="${3:-menu}"
     local __katana_rm_answer=""
 
     if ! katana_is_interactive; then
-        printf '%s\n' "  [non-interaktiv] '$__katana_rm_label' benoetigt ein Terminal — uebersprungen." >&2
+        printf '%s\n' "  [non-interactive] '$__katana_rm_label' needs a terminal — skipped." >&2
         return 1
     fi
 
@@ -289,7 +289,7 @@ katana_confirm_destructive() {
     if [[ -z "$operation" ]]; then
         # A programming error, not an operator error: an unnamed operation
         # could never be allowed, so failing loudly beats failing silently.
-        printf '%s\n' "  [BUG] katana_confirm_destructive ohne Operationsnamen aufgerufen." >&2
+        printf '%s\n' "  [BUG] katana_confirm_destructive called without an operation name." >&2
         return 1
     fi
 
@@ -302,13 +302,13 @@ katana_confirm_destructive() {
         allowed="${allowed//,/ }"
         for entry in $allowed; do
             if [[ "$entry" == "$operation" ]]; then
-                printf '%s\n' "  [non-interaktiv] '$operation' durch KATANA_ALLOW_DESTRUCTIVE freigegeben." >&2
+                printf '%s\n' "  [non-interactive] '$operation' authorised by KATANA_ALLOW_DESTRUCTIVE." >&2
                 return 0
             fi
         done
-        printf '%s\n' "  [non-interaktiv] VERWEIGERT: '$operation' zerstoert Daten oder Hardware-Zustand" >&2
-        printf '%s\n' "                  und wird ohne Bestaetigung nicht ausgefuehrt." >&2
-        printf '%s\n' "                  Bewusst freigeben mit: KATANA_ALLOW_DESTRUCTIVE=$operation" >&2
+        printf '%s\n' "  [non-interactive] REFUSED: '$operation' destroys data or hardware state" >&2
+        printf '%s\n' "                  and is not executed without confirmation." >&2
+        printf '%s\n' "                  Authorise deliberately with: KATANA_ALLOW_DESTRUCTIVE=$operation" >&2
         return 1
     fi
 

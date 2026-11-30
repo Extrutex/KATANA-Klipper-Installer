@@ -224,7 +224,7 @@ if grep -qE '^(curl|wget) ' "$P_CALLS" 2>/dev/null; then
 else
     pass "do_install_horizon: no download attempted"
 fi
-if grep -q "kein veröffentlichtes Release" "$P_OUT"; then
+if grep -q "has no published release" "$P_OUT"; then
     pass "do_install_horizon: the missing release is named"
 else
     fail "do_install_horizon: refusal does not name the missing release"
@@ -587,7 +587,7 @@ cfg_pty() {
 # assert_cfg_declined <label>
 assert_cfg_declined() {
     if [ "$CFG_PTY_RC" = "1" ] && cfg_unchanged && [ "$(cfg_backup_count)" -eq 0 ] \
-            && grep -q "ueberschreiben" "$CFG_PTY_OUT"; then
+            && grep -q "Overwrite the existing printer.cfg" "$CFG_PTY_OUT"; then
         pass "$1: asked, not confirmed, printer.cfg untouched"
     else
         fail "$1: expected a declined prompt and an untouched file (rc=$CFG_PTY_RC, backups=$(cfg_backup_count))"

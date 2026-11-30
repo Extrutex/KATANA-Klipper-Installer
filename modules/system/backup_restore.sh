@@ -146,7 +146,7 @@ function restore_backup() {
     # configuration.
     local choice=""
     katana_read_value choice "  >> SELECT BACKUP TO RESTORE: " "" \
-        "Backup interaktiv waehlen" || return 1
+        "choose the backup interactively" || return 1
 
     if [[ "$choice" =~ ^[bB]$ ]]; then return; fi
     

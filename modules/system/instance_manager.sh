@@ -135,7 +135,7 @@ function remove_instance() {
     # No default: this picks which instance gets deleted.
     local choice=""
     katana_read_value choice "  Select [1-${#inst_arr[@]}] or [B]ack: " "" \
-        "Instanz interaktiv waehlen" || return 1
+        "choose the instance interactively" || return 1
     if [[ "$choice" =~ ^[bB]$ ]]; then return; fi
 
     # Range check added with the prompt change: a non-numeric or out-of-range
@@ -159,7 +159,7 @@ function remove_instance() {
     # Typed token preserved for the same reason as the restore path: what
     # follows is `rm -rf "$target"` plus systemd unit removal.
     if ! katana_confirm_destructive "  Confirm? Type 'DELETE': " delete "DELETE"; then
-        log_info "Abgebrochen — Instanz '$name' unveraendert."
+        log_info "Cancelled — instance '$name' unchanged."
         return 1
     fi
 

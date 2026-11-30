@@ -69,17 +69,17 @@ function printer_cfg_guard_overwrite() {
         return 0
     fi
 
-    log_warn "printer.cfg existiert bereits: $config_file"
-    echo "  Die Datei wird durch die Vorlage ERSETZT. Vorher wird eine Sicherung"
-    echo "  im selben Verzeichnis angelegt (printer.cfg.bak.<Zeitstempel>)."
-    if ! katana_confirm_destructive "  Bestehende printer.cfg ueberschreiben? [y/N]: " overwrite; then
-        log_info "printer.cfg wurde nicht veraendert."
+    log_warn "printer.cfg already exists: $config_file"
+    echo "  The file will be REPLACED by the template. A backup is written to the"
+    echo "  same directory first (printer.cfg.bak.<timestamp>)."
+    if ! katana_confirm_destructive "  Overwrite the existing printer.cfg? [y/N]: " overwrite; then
+        log_info "printer.cfg was not changed."
         return 1
     fi
 
     local stamp backup suffix
     if ! stamp="$(date '+%Y%m%d_%H%M%S')" || [[ -z "$stamp" ]]; then
-        log_error "Zeitstempel fuer die Sicherung konnte nicht erzeugt werden — printer.cfg bleibt unveraendert."
+        log_error "Could not create a timestamp for the backup — printer.cfg stays unchanged."
         return 1
     fi
     backup="${config_file}.bak.${stamp}"
@@ -92,15 +92,15 @@ function printer_cfg_guard_overwrite() {
     done
 
     if ! cp -p -- "$config_file" "$backup"; then
-        log_error "Sicherung nach $backup fehlgeschlagen — printer.cfg bleibt unveraendert."
+        log_error "Backup to $backup failed — printer.cfg stays unchanged."
         return 1
     fi
     if ! cmp -s -- "$config_file" "$backup"; then
-        log_error "Sicherung $backup stimmt nicht mit dem Original ueberein — printer.cfg bleibt unveraendert."
+        log_error "Backup $backup does not match the original — printer.cfg stays unchanged."
         return 1
     fi
 
-    log_success "Sicherung angelegt: $backup"
+    log_success "Backup written: $backup"
     return 0
 }
 
@@ -118,11 +118,11 @@ function create_basic_printer_cfg() {
     # instead of writing it.
     echo "  Enter printer name (e.g. my-printer): "
     katana_read_value printer_name "  >> " "" \
-        "printer.cfg interaktiv anlegen oder Datei vorbereiten" || return 1
+        "create printer.cfg interactively or prepare the file" || return 1
 
     echo "  Serial port (e.g. /dev/ttyUSB0): "
     katana_read_value serial_port "  >> " "" \
-        "Serial-Port ermitteln (ls /dev/serial/by-id/) und interaktiv eintragen" || return 1
+        "find the serial port (ls /dev/serial/by-id/) and enter it interactively" || return 1
 
     # The baudrate is the one field here that does have a defensible default,
     # and the code already treated it that way ("[ -z ] && baudrate=250000").

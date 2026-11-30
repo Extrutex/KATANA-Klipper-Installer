@@ -283,7 +283,7 @@ new_home switch-refused; seed_plain_klipper
 run do_install_kalico; : > "$LOG"
 run switch_core kalico
 check "unattended switch without allow-list: refused" test "$RC" -ne 0
-check "unattended switch without allow-list: refused at the confirmation gate" grep -q "VERWEIGERT: 'overwrite'" "$OUT"
+check "unattended switch without allow-list: refused at the confirmation gate" grep -q "REFUSED: 'overwrite'" "$OUT"
 check "unattended switch without allow-list: nothing moved" test -d "$H/klipper" -a ! -L "$H/klipper" -a ! -e "$H/klipper_repo"
 check "unattended switch without allow-list: Klipper not stopped" log_lacks "systemctl"
 

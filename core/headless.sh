@@ -48,7 +48,7 @@ headless_components_for() {
 headless_removed_profile_hint() {
     case "$1" in
         power) printf '%s
-' "Profil 'power' wurde entfernt: es war identisch mit 'standard'. Verwende --profile standard." ;;
+' "Profile 'power' was removed: it was identical to 'standard'. Use --profile standard." ;;
         *)     return 1 ;;
     esac
 }

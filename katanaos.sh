@@ -139,8 +139,8 @@ export INSTALL_PROFILE
 error_trap() {
     local exit_code=$?
     local line_no="${1:-?}"
-    echo -e "\n\033[38;5;196m[CRITICAL ERROR] Das Skript ist unerwartet in Zeile ${line_no} mit Exit-Code ${exit_code} abgestürzt!\033[0m" >&2
-    echo "Bitte überprüfe die Log-Datei: ${LOG_FILE:-<nicht gesetzt>}" >&2
+    echo -e "\n\033[38;5;196m[CRITICAL ERROR] The script crashed unexpectedly at line ${line_no} with exit code ${exit_code}!\033[0m" >&2
+    echo "Please check the log file: ${LOG_FILE:-<not set>}" >&2
     exit "$exit_code"
 }
 trap 'error_trap $LINENO' ERR
@@ -209,26 +209,26 @@ handle_args() {
         case "$1" in
             --profile)
                 if [[ -z "${2:-}" ]]; then
-                    echo "Fehler: --profile benötigt ein Argument (minimal|standard)" >&2
+                    echo "Error: --profile needs a value (minimal|standard)" >&2
                     exit 2
                 fi
                 case "$2" in
                     minimal|standard) INSTALL_PROFILE="$2" ;;
                     power)
-                        echo "Profil 'power' wurde entfernt: es war identisch mit 'standard'. Verwende --profile standard." >&2
+                        echo "Profile 'power' was removed: it was identical to 'standard'. Use --profile standard." >&2
                         exit 2 ;;
-                    *) echo "Ungültiges Profil: $2 (minimal|standard)" >&2; exit 2 ;;
+                    *) echo "Invalid profile: $2 (minimal|standard)" >&2; exit 2 ;;
                 esac
                 shift 2
                 ;;
             --ui)
                 if [[ -z "${2:-}" ]]; then
-                    echo "Fehler: --ui benötigt ein Argument (mainsail|fluidd|horizon|none)" >&2
+                    echo "Error: --ui needs a value (mainsail|fluidd|horizon|none)" >&2
                     exit 2
                 fi
                 case "$2" in
                     mainsail|fluidd|horizon|none) HEADLESS_UI="$2" ;;
-                    *) echo "Ungültige UI: $2 (mainsail|fluidd|horizon|none)" >&2; exit 2 ;;
+                    *) echo "Invalid UI: $2 (mainsail|fluidd|horizon|none)" >&2; exit 2 ;;
                 esac
                 shift 2
                 ;;
@@ -310,13 +310,13 @@ else
     # install HATCH: HATCH is the hardware/board authority and owns its own
     # provisioning (see the responsibility matrix in the architecture notes).
     function init_hatch_menu() {
-        log_error "HATCH ist nicht verfuegbar (Firmware-/Board-Funktionen sind deaktiviert)."
-        log_info  "HATCH wird in dieser Reihenfolge gesucht:"
-        log_info  "  1. $KATANA_ROOT/hatch/hatch.sh            (eingebettet)"
-        log_info  "  2. \$KATANA_HATCH_REPO_DIR/hatch.sh        (externes Repo)"
+        log_error "HATCH is not available (firmware/board functions are disabled)."
+        log_info  "HATCH is looked up in this order:"
+        log_info  "  1. $KATANA_ROOT/hatch/hatch.sh            (embedded)"
+        log_info  "  2. \$KATANA_HATCH_REPO_DIR/hatch.sh        (external repo)"
         log_info  "  3. $HOME/.local/share/katana/hatch/hatch.sh  (managed)"
-        log_info  "Vorgehen: HATCH klonen und den Pfad setzen, z.B."
-        log_info  "  export KATANA_HATCH_REPO_DIR=/pfad/zu/HATCH && ./katanaos.sh"
+        log_info  "To fix: clone HATCH and set the path, e.g."
+        log_info  "  export KATANA_HATCH_REPO_DIR=/path/to/HATCH && ./katanaos.sh"
         return 1
     }
 fi
@@ -403,7 +403,7 @@ main() {
         # does the whitespace trim that used to be repeated here and in every
         # submenu, and forgotten in about half of them.
         if ! katana_read_menu choice "  >> COMMAND: " "HAUPTMENUE"; then
-            log_info "Sitzung beendet (kein interaktives Terminal oder EOF)."
+            log_info "Session ended (no interactive terminal or EOF)."
             break
         fi
 

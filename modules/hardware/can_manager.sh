@@ -234,7 +234,7 @@ EOF
     # like a confirmation and is not one, so unattended this reached dfu-util
     # and rewrote flash at 0x08000000 on any board in DFU mode.
     if ! katana_confirm_destructive "  Katapult-Bootloader jetzt flashen? [y/N]: " flash; then
-        log_info "Flash abgebrochen — Board unveraendert."
+        log_info "Flash cancelled — board unchanged."
         return 1
     fi
 
@@ -292,7 +292,7 @@ function flash_via_katapult_wizard() {
         # in. Guessing here flashes the wrong toolhead.
         local choice=""
         katana_read_value choice "  Select [1-${#uuids[@]}]: " "" \
-            "Board interaktiv waehlen, oder genau ein Geraet in Katapult-Mode versetzen" \
+            "choose the board interactively, or put exactly one device into Katapult mode" \
             || return 1
         if ! [[ "$choice" =~ ^[0-9]+$ ]] || [ "$choice" -lt 1 ] || [ "$choice" -gt "${#uuids[@]}" ]; then
             log_error "Invalid selection."
@@ -311,8 +311,8 @@ function flash_via_katapult_wizard() {
     # happened to be the only one plugged in. The gate sits here rather than in
     # the branches so all three paths pass through it.
     if ! katana_confirm_destructive \
-        "  ${selected_uuid} jetzt mit ${firmware} flashen? [y/N]: " flash; then
-        log_info "Flash abgebrochen — Board unveraendert."
+        "  Flash ${selected_uuid} with ${firmware} now? [y/N]: " flash; then
+        log_info "Flash cancelled — board unchanged."
         return 1
     fi
 
@@ -338,12 +338,12 @@ function flash_via_katapult_wizard() {
                 # a printer that was working. No default.
                 local inst_choice=""
                 if katana_read_value inst_choice "  Select [1-${#instances[@]}]: " "" \
-                    "Ziel-Instanz interaktiv waehlen"; then
+                    "choose the target instance interactively"; then
                     if [[ "$inst_choice" =~ ^[0-9]+$ ]] \
                         && [ -n "${instances[$((inst_choice-1))]:-}" ]; then
                         inject_uuid_to_config "$selected_uuid" "${instances[$((inst_choice-1))]}"
                     else
-                        log_error "Invalid selection — printer.cfg unveraendert."
+                        log_error "Invalid selection — printer.cfg unchanged."
                     fi
                 fi
             fi

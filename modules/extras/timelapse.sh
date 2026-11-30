@@ -106,7 +106,7 @@ function configure_timelapse() {
             # into the config with sed, so an empty answer used to rewrite the
             # line as "directory: " and leave timelapse writing nowhere.
             katana_read_value new_dir "  >> " "" \
-                "Zielverzeichnis interaktiv setzen" || return 1
+                "choose the target directory interactively" || return 1
             sed -i "s|directory:.*|directory: $new_dir|" "$conf_file"
             log_success "Directory updated!"
             ;;
