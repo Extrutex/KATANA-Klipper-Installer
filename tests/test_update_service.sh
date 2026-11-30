@@ -36,8 +36,9 @@ chmod 0755 "$T"
 
 # KATANA copy: only what the service needs; update-api is a fake.
 K="$T/katana"
-mkdir -p "$K/modules/system" "$K/configs/templates/services" "$K/configs/templates/polkit"
+mkdir -p "$K/modules/system" "$K/core" "$K/configs/templates/services" "$K/configs/templates/polkit"
 cp "$SRC_ROOT/katanaos.sh" "$K/katanaos.sh"
+cp "$SRC_ROOT/core/integrity.sh" "$K/core/"
 cp "$SRC_ROOT/modules/system/update_service.sh" "$K/modules/system/"
 cp "$SRC_ROOT/configs/templates/services/katana-update@.service.template" "$K/configs/templates/services/"
 cp "$SRC_ROOT/configs/templates/polkit/katana-update.rules.template" "$K/configs/templates/polkit/"
@@ -291,6 +292,10 @@ chmod g+w "$K/modules/system/update_service.sh"
 svc install --yes
 expect_rc 1 "group-writable script: refused"
 chmod g-w "$K/modules/system/update_service.sh"
+chmod g+w "$K/core/integrity.sh"
+svc install --yes
+expect_rc 1 "group-writable core/integrity.sh (sourced by update-api): refused"
+chmod g-w "$K/core/integrity.sh"
 : >"$T/systemctl.log"
 svc install --yes
 expect_rc 0 "install --yes"

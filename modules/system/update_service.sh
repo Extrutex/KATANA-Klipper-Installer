@@ -409,8 +409,10 @@ us_check_values() {
     # The unit executes files from this directory: nobody but the owner may
     # write there.
     local p
+    # core/integrity.sh is sourced by update_api.sh and runs inside the unit too.
     for p in "$US_KATANA_ROOT" "$US_KATANA_ROOT/modules" "$US_KATANA_ROOT/modules/system" \
-             "$US_SELF_DIR/update_service.sh" "$US_SELF_DIR/update_api.sh"; do
+             "$US_SELF_DIR/update_service.sh" "$US_SELF_DIR/update_api.sh" \
+             "$US_KATANA_ROOT/core" "$US_KATANA_ROOT/core/integrity.sh"; do
         if [[ -n "$(find "$p" -maxdepth 0 -perm -0002 2>/dev/null)" || -n "$(find "$p" -maxdepth 0 -perm -0020 2>/dev/null)" ]]; then
             us_err "$p is writable by group/others – fix it first: chmod go-w $p"
             return 1

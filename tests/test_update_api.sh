@@ -92,11 +92,12 @@ chmod +x "$H/klippy-env/bin/pip"
 new_upstream fluxraker
 g clone -q "$UP/fluxraker.git" "$H/FLUXRAKER"
 
-# KATANA itself: copy of the two files update-api needs
+# KATANA itself: copy of the three files update-api needs
 new_upstream katana
-mkdir -p "$WK/katana/modules/system"
+mkdir -p "$WK/katana/modules/system" "$WK/katana/core"
 cp "$SRC_ROOT/katanaos.sh" "$WK/katana/katanaos.sh"
 cp "$SRC_ROOT/modules/system/update_api.sh" "$WK/katana/modules/system/update_api.sh"
+cp "$SRC_ROOT/core/integrity.sh" "$WK/katana/core/integrity.sh"
 g -C "$WK/katana" add -A
 g -C "$WK/katana" commit -q -m "KATANA with update-api"
 g -C "$WK/katana" push -q origin main

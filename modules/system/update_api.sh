@@ -21,6 +21,13 @@ set -euo pipefail
 readonly UA_CONTRACT="fluxraker-update/1"
 UA_SELF_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd -P)"
 UA_KATANA_ROOT="$(cd "$UA_SELF_DIR/../.." && pwd -P)"
+# Checksum and archive checks are shared with the web UI installer
+# (modules/ui/install_ui.sh); one implementation, see core/integrity.sh.
+# shellcheck source=../../core/integrity.sh
+if ! source "$UA_KATANA_ROOT/core/integrity.sh"; then
+    printf 'update-api: cannot load %s\n' "$UA_KATANA_ROOT/core/integrity.sh" >&2
+    exit 1
+fi
 UA_CONF="${KATANA_UPDATE_CONF:-$HOME/.config/katana/update.conf}"
 UA_STATE_DIR="${KATANA_UPDATE_STATE_DIR:-$HOME/.local/state/katana/update}"
 # Without stdin (FLUXRAKER), git must never prompt for credentials.
@@ -887,40 +894,8 @@ ua_fetch() {
         -o "$dst" "$url"
 }
 
-ua_sha256() {
-    if command -v sha256sum >/dev/null 2>&1; then
-        sha256sum "$1" | cut -d' ' -f1
-    else
-        shasum -a 256 "$1" | cut -d' ' -f1
-    fi
-}
-
-# Rejects archives with absolute paths, '..', symbolic links or special
-# files (regular files and directories only).
-ua_zip_safe() {
-    local entry
-    while IFS= read -r entry; do
-        case "$entry" in
-            /*|..|../*|*/../*|*/..) return 1 ;;
-        esac
-    done < <(unzip -Z1 "$1" 2>/dev/null)
-    # Long format: the first character of the mode is the type (- file, d directory).
-    while IFS= read -r entry; do
-        case "$entry" in
-            -*|d*) ;;
-            [a-z][r-][w-][x-]*) return 1 ;;
-        esac
-    done < <(unzip -Z "$1" 2>/dev/null)
-    return 0
-}
-
-# After extraction: regular files and directories only.
-ua_tree_plain() {
-    [[ -z "$(find "$1" \( ! -type f ! -type d \) -print 2>/dev/null | head -n 1)" ]]
-}
-
 ua_web_upgrade() {
-    local name="$1" tag url zip sum expected actual payload parent stale trash
+    local name="$1" tag url zip sum expected payload parent stale trash
     ua_web_probe "$name"
     if (( ! UA_W_VALID )); then
         ua_say "ERROR: $name: ${UA_W_REASON:-invalid}"
@@ -958,18 +933,17 @@ ua_web_upgrade() {
         ua_say "ERROR: $name: cannot retrieve checksum $url.sha256 – an unverified bundle is not installed"
         return 1
     fi
-    expected="$(head -n 1 "$sum" | cut -d' ' -f1 | tr 'A-F' 'a-f')"
-    actual="$(ua_sha256 "$zip")"
-    if [[ ! "$expected" =~ ^[0-9a-f]{64}$ || "$expected" != "$actual" ]]; then
-        ua_say "ERROR: $name: SHA-256 mismatch (expected ${expected:-?}, got $actual)"
+    expected="$(katana_sha256_from_sumfile "$sum")" || expected=""
+    if ! katana_sha256_verify "$zip" "$expected"; then
+        ua_say "ERROR: $name: SHA-256 mismatch (expected ${expected:-?}, got ${KATANA_SHA256_ACTUAL:-?})"
         return 1
     fi
-    if ! unzip -tqq "$zip" >/dev/null 2>&1 || ! ua_zip_safe "$zip"; then
+    if ! unzip -tqq "$zip" >/dev/null 2>&1 || ! katana_zip_safe "$zip"; then
         ua_say "ERROR: $name: archive corrupt or containing disallowed paths"
         return 1
     fi
     mkdir -p "$payload"
-    if ! unzip -qq "$zip" -d "$payload" || ! ua_tree_plain "$payload" || [[ ! -f "$payload/index.html" ]]; then
+    if ! unzip -qq "$zip" -d "$payload" || ! katana_tree_plain "$payload" || [[ ! -f "$payload/index.html" ]]; then
         ua_say "ERROR: $name: extraction failed, disallowed entries or index.html missing"
         return 1
     fi
