@@ -377,11 +377,23 @@ function install_web_ui_bundle() {
     return 0
 }
 
+# True when <ui> is already installed and its install step skips the download:
+# ~/<ui> holds index.html; for HORIZON it must also be a managed bundle
+# (katana_web_bundle_managed), so a developer checkout never counts.
+function katana_web_ui_installed() {
+    local ui="$1" dir="$HOME/$1"
+    [ -d "$dir" ] && [ ! -L "$dir" ] && [ -f "$dir/index.html" ] || return 1
+    if [ "$ui" = "horizon" ]; then
+        katana_web_bundle_managed "$dir" || return 1
+    fi
+    return 0
+}
+
 function do_install_mainsail() {
     log_info "Installing Mainsail..."
 
     local install_dir="$HOME/mainsail"
-    if [ -d "$install_dir" ] && [ -f "$install_dir/index.html" ]; then
+    if katana_web_ui_installed mainsail; then
         log_warn "Mainsail already exists at $install_dir — skipping download."
     elif ! install_web_ui_bundle "mainsail" "$install_dir"; then
         log_error "Mainsail installation aborted."
@@ -409,7 +421,7 @@ function do_install_fluidd() {
     log_info "Installing Fluidd..."
 
     local install_dir="$HOME/fluidd"
-    if [ -d "$install_dir" ] && [ -f "$install_dir/index.html" ]; then
+    if katana_web_ui_installed fluidd; then
         log_warn "Fluidd already exists at $install_dir — skipping download."
     elif ! install_web_ui_bundle "fluidd" "$install_dir"; then
         log_error "Fluidd installation aborted."
@@ -441,7 +453,7 @@ function do_install_horizon() {
     log_info "Installing HORIZON..."
 
     local install_dir="$HOME/horizon"
-    if [ -d "$install_dir" ] && [ -f "$install_dir/index.html" ]; then
+    if katana_web_ui_installed horizon; then
         log_warn "HORIZON already exists at $install_dir — skipping download."
     elif ! install_web_ui_bundle "horizon" "$install_dir"; then
         log_error "HORIZON installation aborted."

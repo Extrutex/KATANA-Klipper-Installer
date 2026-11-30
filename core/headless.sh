@@ -66,6 +66,11 @@ headless_ui_blocked_reason() {
         printf '%s\n' "web UI module not loaded"
         return 0
     fi
+    # Already installed (for HORIZON: a managed bundle): the step skips the
+    # download, so a missing pin cannot make it fail.
+    if declare -f katana_web_ui_installed > /dev/null && katana_web_ui_installed "$ui"; then
+        return 0
+    fi
     (
         __katana_first_error=""
         log_error() { [ -n "$__katana_first_error" ] || __katana_first_error="$*"; }

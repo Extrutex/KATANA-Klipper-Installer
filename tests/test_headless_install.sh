@@ -370,6 +370,37 @@ else
     fail "--ui horizon without a pinned release did not abort cleanly (rc=$CASE_RC)"
 fi
 
+# a2) HORIZON already installed as a managed bundle: the step skips the
+#     download, so the missing pin does not block the run.
+mkdir -p "$WORKROOT/horizon-installed/home/horizon"
+echo '<html>horizon</html>' > "$WORKROOT/horizon-installed/home/horizon/index.html"
+echo 'v0.1.0' > "$WORKROOT/horizon-installed/home/horizon/.version"
+CASE_HOME="$WORKROOT/horizon-installed/home"
+env -i PATH="$PATH" HOME="$CASE_HOME" TERM=dumb KATANA_ROOT="$REPO_ROOT" \
+    KATANA_TEST_ROOT_OK="${KATANA_TEST_ROOT_OK:-0}" LOG_FILE="$WORKROOT/horizon-installed/katana.log" \
+    KATANA_TEST_UI=horizon bash "$HARNESS" ok > "$WORKROOT/horizon-installed/out" 2>&1 < /dev/null
+hi_rc=$?
+if [ "$hi_rc" -eq 0 ] && ! grep -q "BLOCKED" "$WORKROOT/horizon-installed/out" \
+        && grep -q "HORIZON already exists" "$WORKROOT/horizon-installed/out"; then
+    pass "--ui horizon with a managed bundle already installed: not blocked, download skipped"
+else
+    fail "--ui horizon with an installed managed bundle was blocked or failed (rc=$hi_rc)"
+    tail -5 "$WORKROOT/horizon-installed/out" | sed 's/^/        /'
+fi
+# A developer checkout with index.html is not a managed bundle: still blocked.
+mkdir -p "$WORKROOT/horizon-dev/home/horizon/src"
+echo '<html>dev</html>' > "$WORKROOT/horizon-dev/home/horizon/index.html"
+env -i PATH="$PATH" HOME="$WORKROOT/horizon-dev/home" TERM=dumb KATANA_ROOT="$REPO_ROOT" \
+    KATANA_TEST_ROOT_OK="${KATANA_TEST_ROOT_OK:-0}" LOG_FILE="$WORKROOT/horizon-dev/katana.log" \
+    KATANA_TEST_UI=horizon bash "$HARNESS" ok > "$WORKROOT/horizon-dev/out" 2>&1 < /dev/null
+hd_rc=$?
+if [ "$hd_rc" -eq 1 ] && grep -q "BLOCKED: no pinned release" "$WORKROOT/horizon-dev/out" \
+        && [ -f "$WORKROOT/horizon-dev/home/horizon/src/../index.html" ]; then
+    pass "--ui horizon with a developer checkout at ~/horizon: still blocked, checkout untouched"
+else
+    fail "developer checkout at ~/horizon lifted the block (rc=$hd_rc)"
+fi
+
 # b) A mirror cannot lift the missing release: URL and checksum given, still
 #    refused, still nothing downloaded.
 mkdir -p "$FIXTURES/horizon-bundle"
