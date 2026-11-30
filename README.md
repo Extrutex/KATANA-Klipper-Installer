@@ -158,8 +158,11 @@ Provision a machine without the menu — for fleets, reimages and CI.
 | `--ui` | `mainsail` · `fluidd` · `horizon` · `none` | `mainsail` |
 
 `--profile power` was removed (it was identical to `standard`) and now fails with exit code `2`.
-Mirrors: `KATANA_<UI>_URL` (https:// or file://) replaces the GitHub source, optionally with
-`KATANA_<UI>_SHA256`; otherwise the pinned checksum applies.
+Mirrors: `KATANA_<UI>_URL` (https:// or file://) replaces the GitHub source and always needs
+`KATANA_<UI>_SHA256` (a checksum from the same mirror proves nothing). A UI without a released
+version in `configs/ui_versions.conf` cannot be installed from a mirror either.
+On a fresh Debian/Pi OS host the unmodified nginx `default` site is disabled so the first web UI
+gets port 80; a modified `default` is only disabled after an explicit confirmation.
 | `--yes`, `-y` | required for an actual install | — |
 | `--dry-run` | print the plan, change nothing | — |
 
