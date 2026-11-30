@@ -1,0 +1,42 @@
+# katana-update-service/1 – installed by "katanaos.sh update-service install".
+# Do not edit: the next install overwrites this file. Description: docs/UPDATE_SERVICE.md
+#
+# One update job (update-api refresh|upgrade|rollback) as its own unit, so that a
+# hardened caller (FLUXRAKER: ProtectHome=read-only, NoNewPrivileges) never needs
+# write access itself. Instance = action, or action-NAME:
+#   katana-update@refresh.service           katana-update@refresh-klipper.service
+#   katana-update@upgrade.service           katana-update@upgrade-klipper.service
+#   katana-update@rollback-klipper.service
+# The runner rejects every other instance name (exit 2).
+[Unit]
+Description=KATANA update job %i (fluxraker-update/1)
+Documentation=file://{{KATANA_ROOT}}/docs/UPDATE_SERVICE.md
+# Deliberately no PartOf/BindsTo: the job restarts klipper/FLUXRAKER as its
+# last step and has to survive that to record its result.
+CollectMode=inactive-or-failed
+
+[Service]
+Type=exec
+User={{USER}}
+Group={{GROUP}}
+WorkingDirectory=~
+UMask=0077
+Environment=LANG=C.UTF-8
+ExecStart=/bin/bash {{KATANA_ROOT}}/modules/system/update_service.sh run %i
+StandardInput=null
+StandardOutput=journal
+StandardError=journal
+SyslogIdentifier=katana-update
+KillMode=control-group
+TimeoutStopSec=60
+RuntimeMaxSec=4h
+# Hardening that update-api survives. NoNewPrivileges/ProtectSystem/ProtectHome
+# are left out on purpose: the job runs as the same user as a terminal session
+# and may need "sudo -n systemctl restart …" and configured build steps such as
+# "sudo -n install … /usr/local/bin/fluxraker" (docs/UPDATE_API.md).
+PrivateTmp=yes
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+ProtectControlGroups=yes
+LockPersonality=yes
+RestrictRealtime=yes

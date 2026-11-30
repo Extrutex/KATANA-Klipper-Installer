@@ -73,6 +73,23 @@ export MODULES_DIR="$KATANA_ROOT/modules"
 export CONFIGS_DIR="$KATANA_ROOT/configs"
 export LOG_FILE="$KATANA_ROOT/katana.log"
 
+# --- MACHINE INTERFACE: update-api (contract fluxraker-update/1) ---
+# Sits before module loading and before the ERR trap: stdout must carry only
+# the contract output (status/refresh: pure JSON). The logic lives in
+# modules/system/update_api.sh; this is only the entry point the contract names
+# (docs/UPDATE_API.md).
+case "${1:-}" in
+    update-api|update)
+        shift
+        exec "${BASH:-bash}" "$MODULES_DIR/system/update_api.sh" "$@"
+        ;;
+    update-service)
+        # Unit katana-update@.service + polkit rule for FLUXRAKER (docs/UPDATE_SERVICE.md)
+        shift
+        exec "${BASH:-bash}" "$MODULES_DIR/system/update_service.sh" "$@"
+        ;;
+esac
+
 # --- HATCH RESOLUTION (Firmware/Board-Authority — see hatch/README once extracted) ---
 # HATCH resolution order:
 #   1. Embedded hatch/ (present in this repo, preferred when hatch/hatch.sh exists)
@@ -149,6 +166,8 @@ show_help() {
     echo ""
     echo "  ./katanaos.sh                     Startet das interaktive Menü"
     echo "  ./katanaos.sh install [OPTIONEN]  Unbeaufsichtigte Installation"
+    echo "  ./katanaos.sh update-api <cmd>    Update interface (contract|status|refresh|upgrade|rollback)"
+    echo "  ./katanaos.sh update-service <c>  Update service for FLUXRAKER (install|uninstall|check)"
     echo "  ./katanaos.sh --version           Zeigt die Version an"
     echo "  ./katanaos.sh --help              Zeigt diese Hilfe an"
     echo ""

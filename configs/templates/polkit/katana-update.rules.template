@@ -1,0 +1,28 @@
+// katana-update-service/1 – installed by "katanaos.sh update-service install".
+// Do not edit: the next install overwrites this file. Description: docs/UPDATE_SERVICE.md
+//
+// Lets exactly one user ({{USER}}, the account FLUXRAKER runs as) start or stop
+// exactly the instances of katana-update@.service whose names the runner
+// accepts. The unit itself runs as that same user, so this grants no privilege
+// beyond leaving the caller's sandbox. Everything else stays with the other
+// rules (NOT_HANDLED), nothing is denied or allowed here by accident.
+polkit.addRule(function (action, subject) {
+    if (action.id !== "org.freedesktop.systemd1.manage-units") {
+        return polkit.Result.NOT_HANDLED;
+    }
+    if (subject.user !== "{{USER}}") {
+        return polkit.Result.NOT_HANDLED;
+    }
+    var verb = action.lookup("verb");
+    if (verb !== "start" && verb !== "stop") {
+        return polkit.Result.NOT_HANDLED;
+    }
+    var unit = action.lookup("unit");
+    if (typeof unit !== "string" || unit.length > 128) {
+        return polkit.Result.NOT_HANDLED;
+    }
+    if (/^katana-update@(?:(?:refresh|upgrade)(?:-[A-Za-z0-9][A-Za-z0-9_.-]{0,63})?|rollback-[A-Za-z0-9][A-Za-z0-9_.-]{0,63})\.service$/.test(unit)) {
+        return polkit.Result.YES;
+    }
+    return polkit.Result.NOT_HANDLED;
+});

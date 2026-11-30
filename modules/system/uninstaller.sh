@@ -51,6 +51,17 @@ function run_uninstaller() {
     done
 }
 
+function uninstall_update_service() {
+    # Unit katana-update@.service + polkit rule (docs/UPDATE_SERVICE.md).
+    # Removes only what KATANA created itself.
+    local svc="$KATANA_ROOT/modules/system/update_service.sh"
+    [ -f "$svc" ] || return 0
+    if ! bash "$svc" uninstall --yes; then
+        log_warn "Update service not removed – check: bash $svc check"
+        return 1
+    fi
+}
+
 function full_uninstall() {
     log_warn "This will remove EVERYTHING. Are you sure?"
     # The most destructive path in the repository, and its confirmation was
@@ -68,6 +79,13 @@ function full_uninstall() {
     # aborted run cannot leave the rest of the session pre-authorised.
     _KATANA_UNINSTALL_CONFIRMED=1
     trap '_KATANA_UNINSTALL_CONFIRMED=0' RETURN
+
+    # First after the gate, and abort on failure: an update job may be running
+    # right now.
+    if ! uninstall_update_service; then
+        log_error "Update service still installed (job running?) – nothing removed."
+        return 1
+    fi
 
     log_info "Stopping all services..."
     sudo systemctl stop klipper moonraker 2>/dev/null
@@ -172,6 +190,12 @@ function remove_katana_files() {
 
     # Deletes KATANA itself, including the script currently executing.
     _uninstall_gate "KATANA selbst ($KATANA_ROOT)" || return 1
+
+    # The unit would otherwise point at files that no longer exist.
+    if ! uninstall_update_service; then
+        log_error "Update service still installed – KATANA files kept."
+        return 1
+    fi
     log_info "Removing all KATANA files..."
 
     rm -rf "$KATANA_ROOT"
