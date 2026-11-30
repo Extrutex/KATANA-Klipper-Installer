@@ -96,10 +96,14 @@ echo 'readme' > "$FIXTURES/notaui/README.txt"
 # SHA-256 of a file:// fixture, so the mirror override can name the checksum
 # of exactly the file it serves. A URL that points nowhere gets a well-formed
 # dummy: the download fails before the checksum is ever compared.
+# sha256sum (Debian, also the root container job) or shasum (macOS).
+sha256_cmd() {
+    if command -v sha256sum >/dev/null 2>&1; then sha256sum "$@"; else shasum -a 256 "$@"; fi
+}
 fixture_sha() {
     local path="${1#file://}"
     if [ -f "$path" ]; then
-        shasum -a 256 "$path" | cut -d' ' -f1
+        sha256_cmd "$path" | cut -d' ' -f1
     else
         printf '%064d\n' 0
     fi
@@ -361,7 +365,7 @@ fi
 mkdir -p "$FIXTURES/horizon-rel" "$FIXTURES/horizon-bundle"
 echo '<html>horizon</html>' > "$FIXTURES/horizon-bundle/index.html"
 ( cd "$FIXTURES/horizon-bundle" && zip -qr "$FIXTURES/horizon-rel/horizon.zip" . )
-( cd "$FIXTURES/horizon-rel" && shasum -a 256 horizon.zip > horizon.zip.sha256 )
+( cd "$FIXTURES/horizon-rel" && sha256_cmd horizon.zip > horizon.zip.sha256 )
 CASE_UI=horizon CASE_SHA="" run_case "horizon-release" "file://$FIXTURES/horizon-rel/horizon.zip" "ok"
 if [ "$CASE_RC" -eq 0 ] && [ -f "$CASE_HOME/horizon/index.html" ] \
         && [ -f "$CASE_HOME/horizon/.horizon-install" ]; then
