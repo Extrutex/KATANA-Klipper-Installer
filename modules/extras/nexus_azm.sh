@@ -371,8 +371,10 @@ function _nexus_locked() {
 #
 # The checksum comparison in _nexus_commit_cfg only narrows the window in which
 # a concurrent SAVE_CONFIG could be lost; it cannot close it. A stopped Klipper
-# can. KATANA names the default instance (~/printer_data) "klipper" and further
-# instances "klipper-<n>"; every active one is reported, the host MCU service
+# can. Only the instance that reads THIS printer.cfg is stopped: on a
+# multi-instance host (klipper, klipper-2, ...) the other printers keep
+# running. The owning unit is the one whose command line or environment file
+# (KIAUH-style KLIPPER_ARGS) names the printer.cfg path. The host MCU service
 # (klipper-mcu / klipper_mcu) is not Klipper and is ignored.
 # ------------------------------------------------------------------------------
 
@@ -386,15 +388,30 @@ function _nexus_klipper_active_units() {
     printf '%s\n' "$units" | awk '$1 != "" && $1 != "klipper-mcu.service" && $1 != "klipper_mcu.service" { print $1 }'
 }
 
+# True when <unit> starts Klipper with <printer.cfg>: the path appears as a
+# whole token in ExecStart or in one of the unit's EnvironmentFiles.
+function _nexus_unit_uses_cfg() {
+    local unit="$1" pcfg="$2" text envs f
+    text="$(systemctl show -p ExecStart --value "$unit" 2>/dev/null)" || return 1
+    envs="$(systemctl show -p EnvironmentFiles --value "$unit" 2>/dev/null)" || envs=""
+    for f in $envs; do
+        case "$f" in
+            /*) [ -r "$f" ] && text="$text"$'\n'"$(cat "$f")" ;;
+        esac
+    done
+    printf '%s\n' "$text" | tr ' \t"=;' '\n\n\n\n\n' | grep -Fxq -- "$pcfg"
+}
+
 function _nexus_stop_klipper_units() {
     sudo systemctl stop "$@"
 }
 
-# 0 = Klipper is stopped, 1 = not stopped (or unknown and not confirmed).
-# Sets NEXUS_STOPPED_UNITS when KATANA stopped Klipper itself.
+# $1 = printer.cfg. 0 = the Klipper instance using it is stopped, 1 = not
+# stopped (or unknown and not confirmed). Sets NEXUS_STOPPED_UNITS when KATANA
+# stopped Klipper itself.
 function _nexus_require_klipper_stopped() {
-    local units rc=0 u
-    local -a list=()
+    local pcfg="$1" units rc=0 u
+    local -a list=() others=()
 
     units=$(_nexus_klipper_active_units) || rc=$?
     if [ "$rc" -ne 0 ]; then
@@ -408,11 +425,29 @@ function _nexus_require_klipper_stopped() {
         return 1
     fi
     while IFS= read -r u; do
-        [ -n "$u" ] && list+=("$u")
+        [ -n "$u" ] || continue
+        if _nexus_unit_uses_cfg "$u" "$pcfg"; then
+            list+=("$u")
+        else
+            others+=("$u")
+        fi
     done <<EOF
 $units
 EOF
-    [ "${#list[@]}" -eq 0 ] && return 0
+    if [ "${#list[@]}" -eq 0 ]; then
+        [ "${#others[@]}" -eq 0 ] && return 0
+        # Klipper runs, but no unit could be tied to this printer.cfg (custom
+        # unit layout). Stopping all of them would take other printers down;
+        # stopping none silently would risk the SAVE_CONFIG race.
+        log_warn "Klipper is running (${others[*]}), but no unit could be matched to $pcfg."
+        echo "  printer.cfg must not be rewritten while its Klipper instance runs."
+        if _nexus_ask_yn "  Is the Klipper instance for $pcfg stopped? [y/N]: "; then
+            return 0
+        fi
+        log_error "Stop the Klipper instance for $pcfg first, then retry. Nothing changed."
+        return 1
+    fi
+    [ "${#others[@]}" -gt 0 ] && log_info "Other Klipper instances keep running: ${others[*]}"
 
     log_warn "Klipper is running: ${list[*]}"
     echo "  printer.cfg must not be rewritten while Klipper runs: a SAVE_CONFIG"
@@ -430,10 +465,16 @@ EOF
     fi
     rc=0
     units=$(_nexus_klipper_active_units) || rc=$?
-    if [ "$rc" -ne 0 ] || [ -n "$units" ]; then
-        log_error "Klipper is still active after the stop request - nothing changed."
+    if [ "$rc" -ne 0 ]; then
+        log_error "Klipper state unknown after the stop request - nothing changed."
         return 1
     fi
+    for u in "${list[@]}"; do
+        if printf '%s\n' "$units" | grep -Fxq -- "$u"; then
+            log_error "$u is still active after the stop request - nothing changed."
+            return 1
+        fi
+    done
     NEXUS_STOPPED_UNITS="${list[*]}"
     return 0
 }
@@ -1072,7 +1113,7 @@ function _nexus_install_locked() {
 
     # --- Klipper must be stopped before printer.cfg is rewritten -----------
     if [ "$edit_pcfg" -eq 1 ]; then
-        _nexus_require_klipper_stopped || return 1
+        _nexus_require_klipper_stopped "$pcfg" || return 1
     fi
 
     # --- An edited config is never replaced silently -----------------------
@@ -1331,7 +1372,7 @@ function _nexus_remove_locked() {
     _nexus_check_other_refs "$cfg_dir" || return 1
 
     if [ $((NEXUS_S_MB + NEXUS_S_MA + NEXUS_S_MK)) -gt 0 ]; then
-        _nexus_require_klipper_stopped || return 1
+        _nexus_require_klipper_stopped "$pcfg" || return 1
         log_info "Cleaning printer.cfg..."
         _nexus_snapshot_pcfg "$pcfg" "$cfg_dir/$NEXUS_PCFG_BAK_REMOVE" || {
             echo "  Nothing removed."

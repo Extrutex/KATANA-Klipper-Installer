@@ -59,9 +59,17 @@ _nexus_klipper_active_units() {
     [ -n "$STUB_KLIPPER_UNITS" ] && printf '%s\n' "$STUB_KLIPPER_UNITS"
     return 0
 }
+# STUB_KLIPPER_OWNER names the unit that runs this sandbox's printer.cfg.
+STUB_KLIPPER_OWNER="klipper.service"
+_nexus_unit_uses_cfg() { [ "$1" = "$STUB_KLIPPER_OWNER" ]; }
+# Stopping removes exactly the named units from the active list.
 _nexus_stop_klipper_units() {
+    local u
     printf '%s\n' "$*" >> "$HOME/stopped.log"
-    STUB_KLIPPER_UNITS=""
+    for u in "$@"; do
+        STUB_KLIPPER_UNITS="$(printf '%s\n' "$STUB_KLIPPER_UNITS" | grep -Fxv -- "$u" || true)"
+    done
+    return 0
 }
 
 [ -f "$PAYLOAD" ] || { echo "payload missing: $PAYLOAD"; exit 1; }
@@ -533,6 +541,55 @@ do_install
 check "include already present: no printer.cfg edit, Klipper may run" \
     '[ "$RC" -eq 0 ] && [ ! -e "$HOME/stopped.log" ] && cmp -s "$ROOT/orig_j3" "$PCFG"'
 STUB_KLIPPER_UNITS=""
+
+# Two instances: only the one that reads this printer.cfg is stopped.
+new_sandbox
+write_cfg_body
+STUB_KLIPPER_UNITS="$(printf 'klipper.service\nklipper-2.service')"
+STUB_KLIPPER_OWNER="klipper-2.service"
+do_install 'y\ny\n\n'
+check "two instances: only the owning unit is stopped" \
+    '[ "$RC" -eq 0 ] && [ "$(cat "$HOME/stopped.log")" = "klipper-2.service" ] && grep -q "sudo systemctl start klipper-2.service" "$HOME/out.log"'
+check "two instances: the other instance is named as still running" \
+    'grep -q "Other Klipper instances keep running: klipper.service" "$HOME/out.log"'
+
+# Running units, none tied to this printer.cfg: nothing is stopped, the
+# operator is asked; unattended (EOF) means refusal.
+new_sandbox
+write_cfg_body
+cp "$PCFG" "$ROOT/orig_j4"
+STUB_KLIPPER_UNITS="$(printf 'klipper.service\nklipper-2.service')"
+STUB_KLIPPER_OWNER="none"
+do_install 'y\n'
+check "no owning unit: nothing stopped, install refused" \
+    '[ "$RC" -eq 1 ] && [ ! -e "$HOME/stopped.log" ] && cmp -s "$ROOT/orig_j4" "$PCFG" && grep -q "no unit could be matched" "$HOME/out.log"'
+STUB_KLIPPER_UNITS=""
+STUB_KLIPPER_OWNER="klipper.service"
+
+# The real owner detection (the cases above stub it): ExecStart naming the
+# printer.cfg, a KIAUH-style environment file, and a sibling instance whose
+# path only shares a prefix.
+owner_check() {   # owner_check <unit> <printer.cfg>  -> exit status of the real function
+    (
+        source "$KATANA_ROOT/modules/extras/nexus_azm.sh" || exit 2
+        systemctl() {
+            case "$*" in
+                "show -p ExecStart --value klipper.service")
+                    echo "{ path=/h/klippy-env/bin/python ; argv[]=/h/klippy-env/bin/python /h/klipper/klippy/klippy.py /h/printer_data/config/printer.cfg -l /h/printer_data/logs/klippy.log ; }" ;;
+                "show -p ExecStart --value klipper-2.service")
+                    echo "{ path=/h/klippy-env/bin/python ; argv[]=/h/klippy-env/bin/python \$KLIPPER_ARGS ; }" ;;
+                "show -p EnvironmentFiles --value klipper-2.service")
+                    echo "$ROOT/klipper2.env (ignore_errors=no)" ;;
+                *) echo "" ;;
+            esac
+        }
+        _nexus_unit_uses_cfg "$1" "$2"
+    )
+}
+printf 'KLIPPER_ARGS="/h/klipper/klippy/klippy.py /h/printer_data_2/config/printer.cfg -a /h/printer_data_2/comms/klippy.sock"\n' > "$ROOT/klipper2.env"
+check "owner detection: ExecStart with the printer.cfg path" 'owner_check klipper.service /h/printer_data/config/printer.cfg'
+check "owner detection: KLIPPER_ARGS in the environment file" 'owner_check klipper-2.service /h/printer_data_2/config/printer.cfg'
+check "owner detection: a sibling instance does not match" '! owner_check klipper-2.service /h/printer_data/config/printer.cfg && ! owner_check klipper.service /h/printer_data_2/config/printer.cfg'
 
 # ------------------------------------------------------------------------------
 echo ""
