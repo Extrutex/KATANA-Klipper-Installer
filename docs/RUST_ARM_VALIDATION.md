@@ -26,3 +26,8 @@ requires a Linux host with `qemu-user`; CI supplies this in a fresh hosted runne
 These checks install no printer software and execute no physical-printer command.
 The workflow creates no releases or deployment artifacts. Real Pi acceptance and
 the complete Bash integration CI remain separate checks.
+
+The section grammar is explicit in both validators: section names end at the
+final closing bracket. This preserves character classes such as `[ab]` and `[!b]`
+in include targets on both Python 3.9 and modern Python. The native Linux run
+covers this compatibility case before the ARM jobs are allowed to start.

@@ -24,6 +24,7 @@ import configparser
 import glob
 import json
 import os
+import re
 import sys
 from typing import Dict, List, Optional, Tuple
 
@@ -49,6 +50,9 @@ def _load(path: str, name: str) -> Tuple[Optional[configparser.ConfigParser], Op
         strict=True,            # duplicate sections/options -> error, like Klipper
         interpolation=None,     # '%' is legal in gcode macros
     )
+    # Pin section grammar across Python versions: 3.9's first-] expression
+    # truncates include character classes; modern ConfigParser preserves them.
+    parser.SECTCRE = re.compile(r"\[(?P<header>.+)\]")
     try:
         with open(path, encoding="utf-8", errors="replace") as fh:
             parser.read_file(fh, source=os.path.basename(path))

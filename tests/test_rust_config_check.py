@@ -117,7 +117,7 @@ def test_finding_parity(rust_binary, tmp_path, kind, content):
 
 @pytest.mark.parametrize("target,count", [
     ("macros.cfg", 1), ("macros.cfg/", 0), ("conf.d/*.cfg/", 0), ("conf.d/nested/", 1), ("conf.d/*.cfg", 3), ("conf.d/?.cfg", 2),
-    ("conf.d/[ab].cfg", 0), ("conf.d/[!b].cfg", 0),
+    ("conf.d/[ab].cfg", 2), ("conf.d/[!b].cfg", 1),
     ("conf.d/*.missing", 0), ("conf.d/.*.cfg", 1),
     ("conf.d/**/*.cfg", 1), ("conf.d/a**.cfg", 1),
     ("conf.d/unclosed[.cfg", 1),
@@ -131,8 +131,8 @@ def test_include_parity(rust_binary, tmp_path, monkeypatch, target, count):
     for name in ["macros.cfg", "conf.d/a.cfg", "conf.d/b.cfg", "conf.d/.hidden.cfg",
                  "conf.d/nested/c.cfg", "conf.d/unclosed[.cfg"]:
         (base / name).write_text("")
-    # ConfigParser ends section names at the first ], so bracket classes in
-    # include section names are truncated by the reference parser as well.
+    # Both validators use an explicit final-] section grammar so include
+    # character classes behave identically on Python 3.9 and newer hosts.
     path = base / "printer.cfg"
     path.write_text(f"[include {target}]\n" + reference_tests.VALID_PRINTER)
     # Isolate the include pattern from Python's known base-directory glob bug.

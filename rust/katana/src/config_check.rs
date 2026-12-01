@@ -119,7 +119,7 @@ fn parse(text: &str) -> Result<Config, String> {
         }
         if value.starts_with('[') {
             let close = value
-                .find(']')
+                .rfind(']')
                 .ok_or_else(|| format!("syntax error: invalid section (line {number})"))?;
             let name = &value[1..close];
             if name.is_empty() {
@@ -587,6 +587,15 @@ mod tests {
             "{% set x = 50 %}\n\nM117 {x}\nG28 ; home"
         );
         assert!(printer_section(&config).iter().all(|c| c.ok));
+    }
+
+    #[test]
+    fn section_names_preserve_include_character_classes() {
+        let config =
+            parse("[include conf.d/[ab].cfg] # bracket class\n[include conf.d/[!b].cfg]\n")
+                .unwrap();
+        assert!(config.section("include conf.d/[ab].cfg").is_some());
+        assert!(config.section("include conf.d/[!b].cfg").is_some());
     }
 
     #[test]
