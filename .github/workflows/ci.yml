@@ -102,3 +102,18 @@ jobs:
         run: |
           find . -name '*.sh' -not -path './.git/*' -print0 \
             | xargs -0 shellcheck -S error
+
+  rust-core:
+    name: rust core (fmt, clippy, tests)
+    runs-on: ubuntu-latest
+    defaults:
+      run:
+        working-directory: rust
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: clippy, rustfmt
+      - run: cargo fmt --all -- --check
+      - run: cargo clippy --all-targets -- -D warnings
+      - run: cargo test

@@ -1,0 +1,53 @@
+//! KATANA Rust core. Wird Modul für Modul aus den Bash-Modulen herausgelöst
+//! (Plan: docs/RUST_CORE_MIGRATION.md). Exit-Codes: 0 ok · 1 Befund/Fehler · 2 falscher Aufruf.
+
+mod env_check;
+mod json;
+
+use std::process::ExitCode;
+
+const USAGE: &str = "usage: katana <command> [--json]\n\ncommands:\n  env-check   host preflight check (reports only, installs nothing)\n  version     print the version\n";
+
+fn main() -> ExitCode {
+    let args: Vec<String> = std::env::args().skip(1).collect();
+    match args.first().map(String::as_str) {
+        Some("version") | Some("--version") if args.len() == 1 => {
+            println!("katana {}", env!("CARGO_PKG_VERSION"));
+            ExitCode::SUCCESS
+        }
+        Some("env-check") => match parse_flags(&args[1..]) {
+            Ok(json) => {
+                let report = env_check::run_all();
+                if json {
+                    println!("{}", report.to_json().render());
+                } else {
+                    print!("{}", report.render_text());
+                }
+                if report.ready() {
+                    ExitCode::SUCCESS
+                } else {
+                    ExitCode::from(1)
+                }
+            }
+            Err(msg) => usage_error(&msg),
+        },
+        Some(other) => usage_error(&format!("unknown command: {other}")),
+        None => usage_error("no command given"),
+    }
+}
+
+fn parse_flags(flags: &[String]) -> Result<bool, String> {
+    let mut json = false;
+    for f in flags {
+        match f.as_str() {
+            "--json" => json = true,
+            other => return Err(format!("unknown option: {other}")),
+        }
+    }
+    Ok(json)
+}
+
+fn usage_error(msg: &str) -> ExitCode {
+    eprintln!("katana: {msg}\n\n{USAGE}");
+    ExitCode::from(2)
+}

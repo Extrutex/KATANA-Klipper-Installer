@@ -1,0 +1,14 @@
+[workspace]
+members = ["katana"]
+resolver = "2"
+
+[workspace.package]
+edition = "2021"
+license = "GPL-3.0-only"
+rust-version = "1.80"
+
+[profile.release]
+opt-level = "s"
+lto = true
+strip = true
+panic = "abort"

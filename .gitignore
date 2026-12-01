@@ -24,3 +24,4 @@ __pycache__/
 deploy_update.sh
 verify_install.sh
 
+rust/target/
