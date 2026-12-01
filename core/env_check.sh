@@ -38,47 +38,110 @@ function check_dependency() {
 
 # ==============================================================================
 # STRANGLER PHASE 1 (docs/PYTHON_CORE_STRATEGY.md):
-# Delegate the preflight to the Python core when it is importable.
-# Contract: Python REPORTS (JSON on stdout), Bash DECIDES (install/abort).
+# Prefer an explicitly configured Rust core, then the importable Python core.
+# Contract: the backend REPORTS (JSON), Bash DECIDES (install/abort).
 # ==============================================================================
 
 function katana_py_core_available() {
     PYTHONPATH="$KATANA_ROOT" python3 -c "import katana_core.env_check" 2>/dev/null
 }
 
-# STRANGLER PHASE 2: moonraker.conf validation via Python core.
-# Falls back to the legacy [server]-grep when the Python core is unavailable.
-function katana_moonraker_conf_valid() {
-    local conf="$1"
-    if katana_py_core_available; then
-        PYTHONPATH="$KATANA_ROOT" python3 -m katana_core.config_check \
-            --moonraker "$conf" --json >/dev/null 2>>"$LOG_FILE"
-    else
-        grep -q "\[server\]" "$conf" 2>/dev/null
+# Shared read-only backend boundary. No PATH search or implicit binary discovery:
+# KATANA_RUST_BIN must name an absolute executable file. Python decodes the JSON
+# during this migration stage; without it callers use their existing Bash checks.
+# Return: 0 ready, 1 findings, 2 unavailable (Bash fallback), 3 invalid failed report.
+function katana_check_report() {
+    local command="$1"
+    shift
+    case "$command" in env-check|config-check) ;; *) return 2 ;; esac
+    local decoder="$KATANA_ROOT/katana_core/bridge_report.py"
+    local report normalized rc=0 rust_bin="${KATANA_RUST_BIN:-}"
+    local scope=() argument
+    if [ "$command" = "config-check" ]; then
+        for argument in "$@"; do
+            case "$argument" in
+                --moonraker) scope+=(--scope moonraker) ;;
+                --printer) scope+=(--scope printer) ;;
+            esac
+        done
     fi
+    if ! command -v python3 >/dev/null 2>&1 || [ ! -f "$decoder" ]; then
+        log_warn "JSON check bridge unavailable; using Bash checks." >&2
+        return 2
+    fi
+    if [ -n "$rust_bin" ]; then
+        if [[ "$rust_bin" = /* ]] && [ -f "$rust_bin" ] && [ -x "$rust_bin" ]; then
+            report=$("$rust_bin" "$command" "$@" --json 2>>"$LOG_FILE") || rc=$?
+            if [ "$rc" -le 1 ]; then
+                if normalized=$(printf '%s' "$report" | python3 "$decoder" --command "$command" --status "$rc" ${scope[@]+"${scope[@]}"} 2>>"$LOG_FILE"); then
+                    printf '%s\n' "$normalized"
+                    return "$rc"
+                fi
+                # Never weaken a failed check into success through another backend.
+                if [ "$rc" -eq 1 ]; then
+                    log_error "Rust check failed with an invalid report. Check $LOG_FILE." >&2
+                    return 3
+                fi
+            fi
+            log_warn "Rust check unavailable or invalid; falling back to Python." >&2
+        else
+            log_warn "KATANA_RUST_BIN must be an absolute executable file; falling back to Python." >&2
+        fi
+    fi
+    if ! katana_py_core_available; then
+        log_warn "Python check backend unavailable; using Bash checks." >&2
+        return 2
+    fi
+    local module="${command//-/_}"
+    rc=0
+    report=$(PYTHONPATH="$KATANA_ROOT" python3 -m "katana_core.$module" "$@" --json 2>>"$LOG_FILE") || rc=$?
+    if [ "$rc" -le 1 ]; then
+        if normalized=$(printf '%s' "$report" | python3 "$decoder" --command "$command" --status "$rc" ${scope[@]+"${scope[@]}"} 2>>"$LOG_FILE"); then
+            printf '%s\n' "$normalized"
+            return "$rc"
+        fi
+        if [ "$rc" -eq 1 ]; then
+            log_error "Python check failed with an invalid report. Check $LOG_FILE." >&2
+            return 3
+        fi
+    fi
+    log_warn "Python check unavailable or invalid; using Bash checks." >&2
+    return 2
+}
+
+function katana_moonraker_conf_valid() {
+    local conf="$1" rc=0
+    katana_check_report config-check --moonraker "$conf" >/dev/null || rc=$?
+    if [ "$rc" -le 1 ]; then
+        return "$rc"
+    fi
+    if [ "$rc" -eq 2 ]; then
+        grep -q "\[server\]" "$conf" 2>/dev/null
+        return $?
+    fi
+    # Distinguish an unusable validator from a confirmed invalid config. The
+    # Moonraker installer must not regenerate a file on a protocol failure.
+    return 2
 }
 
 function check_environment() {
-    if katana_py_core_available; then
-        check_environment_python
-    else
-        check_environment_bash
-    fi
+    check_environment_python
 }
 
 function check_environment_python() {
     draw_header "SYSTEM PREFLIGHT CHECK"
-    log_info "Preflight via Python core (katana_core.env_check)..."
+    log_info "Preflight via configured Rust core or Python fallback..."
 
     local report rc=0
-    report=$(PYTHONPATH="$KATANA_ROOT" python3 -m katana_core.env_check --json 2>>"$LOG_FILE") || rc=$?
+    report=$(katana_check_report env-check) || rc=$?
 
-    # rc: 0 = ready, 1 = fatal findings. Anything else / bad JSON => core broken,
-    # fall back to the battle-tested Bash path.
-    if [ "$rc" -gt 1 ] || ! printf '%s' "$report" | python3 -c "import json,sys; json.load(sys.stdin)" 2>/dev/null; then
-        log_warn "Python core unavailable or invalid output. Falling back to Bash checks."
+    if [ "$rc" -eq 2 ]; then
         check_environment_bash
         return $?
+    fi
+    if [ -z "$report" ]; then
+        log_error "PREFLIGHT CHECK FAILED: invalid backend report. Check $LOG_FILE."
+        return 1
     fi
 
     # Render verdicts in the existing log style (no UI change)
@@ -101,23 +164,36 @@ for c in json.load(sys.stdin)["checks"]:
         return 1
     fi
 
-    # Non-fatal missing dependencies -> Bash installs (Python only reports)
-    local missing
-    missing=$(printf '%s' "$report" | python3 -c '
+    # Non-fatal missing dependencies -> Bash installs (backends only report)
+    local missing_text package
+    local missing=()
+    missing_text=$(printf '%s' "$report" | python3 -c '
 import json, sys
-r = json.load(sys.stdin)
-print(" ".join(sum((c.get("missing", []) for c in r["checks"]), [])))') || missing=""
+for c in json.load(sys.stdin)["checks"]:
+    for package in c.get("missing", []):
+        print(package)') || return 1
+    while IFS= read -r package; do
+        [ -n "$package" ] && missing+=("$package")
+    done <<< "$missing_text"
 
-    if [ -n "$missing" ]; then
-        log_warn "Missing dependencies: $missing"
+    if [ "${#missing[@]}" -gt 0 ]; then
+        log_warn "Missing dependencies: ${missing[*]}"
         log_info "Attempting minimal install (requires sudo)..."
-        # shellcheck disable=SC2086
-        if sudo apt-get update && sudo apt-get install -y $missing; then
-            log_success "Dependencies installed."
+        if sudo -n true 2>/dev/null; then
+            if ! sudo -n apt-get update || ! sudo -n apt-get install -y "${missing[@]}"; then
+                log_error "Dependency installation failed. Check $LOG_FILE."
+                return 1
+            fi
+        elif katana_is_interactive; then
+            if ! sudo apt-get update || ! sudo apt-get install -y "${missing[@]}"; then
+                log_error "Dependency installation failed. Check $LOG_FILE."
+                return 1
+            fi
         else
-            log_error "Dependency installation failed. Check $LOG_FILE."
+            log_error "Missing dependencies and no passwordless sudo on an unattended run."
             return 1
         fi
+        log_success "Dependencies installed."
     fi
 
     echo ""

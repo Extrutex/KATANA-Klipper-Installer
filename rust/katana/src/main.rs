@@ -1,12 +1,14 @@
 //! KATANA Rust core. Wird Modul für Modul aus den Bash-Modulen herausgelöst
 //! (Plan: docs/RUST_CORE_MIGRATION.md). Exit-Codes: 0 ok · 1 Befund/Fehler · 2 falscher Aufruf.
 
+mod config_check;
 mod env_check;
 mod json;
+mod report;
 
 use std::process::ExitCode;
 
-const USAGE: &str = "usage: katana <command> [--json]\n\ncommands:\n  env-check   host preflight check (reports only, installs nothing)\n  version     print the version\n";
+const USAGE: &str = "usage: katana <command> [--json]\n\ncommands:\n  env-check   host preflight check (reports only, installs nothing)\n  config-check --printer PATH | --moonraker PATH [--json]\n              validate explicit config files (read-only)\n  version     print the version\n";
 
 fn main() -> ExitCode {
     let args: Vec<String> = std::env::args().skip(1).collect();
@@ -22,6 +24,22 @@ fn main() -> ExitCode {
                     println!("{}", report.to_json().render());
                 } else {
                     print!("{}", report.render_text());
+                }
+                if report.ready() {
+                    ExitCode::SUCCESS
+                } else {
+                    ExitCode::from(1)
+                }
+            }
+            Err(msg) => usage_error(&msg),
+        },
+        Some("config-check") => match config_check::Options::parse(&args[1..]) {
+            Ok(options) => {
+                let report = config_check::run(&options);
+                if options.json {
+                    println!("{}", report.to_json().render());
+                } else {
+                    print!("{}", report.render_text_with_summary("VALID"));
                 }
                 if report.ready() {
                     ExitCode::SUCCESS

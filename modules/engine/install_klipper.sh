@@ -294,11 +294,24 @@ function do_install_moonraker() {
     mkdir -p "$data_dir/config" "$data_dir/logs" "$data_dir/comms" "$data_dir/gcodes" "$data_dir/systemd"
 
     # 5. Instance Config (moonraker.conf) — regenerate if broken
-    # Validation via Python core (katana_core.config_check), grep fallback.
-    local moonraker_conf="$data_dir/config/moonraker.conf"
-    if [ -f "$moonraker_conf" ] && ! katana_moonraker_conf_valid "$moonraker_conf"; then
-        log_warn "Existing moonraker.conf is broken. Regenerating..."
-        mv "$moonraker_conf" "${moonraker_conf}.broken.$(date +%s)"
+    # Read-only Rust/Python validation, with basic Bash fallback when unavailable.
+    local moonraker_conf="$data_dir/config/moonraker.conf" conf_rc=0
+    if [ -f "$moonraker_conf" ]; then
+        katana_moonraker_conf_valid "$moonraker_conf" || conf_rc=$?
+        case "$conf_rc" in
+            0) ;;
+            1)
+                log_warn "Existing moonraker.conf is broken. Regenerating..."
+                if ! mv "$moonraker_conf" "${moonraker_conf}.broken.$(date +%s)"; then
+                    log_error "Could not preserve the broken Moonraker config. Aborting."
+                    return 1
+                fi
+                ;;
+            *)
+                log_error "Could not validate moonraker.conf. Leaving it unchanged."
+                return 1
+                ;;
+        esac
     fi
     if [ ! -f "$moonraker_conf" ]; then
         cat > "$moonraker_conf" <<EOF

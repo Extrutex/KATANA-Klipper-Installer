@@ -162,6 +162,17 @@ class TestPrinterCfg:
         inc = _by_name(findings, "include")[0]
         assert inc["ok"] is False and inc["fatal"] is False
 
+    @pytest.mark.parametrize("pattern,count", [("[ab]", 2), ("[!b]", 1), ("[c]", 0)])
+    def test_include_character_classes_preserve_the_full_section(self, tmp_path, pattern, count):
+        (tmp_path / "a.cfg").write_text("")
+        (tmp_path / "b.cfg").write_text("")
+        cfg = f"[include {pattern}.cfg]\n" + VALID_PRINTER
+        findings = config_check.check_printer_cfg(_write(tmp_path, "printer.cfg", cfg))
+        include = _by_name(findings, "include")[0]
+        assert include["ok"] == (count > 0) and not include["fatal"]
+        if count:
+            assert include["detail"].endswith(f"-> {count} file(s)")
+
     def test_duplicate_section_fatal(self, tmp_path):
         findings = config_check.check_printer_cfg(_write(
             tmp_path, "p.cfg", "[mcu]\nserial: /dev/x\n[mcu]\nserial: /dev/y\n"))

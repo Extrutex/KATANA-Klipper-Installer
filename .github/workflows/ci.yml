@@ -7,6 +7,10 @@ on:
   push:
     branches: [main]
   pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
 
 jobs:
   tests:
@@ -116,4 +120,109 @@ jobs:
           components: clippy, rustfmt
       - run: cargo fmt --all -- --check
       - run: cargo clippy --all-targets -- -D warnings
-      - run: cargo test
+      - run: cargo test --locked
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+      - name: Install config parity test runner
+        run: python -m pip install pytest
+      - run: cargo build --locked
+      - name: Config validator parity (Rust CLI against Python contract)
+        run: KATANA_RUST_BIN="$PWD/target/debug/katana" python -m pytest -q ../tests/test_rust_config_check.py ../tests/test_check_bridge.py
+
+  rust-arm:
+    name: static ARM (${{ matrix.target }})
+    needs: [rust-core, tests, headless-install, headless-install-container, interaction-sweep, shellcheck]
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - target: aarch64-unknown-linux-musl
+            qemu: qemu-aarch64
+          - target: armv7-unknown-linux-musleabihf
+            qemu: qemu-arm
+    env:
+      RUST_TARGET: ${{ matrix.target }}
+      QEMU_RUNNER: ${{ matrix.qemu }}
+    defaults:
+      run:
+        shell: bash
+        working-directory: rust
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@master
+        with:
+          toolchain: "1.99.1"
+          targets: ${{ matrix.target }}
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+      - name: Install emulator and test runner
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y --no-install-recommends qemu-user
+          python3 -m pip install pytest
+      - name: Build static release binary with the bundled LLVM linker
+        run: cargo build --release --locked --target "$RUST_TARGET"
+      - name: Verify architecture and absence of dynamic dependencies
+        run: python3 ../scripts/verify_rust_binary.py --target "$RUST_TARGET" "target/$RUST_TARGET/release/katana"
+      - name: Run Rust unit tests under QEMU
+        run: cargo test --locked --target "$RUST_TARGET" --config "target.$RUST_TARGET.runner=\"$QEMU_RUNNER\""
+      - name: Run CLI and bridge contracts on the ARM release binary
+        env:
+          KATANA_TEST_TARGET_BINARY: ${{ github.workspace }}/rust/target/${{ matrix.target }}/release/katana
+        run: |
+          cat > "$RUNNER_TEMP/katana-arm-runner" <<'SH'
+          #!/bin/sh
+          exec "$QEMU_RUNNER" "$KATANA_TEST_TARGET_BINARY" "$@"
+          SH
+          chmod 755 "$RUNNER_TEMP/katana-arm-runner"
+          KATANA_RUST_BIN="$RUNNER_TEMP/katana-arm-runner" python3 -m pytest -q ../tests/test_rust_config_check.py ../tests/test_check_bridge.py
+      - name: Package verified binary and offline-rebuildable source
+        working-directory: .
+        run: |
+          artifact_name="katana-$RUST_TARGET"
+          stage_parent="$(mktemp -d "$RUNNER_TEMP/katana-package.XXXXXX")"
+          stage="$stage_parent/$artifact_name"
+          output="$GITHUB_WORKSPACE/rust/target/dist"
+          mkdir -p "$stage/source/rust/katana" "$stage/source/.cargo" "$output"
+          install -m 755 "rust/target/$RUST_TARGET/release/katana" "$stage/katana"
+          python3 scripts/verify_rust_binary.py --target "$RUST_TARGET" "$stage/katana" > "$stage/BINARY.json"
+          cp LICENSE.txt "$stage/LICENSE.txt"
+          cp docs/RUST_BINARIES.md "$stage/README.md"
+          cp rust/Cargo.toml rust/Cargo.lock "$stage/source/rust/"
+          cp -R rust/katana/. "$stage/source/rust/katana/"
+          cp .cargo/config.toml "$stage/source/.cargo/config.toml"
+          cp LICENSE.txt "$stage/source/LICENSE.txt"
+          (
+            cd "$stage/source"
+            cargo vendor --offline --locked --manifest-path "$GITHUB_WORKSPACE/rust/Cargo.toml" vendor > "$stage_parent/vendor-source.toml"
+            cat "$stage_parent/vendor-source.toml" >> .cargo/config.toml
+            CARGO_TARGET_DIR="$RUNNER_TEMP/katana-source-build-$RUST_TARGET" cargo build --offline --locked --release --manifest-path rust/Cargo.toml --target "$RUST_TARGET"
+          )
+          {
+            printf 'source_commit=%s\ntarget=%s\n' "$GITHUB_SHA" "$RUST_TARGET"
+            if [ -z "$(git status --porcelain)" ]; then
+              printf 'source_tree=clean\n'
+            else
+              printf 'source_tree=modified\n'
+            fi
+            rustc --version
+            cargo --version
+          } > "$stage/BUILDINFO.txt"
+          COPYFILE_DISABLE=1 tar -C "$stage_parent" -czf "$output/$artifact_name.tar.gz" "$artifact_name"
+          (
+            cd "$output"
+            sha256sum "$artifact_name.tar.gz" > "$artifact_name.tar.gz.sha256"
+          )
+      - uses: actions/upload-artifact@v7
+        with:
+          name: katana-${{ matrix.target }}
+          path: |
+            rust/target/dist/katana-${{ matrix.target }}.tar.gz
+            rust/target/dist/katana-${{ matrix.target }}.tar.gz.sha256
+          if-no-files-found: error
+          retention-days: 14
+          compression-level: 0

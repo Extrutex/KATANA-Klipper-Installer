@@ -162,6 +162,51 @@ Installing a web UI from an internal mirror: set `KATANA_<UI>_URL`
 refused (a checksum from the same mirror proves nothing), and a mirror cannot
 install an interface that has no released version in `configs/ui_versions.conf`.
 
+## Rust core (migration in progress)
+
+The Rust CLI currently exposes the read-only `env-check` and `config-check`
+commands. Set `KATANA_RUST_BIN` to an absolute executable path to use Rust
+for the Bash preflight, config validator menu and Moonraker config check.
+Install, update and firmware operations have not moved to Rust yet.
+
+```bash
+cargo build --manifest-path rust/Cargo.toml --locked
+export KATANA_RUST_BIN="$PWD/rust/target/debug/katana"
+rust/target/debug/katana config-check --printer /path/to/printer.cfg --moonraker /path/to/moonraker.conf --json
+```
+
+`config-check` requires at least one explicit path. It returns `0` for no fatal
+findings, `1` for fatal findings/read errors, and `2` for invalid arguments.
+JSON has the same `ready`, `fatal_checks` and `checks` structure as the Python
+validator. Without `--json`, the last line is `VALID` or `FATAL: …`.
+
+This is a structural check, not a Klipper configuration load or an authentication
+audit. Include targets are checked for existence, not parsed recursively;
+sections supplied only by an include still appear missing in the root file.
+Duplicate sections/options are errors. An unmatched wildcard include is a warning.
+Motion limits must be finite and positive. No files are modified and no printer
+commands, package installs or network requests are made by `config-check`.
+The pure Rust `glob` library is linked into the binary for wildcard matching;
+it adds no installed runtime dependency. See the [migration plan](docs/RUST_CORE_MIGRATION.md).
+
+The transitional Bash bridge still needs Python 3 to validate and render JSON.
+It checks report structure, the requested config scope, readiness and exit
+status before acting. Rust is never
+searched for on `PATH`. Leaving the variable unset keeps Python as the default.
+An unusable configured binary, an execution error, or an invalid success report
+falls back to Python with a warning; if no reporting backend is usable, the
+existing basic Bash checks apply. A valid fatal report stops the
+operation. Exit `1` with an invalid report also stops it, and does not authorize
+regenerating an existing Moonraker config. Missing dependencies are installed
+through Bash with passwordless `sudo -n`, or a password prompt only in an
+interactive session.
+
+Static Linux ARM binaries are built for `aarch64-unknown-linux-musl` and
+`armv7-unknown-linux-musleabihf`. The ARM CI matrix includes QEMU contract tests,
+ELF/static-linkage checks and checksummed archives with offline-rebuildable source.
+See [ARM binaries and build instructions](docs/RUST_BINARIES.md) for target
+selection, artifact verification and remaining Pi acceptance.
+
 ## Supported setups
 
 - **OS:** Debian-based systems — Raspberry Pi OS Lite (Bookworm/Bullseye),
@@ -217,6 +262,7 @@ install an interface that has no released version in `configs/ui_versions.conf`.
 | Engine switch Klipper ↔ Kalico ↔ RatOS | Stub-tested (`tests/test_engine_and_probes.sh`); not accepted on a real host. |
 | NEXUS A.Z.M. install/remove | Behaviour tests on sample `printer.cfg` files (`tests/test_nexus_azm.sh`). |
 | Update API / update service | Contract tests with local git and release fixtures; systemd and polkit are fakes. |
+| Rust `env-check` / `config-check` | Rust unit tests, Python CLI/bridge contracts, negative ELF artifact tests. ARM CI adds QEMU execution; local ARM cross-builds/static verification pass. Real host acceptance pending. |
 | Linux host MCU, diagnostics | Load and syntax checks only. |
 
 Run the suites as a normal user. External commands are stubbed and
@@ -238,7 +284,18 @@ bash tests/test_nexus_azm.sh
 find . -name '*.sh' -not -path './.git/*' -print0 | xargs -0 shellcheck -S error
 ```
 
-The same set runs in CI (`.github/workflows/ci.yml`).
+The same set runs in CI (`.github/workflows/ci.yml`). The Rust job additionally runs:
+
+```bash
+cargo fmt --manifest-path rust/Cargo.toml --all -- --check
+cargo clippy --manifest-path rust/Cargo.toml --all-targets --locked -- -D warnings
+cargo test --manifest-path rust/Cargo.toml --locked
+cargo build --manifest-path rust/Cargo.toml --locked
+KATANA_RUST_BIN="$PWD/rust/target/debug/katana" python3 -m pytest -q tests/test_rust_config_check.py tests/test_check_bridge.py
+```
+
+The Rust CLI contract tests skip in a Python-only run unless `KATANA_RUST_BIN`
+is set. CI builds the binary and requires those cases to run.
 
 ## Troubleshooting
 

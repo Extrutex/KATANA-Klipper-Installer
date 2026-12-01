@@ -732,18 +732,17 @@ eval "_orig_render_insert2() $(declare -f _nexus_render_insert | sed 1d)"
 _nexus_render_insert() {
     _orig_render_insert2 "$@" || return 1
     : > "$HOME/rendering"
-    sleep 2
+    # Signal the installer shell directly from its foreground child. Unlike
+    # pkill -P, this requires no process-list access and no guessed process tree.
+    # Bash runs the installed TERM trap after the child returns.
+    sh -c 'kill -TERM "$PPID"' || return 1
+    : > "$HOME/continued-after-term"
 }
-( printf 'y\n\n' | do_install_nexus > "$HOME/out.log" 2>&1 ) &
-bg_pid=$!
-for _ in 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15 16 17 18 19 20; do
-    [ -e "$HOME/rendering" ] && break
-    sleep 0.25
-done
-# The pipeline's do_install_nexus runs in a child of the backgrounded subshell.
-pkill -TERM -P "$bg_pid" 2>/dev/null
-wait "$bg_pid" 2>/dev/null
+term_rc=0
+( printf 'y\n\n' | do_install_nexus > "$HOME/out.log" 2>&1 ) || term_rc=$?
 eval "_nexus_render_insert() $(declare -f _orig_render_insert2 | sed 1d)"
+check "TERM during rewrite: exits with signal status" '[ "$term_rc" -eq 143 ]'
+check "TERM during rewrite: renderer did not continue" '[ ! -e "$HOME/continued-after-term" ]'
 check "TERM during rewrite: reached the rewrite" '[ -e "$HOME/rendering" ]'
 check "TERM during rewrite: printer.cfg unchanged" 'cmp -s "$ROOT/orig_k2" "$PCFG"'
 check "TERM during rewrite: staging files and lock removed" 'no_leftovers'

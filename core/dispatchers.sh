@@ -536,27 +536,11 @@ function run_repair_menu() {
     done
 }
 
-# STRANGLER PHASE 2: config validation via Python core (katana_core.config_check)
+# Config validation via explicit Rust backend, Python fallback, then basic Bash checks.
 function run_config_validator() {
     draw_header "CONFIG VALIDATOR"
     local pcfg="$HOME/printer_data/config/printer.cfg"
     local mconf="$HOME/printer_data/config/moonraker.conf"
-
-    if ! katana_py_core_available; then
-        log_warn "Python core not available — basic checks only."
-        if [ -f "$pcfg" ] && grep -q "\[printer\]" "$pcfg"; then
-            log_success "printer.cfg: [printer] section found"
-        else
-            log_error "printer.cfg: missing or no [printer] section"
-        fi
-        if [ -f "$mconf" ] && grep -q "\[server\]" "$mconf"; then
-            log_success "moonraker.conf: [server] section found"
-        else
-            log_error "moonraker.conf: missing or no [server] section"
-        fi
-        katana_pause "  Press Enter..."
-        return
-    fi
 
     local args=()
     [ -f "$pcfg" ] && args+=(--printer "$pcfg")
@@ -568,10 +552,28 @@ function run_config_validator() {
     fi
 
     local report rc=0
-    report=$(PYTHONPATH="$KATANA_ROOT" python3 -m katana_core.config_check \
-        "${args[@]}" --json 2>>"$LOG_FILE") || rc=$?
+    report=$(katana_check_report config-check "${args[@]}") || rc=$?
 
-    if [ "$rc" -gt 1 ] || [ -z "$report" ]; then
+    if [ "$rc" -eq 2 ]; then
+        rc=0
+        log_warn "Check core not available — basic checks only."
+        if [ -f "$pcfg" ] && grep -q "\[printer\]" "$pcfg"; then
+            log_success "printer.cfg: [printer] section found"
+        else
+            log_error "printer.cfg: missing or no [printer] section"
+            rc=1
+        fi
+        if [ -f "$mconf" ] && grep -q "\[server\]" "$mconf"; then
+            log_success "moonraker.conf: [server] section found"
+        else
+            log_error "moonraker.conf: missing or no [server] section"
+            rc=1
+        fi
+        katana_pause "  Press Enter..."
+        return "$rc"
+    fi
+
+    if [ -z "$report" ]; then
         log_error "Validator failed to run. Check $LOG_FILE."
         katana_pause "  Press Enter..."
         return 1
@@ -598,6 +600,7 @@ for c in json.load(sys.stdin)["checks"]:
         log_error "Fatal config problems found. Fix them before starting Klipper."
     fi
     katana_pause "  Press Enter..."
+    return "$rc"
 }
 
 function run_emergency_menu() {
