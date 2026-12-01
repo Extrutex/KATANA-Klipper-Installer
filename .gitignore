@@ -23,3 +23,6 @@ __pycache__/
 .gemini/
 deploy_update.sh
 verify_install.sh
+
+# Rust build outputs
+rust/target/

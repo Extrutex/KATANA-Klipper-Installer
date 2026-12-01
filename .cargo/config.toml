@@ -1,0 +1,10 @@
+# Explicit Linux ARM targets only. Native developer builds keep their defaults.
+# Rust ships the musl objects and LLVM linker; no host C cross-compiler is needed
+# while all dependencies remain pure Rust.
+[target.aarch64-unknown-linux-musl]
+linker = "rust-lld"
+rustflags = ["-C", "link-self-contained=yes", "-C", "target-feature=+crt-static"]
+
+[target.armv7-unknown-linux-musleabihf]
+linker = "rust-lld"
+rustflags = ["-C", "link-self-contained=yes", "-C", "target-feature=+crt-static"]

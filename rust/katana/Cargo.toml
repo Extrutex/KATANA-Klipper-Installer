@@ -1,0 +1,11 @@
+[package]
+name = "katana"
+version = "0.1.0"
+description = "KATANA Rust core: Klipper host installer, migrated module by module from Bash"
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+
+# Pure Rust dependencies only; no target runtime dependencies.
+[dependencies]
+glob = "0.3.4"
