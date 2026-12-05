@@ -1,104 +1,48 @@
 <div align="center">
-<img width="1065" height="967" alt="KATANAOS" src="https://github.com/user-attachments/assets/b0349cc9-87d3-4dc7-b240-b1a6e9dfb27d" />
+<img width="480" alt="KATANAOS" src="https://github.com/user-attachments/assets/b0349cc9-87d3-4dc7-b240-b1a6e9dfb27d" />
 
-  <h1>KATANAOS v2.6 — Klipper installation and management CLI</h1>
+  <h1>KATANA</h1>
+  <p><strong>Installer and maintenance tool for Klipper printer hosts</strong></p>
 
   <a href="https://www.gnu.org/licenses/gpl-3.0">
-    <img src="https://img.shields.io/badge/License-GPLv3-blueviolet.svg" alt="License">
+    <img src="https://img.shields.io/badge/License-GPLv3-blueviolet.svg" alt="License: GPLv3">
   </a>
-  <img src="https://img.shields.io/badge/Platform-Debian%20%7C%20Raspberry%20Pi%20OS-ff00bf.svg" alt="Platform">
-  <img src="https://img.shields.io/badge/Language-Bash%20%2B%20Python-00ffff.svg" alt="Language">
+  <img src="https://img.shields.io/badge/Platform-Debian%20%7C%20Raspberry%20Pi%20OS-ff00bf.svg" alt="Platform: Debian, Raspberry Pi OS">
+  <img src="https://img.shields.io/badge/Language-Bash%20%C2%B7%20Python%20%C2%B7%20Rust-00ffff.svg" alt="Language: Bash, Python, Rust">
+
+  <p>Maintained by Sebastian Windt · 3D-Windt (<a href="https://3d-windt.de">https://3d-windt.de</a>)</p>
 </div>
 
 <hr/>
 
-KATANAOS installs and maintains a Klipper printer host from one terminal tool:
-Klipper, Moonraker, a web interface behind nginx, MCU firmware (including
-Katapult and CAN), extras, updates and diagnostics. It runs as an interactive
-menu or fully unattended for provisioning several machines.
+KATANA (entry point `katanaos.sh`, version v2.6) sets up and maintains a
+Klipper printer host from one terminal tool: Klipper, Moonraker, a web
+interface behind nginx, MCU firmware including Katapult and CAN bus, optional
+extensions, updates and diagnostics. It runs as an interactive menu, or
+unattended with documented exit codes for provisioning several machines from
+a script.
+
+It is written for people who build and run Klipper machines and want an
+install path they can audit: pinned and checksummed downloads, rollback on
+failure, no destructive step without explicit consent, and an honest record of
+what has and has not been verified.
 
 ## Contents
 
-- [What it does](#what-it-does)
 - [Quick start](#quick-start)
-- [Unattended install](#unattended-install)
-- [Supported setups](#supported-setups)
+- [What it installs](#what-it-installs)
+- [Unattended installation](#unattended-installation)
 - [Safety model](#safety-model)
-- [Testing status](#testing-status)
+- [Architecture](#architecture)
+- [Rust migration status](#rust-migration-status)
+- [Update API and update service](#update-api-and-update-service)
+- [Supported setups](#supported-setups)
+- [Tests and CI](#tests-and-ci)
+- [Verification status](#verification-status)
 - [Troubleshooting](#troubleshooting)
+- [Security](#security)
 - [Contributing](#contributing)
 - [License](#license)
-
-## What it does
-
-Main menu:
-
-```
-[1]  QUICK START     Full install wizard
-[2]  FORGE           Build & flash firmware
-[3]  EXTRAS          Install extensions
-[4]  UPDATE          Update all components
-[5]  DIAGNOSE        Service / logs / repair
-[6]  SETTINGS        Profile / theme / network
-[X]  Exit
-```
-
-**Quick start** — installs Klipper, Moonraker, one web interface and the nginx
-site, systemd services and PolicyKit rules in one pass, each step checked
-before the next one starts.
-
-**Web interfaces** — Mainsail, Fluidd or HORIZON. Every interface is installed
-at a fixed version and verified against a SHA-256 before it is extracted
-(`configs/ui_versions.conf`, the only place versions and checksums are kept).
-A missing version or checksum aborts the installation. HORIZON has no
-published release yet, so selecting it stops with that reason before anything
-is downloaded. On a fresh Debian / Raspberry Pi OS host the unmodified nginx
-`default` site is disabled so the first interface gets port 80; a modified
-`default` is only disabled after an explicit confirmation. If nginx rejects the
-new configuration, KATANA restores the previous nginx state.
-
-**FORGE (MCU firmware)**
-
-```
-[1]  Katapult (Bootloader)      (STEP 1: flash bootloader)
-[2]  Build Klipper Firmware     (STEP 2: build & flash firmware)
-[3]  Saved Boards Manager       (saved configs)
-[4]  Linux Host MCU             (Raspberry Pi as MCU)
-[5]  CAN Bus Setup              (network & interface)
-[6]  MCU Scanner                (show all CAN/USB devices)
-[C]  Clear Workflow State       (reset)
-```
-
-Three-phase build & flash (preparation, configure & build, flash & verify),
-saved board configurations for later rebuilds, an MCU scanner that prints the
-`canbus_uuid` / `serial` lines for `printer.cfg`, and a post-flash check that
-looks for the MCU again. Boards come from the HATCH registry
-(`~/.config/katana/registry/`); KATANA keeps no board list of its own.
-
-**Extras** (install and remove):
-
-| Category | Tools |
-|---|---|
-| Web UI | Mainsail, Fluidd, HORIZON |
-| Vision | Crowsnest, KlipperScreen |
-| Probes | Smart Probe, Cartographer, Beacon, BTT Eddy, Bed Distance Sensor |
-| Multi-material / toolchanger | Happy Hare, StealthChanger, MADMAX |
-| Tuning / macros | KATANA Flow, NEXUS A.Z.M., ShakeTune, OctoPrint |
-| System | Log2Ram, backup, restore |
-| Security | firewall, SSH, PolicyKit |
-
-**Settings** — install profile (`minimal`, `standard`), engine switch between
-Klipper, Kalico and RatOS (the existing checkout is kept, nothing is deleted;
-every MCU then needs firmware built from the new engine — KATANA says so and
-never flashes on its own), instance manager, uninstaller.
-
-**Update API** — `./katanaos.sh update-api contract|status|refresh|upgrade|rollback [-- NAME]`
-speaks the `fluxraker-update/1` contract for Klipper/Kalico, FLUXRAKER, HORIZON
-and KATANA itself; `upgrade` records the previous state and `rollback -- NAME`
-restores it. `./katanaos.sh update-service install --yes` installs a
-`katana-update@.service` unit and a narrow polkit rule so FLUXRAKER can start
-update runs. Details: [`docs/UPDATE_API.md`](docs/UPDATE_API.md),
-[`docs/UPDATE_SERVICE.md`](docs/UPDATE_SERVICE.md).
 
 ## Quick start
 
@@ -114,20 +58,70 @@ cd KATANA-Klipper-Installer
 ./katanaos.sh
 ```
 
-Start it again later with `cd ~/KATANA-Klipper-Installer && ./katanaos.sh`.
-`./katanaos.sh --help` lists all commands.
+`./katanaos.sh --help` lists all commands, `./katanaos.sh --version` prints the
+version. The log is written to `katana.log` in the repository directory.
 
 Recommended order for a new machine:
 
-1. `[1] QUICK START` — Klipper, Moonraker, web interface
-2. `[2] FORGE → [4] Linux Host MCU` — if the Raspberry Pi itself is an MCU
-3. `[2] FORGE → [1] Katapult` — bootloader on the board
-4. `[2] FORGE → [2] Build Klipper Firmware` — build, flash, copy the MCU line
-   shown by the scanner into `printer.cfg`
+1. `[1] QUICK START` – Klipper, Moonraker, web interface
+2. `[2] FORGE → [4] Linux Host MCU` – only if the host itself acts as an MCU
+3. `[2] FORGE → [1] Katapult` – bootloader on the board
+4. `[2] FORGE → [2] Build Klipper Firmware` – build, flash, then copy the MCU
+   line shown by the scanner into `printer.cfg`
 
-Later firmware updates: `[2] FORGE → [3] Saved Boards Manager`.
+Later firmware rebuilds: `[2] FORGE → [3] Saved Boards Manager`.
 
-## Unattended install
+## What it installs
+
+Main menu:
+
+```
+[1]  QUICK START     Full install wizard
+[2]  FORGE           Build & flash firmware
+[3]  EXTRAS          Install extensions
+[4]  UPDATE          Update all components
+[5]  DIAGNOSE        Service / logs / repair
+[6]  SETTINGS        Profile / theme / network
+[X]  Exit
+```
+
+**Quick start.** Klipper, Moonraker, one web interface with its nginx site,
+systemd services and PolicyKit rules in one pass. Each step is checked before
+the next one starts.
+
+**Web interfaces.** Mainsail, Fluidd or HORIZON, each at a pinned version
+verified against a SHA-256 before extraction. Versions and checksums are kept
+in one place, [`configs/ui_versions.conf`](configs/ui_versions.conf); a missing
+version or checksum aborts the installation. HORIZON has no published release
+yet, so selecting it stops with that reason before anything is downloaded.
+
+**FORGE (MCU firmware).** Katapult bootloader, a three-phase Klipper firmware
+build and flash (prepare, configure and build, flash and verify), saved board
+configurations for later rebuilds, Linux host MCU, CAN interface setup, and an
+MCU scanner that prints the `canbus_uuid` / `serial` lines for `printer.cfg`.
+After flashing, KATANA looks for the MCU again. Board definitions come from the
+HATCH registry (`~/.config/katana/registry/`); KATANA keeps no board list of its
+own.
+
+**Extras** (install and remove):
+
+| Category | Components |
+|---|---|
+| Web UI | Mainsail, Fluidd, HORIZON |
+| Vision | Crowsnest, KlipperScreen |
+| Probes | Smart Probe, Cartographer, Beacon, BTT Eddy, Bed Distance Sensor |
+| Multi-material / toolchanger | Happy Hare, StealthChanger, MADMAX |
+| Tuning / macros | KATANA Flow, NEXUS A.Z.M., ShakeTune, OctoPrint |
+| System | Log2Ram, backup, restore |
+| Security | firewall, SSH, PolicyKit |
+
+**Settings.** Install profile (`minimal`, `standard`), instance manager for
+additional `printer_data` instances, uninstaller, and an engine switch between
+Klipper, Kalico and RatOS. The engine switch keeps the existing checkout; every
+MCU then needs firmware built from the new engine. KATANA states this and never
+flashes on its own.
+
+## Unattended installation
 
 ```bash
 ./katanaos.sh install --profile standard --dry-run            # print the plan, change nothing
@@ -139,137 +133,209 @@ Later firmware updates: `[2] FORGE → [3] Saved Boards Manager`.
 |---|---|---|
 | `--profile` | `minimal` (Klipper + Moonraker) · `standard` (+ web UI) | `standard` |
 | `--ui` | `mainsail` · `fluidd` · `horizon` · `none` | `mainsail` |
-| `--yes`, `-y` | required for an actual install | — |
-| `--dry-run` | print the plan, change nothing; checks the web UI source offline | — |
+| `--yes`, `-y` | required for an actual installation | – |
+| `--dry-run` | print the plan, change nothing | – |
 
-Exit codes: `0` success · `1` a step failed (named on stderr) · `2` invalid
-invocation (unknown flag, missing value, removed profile `power`) · `3`
-`--yes` missing. An unknown flag aborts instead of being ignored.
+| Exit code | Meaning |
+|---|---|
+| `0` | success |
+| `1` | a step failed (named on stderr); with `--dry-run`: a step is `BLOCKED` |
+| `2` | invalid invocation: unknown flag, missing value, removed profile `power` |
+| `3` | `--yes` missing |
 
-`--dry-run` also runs the offline part of the web UI source check (pinned
+An unknown flag aborts instead of being ignored.
+
+`--dry-run` also performs the offline part of the web UI source check (pinned
 version, checksum, mirror variables). A step that is certain to fail is shown
-as `BLOCKED: <reason>` — for example `3. horizon   BLOCKED: no pinned release` —
-and the dry run exits with `1`. A real run performs the same check before it
-installs anything, so it never stops halfway for a reason known up front.
+as `BLOCKED: <reason>`, for example `horizon   BLOCKED: no pinned release`. A
+real run performs the same check before it installs anything, so it does not
+stop halfway for a reason that was known up front.
 
-Unattended runs never ask: plain questions take their documented default,
-menus end, and destructive steps are refused unless
+Unattended runs never wait for input: plain questions take their documented
+default, menus end, and destructive steps are refused unless
 `KATANA_ALLOW_DESTRUCTIVE` names their class (see [Safety model](#safety-model)).
 
-Installing a web UI from an internal mirror: set `KATANA_<UI>_URL`
-(`https://` or `file://`) **and** `KATANA_<UI>_SHA256`, e.g.
-`KATANA_MAINSAIL_URL` / `KATANA_MAINSAIL_SHA256`. A URL without its checksum is
-refused (a checksum from the same mirror proves nothing), and a mirror cannot
-install an interface that has no released version in `configs/ui_versions.conf`.
+**Internal mirror.** Set `KATANA_<UI>_URL` (`https://` or `file://`) **and**
+`KATANA_<UI>_SHA256`, for example `KATANA_MAINSAIL_URL` and
+`KATANA_MAINSAIL_SHA256`. A URL without its checksum is refused, because a
+checksum served by the same mirror proves nothing. A mirror cannot install an
+interface that has no pinned version in `configs/ui_versions.conf`.
 
-## Rust core (migration in progress)
+## Safety model
 
-The Rust CLI currently exposes the read-only `env-check` and `config-check`
-commands. Set `KATANA_RUST_BIN` to an absolute executable path to use Rust
-for the Bash preflight, config validator menu and Moonraker config check.
-Install, update and firmware operations have not moved to Rust yet.
+**Pinned, checksummed downloads.** Web UI archives are checked against the
+SHA-256 pinned in `configs/ui_versions.conf` (or, for HORIZON's scheme, the
+`<asset>.sha256` of the same pinned release). Before extraction the archive is
+tested (CRC) and its entries are checked: no absolute paths, no `..`, no
+symbolic links. Network downloads check their exit status; a failed download is
+never reported as success.
+
+**Rollback.** If nginx rejects a new site configuration, KATANA restores the
+previous nginx state. The Rust web UI installer (see
+[Rust migration status](#rust-migration-status)) additionally keeps the previous
+bundle and site until a loopback request to the new site returns the expected
+`index.html` and a per-activation nonce, and rolls back otherwise. `update-api
+upgrade` records the previous state of each component; `rollback -- NAME`
+restores it, and a failed follow-up step (pip, build) triggers an automatic
+rollback.
+
+**Consent for destructive steps.** Flashing, deleting, overwriting
+`printer.cfg`, engine switches, uninstalling, restoring backups and changes to
+auto-restart drop-ins all pass through one confirmation gate
+(`katana_confirm_destructive` in [`core/interaction.sh`](core/interaction.sh)).
+`--yes` is consent to the requested installation only. Unattended, each class
+must be named explicitly:
+
+```bash
+KATANA_ALLOW_DESTRUCTIVE=flash,uninstall ./katanaos.sh ...
+```
+
+| Class | Covers |
+|---|---|
+| `flash` | firmware build and flash, Katapult, DFU and CAN flashing, stopping Klipper for a flash |
+| `delete` | a saved board, a printer instance |
+| `overwrite` | replacing existing files with generated content (`printer.cfg`, CAN UUID, `can0` interface, engine switch directories, an existing web UI bundle or site) |
+| `uninstall` | every removal path |
+| `reinstall` | installing over an existing checkout of an extension |
+| `restore` | restoring a backup or snapshot over live data |
+| `repair` | the Dr. KATANA auto-healer |
+| `reset` | writing or removing auto-restart drop-ins under `/etc/systemd` |
+
+There is no value meaning "all". Tokens are matched exactly, so `flashing` does
+not authorise `flash`.
+
+**`printer.cfg` is protected.** The config wizard writes a timestamped backup
+before replacing a file and stops if the backup fails. NEXUS edits keep the
+`SAVE_CONFIG` block intact and require the owning Klipper instance to be
+stopped.
+
+**Only its own files are removed.** HORIZON is only replaced or removed when
+the directory is a managed bundle. Foreign systemd units or polkit rules with
+the same name are never overwritten. On a fresh Debian host the unmodified
+nginx `default` site is disabled so the first interface gets port 80; a
+modified `default` site is only disabled after explicit confirmation.
+
+## Architecture
+
+| Path | Role |
+|---|---|
+| [`katanaos.sh`](katanaos.sh) | Entry point: argument parsing, module loader, interactive menu, unattended flow |
+| [`core/`](core) | Logging, prompts and consent gate, UI renderer, environment check bridge, unattended planner, service and engine management |
+| [`modules/`](modules) | Feature modules: Klipper install, web UI, firmware and CAN, extras, system (backup, instances, update API, uninstaller), security, diagnostics |
+| [`katana_core/`](katana_core) | Python standard-library modules: environment check, config validator, flash registry metadata, bridge report validation |
+| [`rust/`](rust) | Rust binary `katana`, the target of the ongoing migration |
+| [`configs/`](configs) | Pinned UI versions, templates for services, polkit rules and macros |
+| [`tests/`](tests) | Bash behaviour suites and pytest suites (see [Tests and CI](#tests-and-ci)) |
+
+Board and firmware data come from HATCH. KATANA looks for `hatch/hatch.sh`,
+then `$KATANA_HATCH_REPO_DIR/hatch.sh`, then
+`~/.local/share/katana/hatch/hatch.sh`. Without HATCH, firmware and board
+functions are unavailable and say so.
+
+Python and Rust modules are command-line programs that return JSON; the Bash
+side calls them and validates the result. There is no shared state.
+
+## Rust migration status
+
+KATANA is moving from Bash to a single static Rust binary, one module at a
+time. `katanaos.sh` stays the entry point; a Bash module is removed only once
+the Rust replacement covers its tested behaviour. The plan and its exit
+criteria are in [`docs/RUST_CORE_MIGRATION.md`](docs/RUST_CORE_MIGRATION.md).
+
+The Rust binary is **opt-in**. It is used only when `KATANA_RUST_BIN` names an
+absolute path to an executable; it is never searched for on `PATH`, downloaded
+or installed by KATANA. With the variable unset, the existing Python and Bash
+paths are used.
+
+| Module | Implementation today | Used by default | Automated tests (CI) | Real host / hardware |
+|---|---|---|---|---|
+| Environment check | Rust `env-check`, Python, Bash fallback | Python | Rust unit tests, CLI and bridge contracts, native and ARM under QEMU | pending |
+| Config check (`printer.cfg`, `moonraker.conf`) | Rust `config-check`, Python, Bash fallback | Python | as above, plus differential tests against the Python validator | pending |
+| Web UI install | Rust `install-ui`, Bash | Bash | Rust installer contracts native and under QEMU; Bash suite `test_web_ui.sh` | pending: live download, nginx/systemd activation, Raspberry Pi |
+| Web UI removal, Moonraker registration | Bash | Bash | `test_web_ui.sh` | pending |
+| Klipper + Moonraker install, unattended flow | Bash | Bash | headless install with stubs; container run with real nginx | pending |
+| Update API, update service | Bash | Bash | contract tests with local fixtures; systemd and polkit faked | pending |
+| Engine switch, instances, backup/restore, uninstaller | Bash | Bash | interaction sweep; engine switch behaviour tests with stubs | pending |
+| Firmware build/flash, Katapult, CAN | Bash, Python flash registry | Bash | interaction sweep with recording stubs; flash registry pytest | **hardware acceptance pending** |
+| Extras (NEXUS A.Z.M., probes, others) | Bash | Bash | NEXUS behaviour tests; probe installers with stubs; others syntax and load checks only | pending |
+| Menus / terminal UI | Bash | Bash | module integrity harness | – |
+
+Using the Rust binary from a source build:
 
 ```bash
 cargo build --manifest-path rust/Cargo.toml --locked
 export KATANA_RUST_BIN="$PWD/rust/target/debug/katana"
-rust/target/debug/katana config-check --printer /path/to/printer.cfg --moonraker /path/to/moonraker.conf --json
+"$KATANA_RUST_BIN" config-check --printer /path/to/printer.cfg --moonraker /path/to/moonraker.conf --json
 ```
 
-`config-check` requires at least one explicit path. It returns `0` for no fatal
-findings, `1` for fatal findings/read errors, and `2` for invalid arguments.
-JSON has the same `ready`, `fatal_checks` and `checks` structure as the Python
-validator. Without `--json`, the last line is `VALID` or `FATAL: …`.
+`config-check` is a structural check, not a Klipper configuration load:
+include targets are checked for existence, not expanded. It reads only the
+files given, changes nothing and makes no network requests. Exit codes: `0` no
+fatal findings, `1` fatal findings or read errors, `2` invalid arguments.
 
-This is a structural check, not a Klipper configuration load or an authentication
-audit. Include targets are checked for existence, not parsed recursively;
-sections supplied only by an include still appear missing in the root file.
-Duplicate sections/options are errors. An unmatched wildcard include is a warning.
-Motion limits must be finite and positive. No files are modified and no printer
-commands, package installs or network requests are made by `config-check`.
-The pure Rust `glob` library is linked into the binary for wildcard matching;
-it adds no installed runtime dependency. See the [migration plan](docs/RUST_CORE_MIGRATION.md).
+If a configured binary is unusable or returns an invalid report, the
+environment and config checks fall back to Python with a warning; a valid fatal
+report stops the operation. For `install-ui`, an unusable binary or a failed
+result aborts the attempt instead of falling back. The Bash bridge still needs
+`python3` to validate the JSON; the standalone binary does not.
 
-The transitional Bash bridge still needs Python 3 to validate and render JSON.
-It checks report structure, the requested config scope, readiness and exit
-status before acting. Rust is never
-searched for on `PATH`. Leaving the variable unset keeps Python as the default.
-An unusable configured binary, an execution error, or an invalid success report
-falls back to Python with a warning; if no reporting backend is usable, the
-existing basic Bash checks apply. A valid fatal report stops the
-operation. Exit `1` with an invalid report also stops it, and does not authorize
-regenerating an existing Moonraker config. Missing dependencies are installed
-through Bash with passwordless `sudo -n`, or a password prompt only in an
-interactive session.
+Static binaries are built in CI for `aarch64-unknown-linux-musl` and
+`armv7-unknown-linux-musleabihf` and published as CI artifacts (14-day
+retention), not as releases. ARMv6 boards are not covered. Targets, artifact
+verification and the `install-ui` contract:
+[`docs/RUST_BINARIES.md`](docs/RUST_BINARIES.md).
 
-Static Linux ARM binaries are built for `aarch64-unknown-linux-musl` and
-`armv7-unknown-linux-musleabihf`. The ARM CI matrix includes QEMU contract tests,
-ELF/static-linkage checks and checksummed archives with offline-rebuildable source.
-See [ARM binaries and build instructions](docs/RUST_BINARIES.md) for target
-selection, artifact verification and remaining Pi acceptance.
+## Update API and update service
+
+`./katanaos.sh update-api contract|status|refresh|upgrade|rollback [-- NAME]`
+implements the `fluxraker-update/1` contract for Klipper (or Kalico/RatOS),
+FLUXRAKER, HORIZON and KATANA itself. `status` is read-only and offline;
+`upgrade` saves a rollback point first; `rollback -- NAME` restores it.
+Concurrent runs are excluded by a lock.
+
+`./katanaos.sh update-service install --yes` installs a
+`katana-update@.service` template unit and a narrowly scoped polkit rule so
+that a hardened API service can start update runs. Read the security boundary
+in the documentation before enabling it on hosts with passwordless `sudo`.
+
+Details: [`docs/UPDATE_API.md`](docs/UPDATE_API.md),
+[`docs/UPDATE_SERVICE.md`](docs/UPDATE_SERVICE.md).
 
 ## Supported setups
 
-- **OS:** Debian-based systems — Raspberry Pi OS Lite (Bookworm/Bullseye),
+- **OS:** Debian-based systems – Raspberry Pi OS Lite (Bookworm, Bullseye) and
   Debian. Other distributions get a warning from the environment check.
-- **Hardware:** Raspberry Pi 3/4/5/Zero 2, other single-board computers or a
+- **Hardware:** Raspberry Pi 3/4/5/Zero 2, other single-board computers, or a
   generic Linux host.
 - **User:** a normal user with `sudo` rights; `sudo` is used for packages,
   services, nginx and system configuration.
 - **Tools:** `bash`, `git`, `curl` or `wget`, `unzip`. `python3` (standard
-  library only) enables the Python core for environment and config checks;
-  without it the Bash fallback is used.
+  library only) enables the Python environment and config checks; without it
+  the Bash fallback is used.
 - **Multiple instances:** the instance manager creates additional
   `printer_data` instances; NEXUS stops only the Klipper unit that reads the
   `printer.cfg` it edits.
-- **Update service** (`update-service install`): needs systemd ≥ 236 and
-  polkit ≥ 0.106 with JavaScript rules — Raspberry Pi OS / Debian Bookworm or
-  Trixie. On Bullseye (polkit 0.105) the installation is refused; the
-  interactive menu and `update-api` work there.
+- **Update service:** needs systemd ≥ 236 and polkit ≥ 0.106 with JavaScript
+  rules (Raspberry Pi OS / Debian Bookworm or Trixie). On Bullseye (polkit
+  0.105) the installation is refused; the menu and `update-api` still work.
 
-## Safety model
+## Tests and CI
 
-- **Destructive steps need explicit consent.** Flashing, deleting, overwriting
-  `printer.cfg`, engine switches, uninstalling, restoring backups and
-  auto-restart changes go through one confirmation gate. `--yes` is consent to
-  the requested installation only. Unattended, each class must be named:
-  `KATANA_ALLOW_DESTRUCTIVE=flash,uninstall` (classes: `flash`, `delete`,
-  `overwrite`, `uninstall`, `reinstall`, `restore`, `repair`, `reset`). There is
-  no value that means "all".
-- **No silent success.** Network downloads check their exit code, archives are
-  verified (SHA-256, CRC, no absolute paths, `..` or symlinks) before
-  extraction, and a failed step reports failure — also in the uninstall paths.
-- **`printer.cfg` is protected.** The config wizard writes a timestamped backup
-  before replacing a file and stops if the backup fails. NEXUS edits keep the
-  `SAVE_CONFIG` block intact and require the owning Klipper instance to be
-  stopped.
-- **Only own files are removed.** HORIZON is only replaced or removed when the
-  directory is a managed bundle; a developer checkout at `~/horizon` is left
-  alone. Foreign systemd units or polkit rules with the same name are never
-  overwritten.
-- **Update service.** The unit runs as the normal user; the executed scripts
-  and every parent directory must not be writable by others. On hosts with
-  passwordless `sudo` (the Raspberry Pi OS default) an update run can reach
-  root — see `docs/UPDATE_SERVICE.md`.
+CI runs on every pull request and on pushes to `main`
+([`.github/workflows/ci.yml`](.github/workflows/ci.yml)):
 
-## Testing status
-
-| Area | Status |
+| Job | What it runs |
 |---|---|
-| Unattended install (`install --yes`) | Real run with stdin closed in a temporary prefix; sudo/systemd/apt stubbed. A CI job additionally runs it as root with real nginx in a Debian container. |
-| Web UI install, nginx handling, uninstall | Behaviour tests with local fixtures and a stubbed nginx/dpkg (`tests/test_web_ui.sh`). |
-| Destructive paths (flash, CAN, uninstall, restore) | Interaction sweep: every entry point terminates without a terminal and refuses without consent; flash tools are recording stubs. |
-| **Katapult, CAN bus** | **Built, stub-tested, hardware acceptance pending.** Proven: nothing is flashed without consent and failures are not reported as success. Not proven: firmware arriving on a real board, a real CAN bus coming up. |
-| Engine switch Klipper ↔ Kalico ↔ RatOS | Stub-tested (`tests/test_engine_and_probes.sh`); not accepted on a real host. |
-| NEXUS A.Z.M. install/remove | Behaviour tests on sample `printer.cfg` files (`tests/test_nexus_azm.sh`). |
-| Update API / update service | Contract tests with local git and release fixtures; systemd and polkit are fakes. |
-| Rust `env-check` / `config-check` | Rust unit tests, Python CLI/bridge contracts, negative ELF artifact tests. ARM CI adds QEMU execution; local ARM cross-builds/static verification pass. Real host acceptance pending. |
-| Linux host MCU, diagnostics | Load and syntax checks only. |
+| `tests` | full pytest suite; module integrity harness; update API contract tests; update service tests; NEXUS A.Z.M. behaviour tests (also under `bash -u`); web UI module tests |
+| `headless-install` | unattended install with stdin closed, external commands stubbed |
+| `headless-install-container` | the same as root in a `debian:bookworm-slim` container with real nginx (`nginx -t` really runs; systemd stays stubbed) |
+| `interaction-sweep` | every interactive and destructive entry point without a terminal and with an unattended PTY; engine switch and probe installer behaviour |
+| `shellcheck` | all shell files at error severity |
+| `rust-core` | `cargo fmt --check`, Clippy with `-D warnings`, `cargo test --locked`, build; Rust CLI, bridge and `install-ui` contract tests; interaction sweep with the Rust binary selected |
+| `rust-arm` | after all jobs above: static release builds for aarch64 and armv7, ELF architecture and static-linkage check, Rust tests and CLI contracts under QEMU, packaging with vendored source rebuilt offline, archive plus SHA-256 as CI artifact |
 
-Run the suites as a normal user. External commands are stubbed and
-everything is written below temporary directories. Exception:
-`tests/test_headless_install.sh` run as root passes `sudo` through and writes
-the real `/etc/nginx`; it refuses to run as root unless
-`KATANA_TEST_ROOT_OK=1` is set, which only the disposable CI container does.
+Run the suites locally as a normal user. External commands are stubbed and
+everything is written below temporary directories:
 
 ```bash
 python3 -m pytest -q
@@ -284,18 +350,44 @@ bash tests/test_nexus_azm.sh
 find . -name '*.sh' -not -path './.git/*' -print0 | xargs -0 shellcheck -S error
 ```
 
-The same set runs in CI (`.github/workflows/ci.yml`). The Rust job additionally runs:
+Rust (from the repository root):
 
 ```bash
 cargo fmt --manifest-path rust/Cargo.toml --all -- --check
 cargo clippy --manifest-path rust/Cargo.toml --all-targets --locked -- -D warnings
 cargo test --manifest-path rust/Cargo.toml --locked
 cargo build --manifest-path rust/Cargo.toml --locked
-KATANA_RUST_BIN="$PWD/rust/target/debug/katana" python3 -m pytest -q tests/test_rust_config_check.py tests/test_check_bridge.py
+KATANA_RUST_BIN="$PWD/rust/target/debug/katana" python3 -m pytest -q \
+  tests/test_rust_config_check.py tests/test_check_bridge.py tests/test_rust_install_ui.py
 ```
 
-The Rust CLI contract tests skip in a Python-only run unless `KATANA_RUST_BIN`
-is set. CI builds the binary and requires those cases to run.
+The Rust contract tests are skipped in a Python-only run unless
+`KATANA_RUST_BIN` is set; CI builds the binary and runs them.
+
+Exception to "temporary directories only": `tests/test_headless_install.sh`
+run as root passes `sudo` through and writes the real `/etc/nginx`. It refuses
+to run as root unless `KATANA_TEST_ROOT_OK=1` is set, which only the disposable
+CI container does.
+
+## Verification status
+
+What the automated tests prove, and what they do not.
+
+| Area | Proven by automated tests | Not yet proven |
+|---|---|---|
+| Unattended install | runs to completion with stdin closed; plan, exit codes, refusal without `--yes`; real nginx configuration in a container | services actually starting under systemd on a real host |
+| Web UI install, nginx handling, removal | checksum enforcement, archive checks, port selection, rollback on nginx failure, removal only of managed bundles (local fixtures, stubbed nginx/dpkg) | live release download and activation on a real host |
+| Destructive paths (flash, CAN, uninstall, restore) | every entry point terminates without a terminal and refuses without consent; flash tools are recording stubs | – |
+| **Katapult, CAN bus, firmware flash** | nothing is flashed without consent; failures are not reported as success | **firmware arriving on a real board; a real CAN bus coming up** |
+| Engine switch Klipper ↔ Kalico ↔ RatOS | cloned repositories, moved directories, `printer.cfg` untouched (stubs) | switch on a real host |
+| NEXUS A.Z.M. install/remove | behaviour on sample `printer.cfg` files, including interruption | – |
+| Update API / update service | contract behaviour with local git and release fixtures | real systemd and polkit |
+| Rust `env-check`, `config-check`, `install-ui` | unit and contract tests, natively and for aarch64/armv7 under QEMU; static ELF verification | Raspberry Pi acceptance |
+| Linux host MCU, diagnostics | syntax and load checks | behaviour |
+
+Hardware acceptance is open. The next step is a Raspberry Pi with no printer
+attached. This table is updated when acceptance runs have taken place, not
+before.
 
 ## Troubleshooting
 
@@ -303,9 +395,8 @@ is set. CI builds the binary and requires those cases to run.
 - **"has Windows line endings (CRLF)":** the checkout was converted. Run the
   `sed` command printed by the error, or re-clone after
   `git config --global core.autocrlf false`.
-- **"HATCH is not available":** firmware/board functions need HATCH. KATANA
-  looks for `hatch/hatch.sh`, then `$KATANA_HATCH_REPO_DIR/hatch.sh`, then
-  `~/.local/share/katana/hatch/hatch.sh`.
+- **"HATCH is not available":** firmware and board functions need HATCH; see
+  the lookup order under [Architecture](#architecture).
 - **Web interface on port 81 instead of 80:** another site or a
   `conf.d/*.conf` already listens on port 80, or a modified nginx `default`
   site was kept. Check with `sudo nginx -T | grep listen`.
@@ -318,25 +409,21 @@ is set. CI builds the binary and requires those cases to run.
   MCU with firmware from the new engine (`[2] FORGE → [2]`), then check
   `journalctl -u klipper`.
 
+## Security
+
+Please do not report vulnerabilities in public issues. See
+[`SECURITY.md`](SECURITY.md) for scope and how to report.
+
 ## Contributing
 
-- Work on a branch, one topic per pull request; `main` stays green.
-- Every prompt goes through the `katana_*` helpers in `core/interaction.sh`
-  (`katana_confirm`, `katana_read_value`, `katana_read_menu`,
-  `katana_confirm_destructive`), never a bare `read`. New destructive paths
-  need a case in `tests/test_interaction_sweep.sh`.
-- A new module goes into the loader list in `katanaos.sh` and into
-  `OPT_MODULES` in `tests/test_modules.sh`.
-- Check the exit code of every network call; a failure must never be reported
-  as success.
-- Run the test suites and `shellcheck -S error` (see
-  [Testing status](#testing-status)) before opening a pull request.
-- User-facing output, comments and documentation are in English.
+Pull requests are welcome. Rules for prompts, consent, network calls and tests
+are in [`CONTRIBUTING.md`](CONTRIBUTING.md).
 
 ## License
 
-KATANAOS is free software under the GNU General Public License v3
+KATANA is free software under the GNU General Public License v3
 ([`LICENSE.txt`](LICENSE.txt)).
 
-Created by **Extrutex**.
+Maintained by Sebastian Windt · 3D-Windt (https://3d-windt.de)
+
 [![Buy Me A Coffee](https://img.shields.io/badge/Buy%20Me%20A%20Coffee-support-yellow.svg)](https://Ko-fi.com/3dw_sebastianwindt)

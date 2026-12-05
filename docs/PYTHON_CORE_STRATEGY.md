@@ -1,5 +1,10 @@
 # KATANA Python Core — Strangler Strategy
 
+> **Superseded.** The migration target is now a single Rust binary; see
+> [`RUST_CORE_MIGRATION.md`](RUST_CORE_MIGRATION.md). This document is kept as
+> the historical reference for the Python modules in `katana_core/`, which
+> remain in use as the default backend for the environment and config checks.
+
 > Decision 2026-06-11: KATANA migrates to Python **incrementally** (strangler
 > pattern), not via big-bang rewrite. Bash stays the live product throughout.
 > Rationale: a typed Python core is easier to maintain than a large Bash code
