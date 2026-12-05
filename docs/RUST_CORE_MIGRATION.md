@@ -407,3 +407,135 @@ Both module runs passed 173 NEXUS cases in normal Bash and 173 under
 skipped their optional full pytest invocation. The Python connectivity probe
 was blocked locally. The interaction sweeps skipped answered PTY cases because
 the local `script` lacks the util-linux interface.
+
+## Step 4 milestone — Klipper and Moonraker installer (2026-12-05)
+
+`katana install-klipper` and `katana install-moonraker` port
+`do_install_klipper`, `do_install_moonraker`, the unit rendering of
+`install_service_from_template` and the Moonraker polkit rules. They are two
+subcommands because the callers (menu, Auto-Pilot, instance manager, headless
+steps) run and fail them separately and their success criteria differ:
+Klipper may not start before an MCU exists, Moonraker must pass a health
+check. Arguments, steps, deadlines, consent and rollback are documented in
+[the command contract](RUST_BINARIES.md#klipper-and-moonraker-installation).
+
+Bridge: with an absolute `KATANA_RUST_BIN`, both Bash functions call
+`katana_rust_core_install`, which validates the JSON verdict and exit status
+through `bridge_report.py`; any failure, including a malformed report, is final
+for that call. The functions are the confirmed action of their callers, so the
+apply call carries `--yes`. In the menu, a plan that only fails for want of
+`overwrite` consent leads to a prompt; other refusals are reported without one.
+The headless plan and the headless preflight run both read-only plans before
+any step starts and report a refusal as `BLOCKED`. Leaving the variable unset
+keeps the Bash installer; the Bash module stays in place. The Kalico/RatOS
+engine variants and `do_update_klipper`/`do_update_moonraker` are not ported.
+
+### Behaviour differences to the Bash module (intentional)
+
+- A unit or polkit file with different content is replaced only with the
+  `overwrite` consent class and keeps a `.katana-bak` copy; a symlinked
+  (masked/linked) unit or rule is refused. Bash overwrote both silently.
+- Root is refused and `--user` must resolve to the invoking account. Bash
+  used `$USER`/`id -un` implicitly.
+- As in Bash, Klipper requirements go only into a new virtualenv, so adding
+  an instance works offline. Unlike Bash, a virtualenv created by the run is
+  removed when its creation or the requirements fail, so no half-provisioned
+  virtualenv is left for a later run to reuse.
+- Clones are staged and moved into place only when complete; Bash reused any
+  existing `~/klipper` directory, including a partial clone. An existing
+  checkout must contain the unit's entry point and the requirements file.
+- A failed Klipper toolchain install always stops the run; Bash let an
+  interactive operator continue. Failures of `daemon-reload`, unit and polkit
+  writes are fatal and rolled back; Bash ignored them outside headless runs.
+- apt waits for the dpkg lock with `DPkg::Lock::Timeout=60` instead of polling
+  `fuser`; a concurrent `apt-get update` holding the lists lock makes the
+  update fail, which is reported as a warning.
+- `printer.cfg` is written before the unit is activated and never through a
+  symlink; the Bash `cat >` followed a dangling symlink.
+- Moonraker ports below 1024 are refused (the service runs unprivileged).
+- Moonraker must stay active for three consecutive one-second polls; Bash
+  accepted the first `active`, which `Type=simple` reports before a crash.
+  The success message names `--port` only when the run wrote the config.
+- A failed activation puts a regenerated `moonraker.conf` back; Bash kept the
+  generated file and left the original at `.broken.<time>`.
+
+### Tests
+
+- Rust: recording fakes for every external program (`id`, apt-get, git,
+  virtualenv, pip, sudo tee/chmod/cp/rm/mkdir, systemctl, journalctl). They
+  cover the exact Bash command sequence for a fresh Klipper and Moonraker
+  install, plan without side effects, idempotent reruns, dependency, clone,
+  timeout, incomplete-clone, virtualenv and pip failures, foreign directories,
+  account checks, overwrite consent with backup, enable and health-check
+  rollback for new and replaced units (including restart of a previously
+  running service), incomplete rollback, the lock, unsafe log files, symlinked
+  data directories, option parsing and the `moonraker.conf` keep/regenerate/
+  unreadable cases. The embedded templates are compared with
+  `configs/templates/services/*.template` and the heredocs of the Bash module.
+  The real process adapter is tested with `sleep`, `sh` and `cat` only:
+  deadline kill, exit status, stdin, captured stdout and log output.
+- Release CLI (`tests/test_rust_install_klipper.py`): JSON/exit-code contract,
+  usage errors, `--yes` refusal, consent, and complete applies through real
+  processes against recording stubs for sudo, apt-get, git, virtualenv, pip,
+  systemctl and journalctl in temporary directories, including a failed clone,
+  failed pip bootstrap and a failed Moonraker health check with rollback.
+- Bridge: exact arguments for both functions and instance parameters, no Bash
+  fallback after a selected backend failed or returned an invalid report,
+  variant refusal, unset binary keeps Bash, the menu consent flow with the
+  real plan, and headless plan/preflight refusal before any step. The
+  interaction sweep checks a changed unit is refused unattended before any
+  host command. The existing Moonraker protocol-error test now covers both the
+  Rust route and the Bash route with the Python validator.
+
+### Review findings and corrections
+
+An independent review of the first revision found no path that reports a
+failed install as success and no way around the `overwrite` consent. It
+raised eight points; all are addressed with regression cases:
+
+- The health check now requires three consecutive active polls (fixture: a
+  service that crashes after two polls).
+- Debian's polkitd keeps `/etc/polkit-1/rules.d` readable only by its own
+  account. Inspection falls back to `sudo test`/`sudo cat` on permission
+  errors (fixture: a mode-000 rules directory with a changed and an identical
+  rule). This behaviour of the real package is from review knowledge and is
+  not verified on a Pi here.
+- Rollback disables the unit when it was `disabled`, `bad` or unknown before,
+  decided before `enable` runs so that a failing `enable` that created links
+  is undone. It removes polkit directories the run created and treats
+  `activating`/`reloading` as previously running.
+- Deadlines of privileged commands are enforced by `timeout(1)` under sudo, so
+  the root process is killed rather than only sudo; a timed-out Moonraker
+  package install is fatal. The `timeout` wrapper is checked through the
+  release-CLI stubs; its kill behaviour as root is not exercised locally.
+- Klipper requirements are installed only into a new virtualenv again (Bash
+  parity, see above); a regenerated `moonraker.conf` is restored on rollback;
+  a cleanup inspection error no longer hides the pip error.
+
+### Local verification of step 4
+
+The native format check, Clippy on all targets with warnings denied, all 100
+Rust tests (under `umask 0022` and `0002`) and the offline release build
+passed. ShellCheck at error severity passed on `modules/engine/install_klipper.sh`,
+`core/headless.sh` and `tests/test_interaction_sweep.sh`.
+
+| Suite | Release binary selected | Binary unset |
+|---|---:|---:|
+| Eight selected pytest files (`test_rust_*`, bridge, config, environment, flash registry) | 308 passed | 171 passed, 137 skipped |
+| Bash web UI | 25 passed | 25 passed |
+| Module integrity | 8 passed | 8 passed |
+| Interaction sweep | 155 passed | 147 passed |
+
+Both module runs passed 173 NEXUS cases in normal Bash and under `bash -u`.
+
+Linux: the static `aarch64-unknown-linux-musl` test executable passed all 100
+Rust tests in a `debian:bookworm-slim` container as root and as an ordinary
+account. The static release binary passed the ELF gate and the 97 release-CLI
+and bridge contracts (`test_rust_install_klipper.py`, `test_check_bridge.py`)
+in a Debian 12 container as uid 1000 with GNU coreutils.
+
+Not verified: a real `git clone`, PyPI, apt, sudo, systemd or polkit; the
+`timeout(1)` kill of a root process; the actual permissions of
+`/etc/polkit-1/rules.d` on Raspberry Pi OS; Moonraker actually serving on the
+port; hosted CI and QEMU for this revision; and any Raspberry Pi run. The
+Bash installer remains the default and the fallback.

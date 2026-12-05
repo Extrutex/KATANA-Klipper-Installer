@@ -164,10 +164,14 @@ install an interface that has no released version in `configs/ui_versions.conf`.
 
 ## Rust core (migration in progress)
 
-The Rust CLI currently exposes the read-only `env-check` and `config-check`
-commands. Set `KATANA_RUST_BIN` to an absolute executable path to use Rust
-for the Bash preflight, config validator menu and Moonraker config check.
-Install, update and firmware operations have not moved to Rust yet.
+The Rust CLI exposes the read-only `env-check` and `config-check` commands and
+the installers `install-ui`, `install-klipper` and `install-moonraker`. Set
+`KATANA_RUST_BIN` to an absolute executable path to use Rust for the Bash
+preflight, config validator menu, Moonraker config check, web UI install and
+the Klipper/Moonraker install steps; leaving it unset keeps the Bash and Python
+paths. Update and firmware operations have not moved to Rust yet. The
+installers are tested with fakes and stubs only; real Raspberry Pi acceptance
+is pending ([command contracts](docs/RUST_BINARIES.md)).
 
 ```bash
 cargo build --manifest-path rust/Cargo.toml --locked
@@ -263,6 +267,7 @@ selection, artifact verification and remaining Pi acceptance.
 | NEXUS A.Z.M. install/remove | Behaviour tests on sample `printer.cfg` files (`tests/test_nexus_azm.sh`). |
 | Update API / update service | Contract tests with local git and release fixtures; systemd and polkit are fakes. |
 | Rust `env-check` / `config-check` | Rust unit tests, Python CLI/bridge contracts, negative ELF artifact tests. ARM CI adds QEMU execution; local ARM cross-builds/static verification pass. Real host acceptance pending. |
+| Rust `install-klipper` / `install-moonraker` | Rust tests with recording fakes for git, pip, apt, sudo and systemd; release-CLI and Bash-bridge contracts against stub tools in temporary directories. **No real host, systemd, network or Pi run yet.** |
 | Linux host MCU, diagnostics | Load and syntax checks only. |
 
 Run the suites as a normal user. External commands are stubbed and
@@ -291,7 +296,7 @@ cargo fmt --manifest-path rust/Cargo.toml --all -- --check
 cargo clippy --manifest-path rust/Cargo.toml --all-targets --locked -- -D warnings
 cargo test --manifest-path rust/Cargo.toml --locked
 cargo build --manifest-path rust/Cargo.toml --locked
-KATANA_RUST_BIN="$PWD/rust/target/debug/katana" python3 -m pytest -q tests/test_rust_config_check.py tests/test_check_bridge.py
+KATANA_RUST_BIN="$PWD/rust/target/debug/katana" python3 -m pytest -q tests/test_rust_config_check.py tests/test_check_bridge.py tests/test_rust_install_ui.py tests/test_rust_install_klipper.py
 ```
 
 The Rust CLI contract tests skip in a Python-only run unless `KATANA_RUST_BIN`

@@ -1,9 +1,9 @@
 # KATANA Rust ARM binaries
 
 The previously validated ARM artifacts contain `version`, `env-check` and
-`config-check`. The current source also builds `install-ui`, the first command
-that changes a host. ARM artifact validation of this revision and real Raspberry
-Pi acceptance are pending.
+`config-check`. The current source also builds `install-ui`, `install-klipper`
+and `install-moonraker`, the commands that change a host. ARM artifact
+validation of this revision and real Raspberry Pi acceptance are pending.
 
 | Target | Linux userspace | Binary ABI |
 |---|---|---|
@@ -102,6 +102,92 @@ across installers. A failed rollback or interruption can leave recovery files
 there or in a reported staging directory beside the web root. Inspect them and
 the live configuration before retrying. Package provisioning is a separate
 host change and survives a later activation failure.
+
+## Klipper and Moonraker installation
+
+Two subcommands mirror the two Bash steps `do_install_klipper` and
+`do_install_moonraker`. They stay separate because callers run, report and
+fail them separately: Klipper is expected not to start before an MCU is
+attached, while Moonraker must pass a health check. Run as the account that
+will own the services; root is refused.
+
+```bash
+./katana install-klipper --home "$HOME" --data-dir "$HOME/printer_data" --service klipper \
+  --user "$(id -un)" --systemd-dir /etc/systemd/system --log-file "$HOME/katana.log" --dry-run --json
+./katana install-moonraker --home "$HOME" --data-dir "$HOME/printer_data" --service moonraker \
+  --user "$(id -un)" --port 7125 --systemd-dir /etc/systemd/system --polkit-dir /etc/polkit-1 \
+  --log-file "$HOME/katana.log" --dry-run --json
+```
+
+- Every path, the unit name, the account and the Moonraker port are required;
+  nothing is derived from the environment. `--user` must resolve (`id -u`) to
+  the invoking account and `--home` must be owned by it. Paths, unit names and
+  the account are restricted to characters that need no quoting in unit files
+  (letters, digits, `._+@-`, `/`); the log path only has to be absolute. The
+  checkout and virtualenv are `<home>/klipper` + `<home>/klippy-env` and
+  `<home>/moonraker` + `<home>/moonraker-env`, as in the Bash module. The data
+  directory must not overlap them, also after resolving symlinks.
+- `--dry-run` runs only the `id` lookup and, where the invoking user may not
+  read a system directory (Debian's polkitd keeps `/etc/polkit-1/rules.d`
+  private), `sudo test` and `sudo cat` on the files concerned. It reports whether the checkout is
+  cloned or reused, whether the virtualenv is created, what happens to
+  `printer.cfg`/`moonraker.conf` and whether the unit and polkit files are
+  created, kept or replaced. A directory that is not a complete checkout, a
+  virtualenv without `bin/python`, a data subdirectory that is a file, or a
+  unit/rule that is a symlink (masked or linked) is refused even with consent.
+- Applying needs `--yes`. A unit or polkit file whose content differs from the
+  rendered one additionally needs the `overwrite` token in
+  `KATANA_ALLOW_DESTRUCTIVE`; the previous file is copied to
+  `<file>.katana-bak` before it is replaced. Identical files are not written.
+- Steps: `apt-get update` (failure is a warning) and `apt-get install`, both
+  with apt's `DPkg::Lock::Timeout=60` (a failed Klipper toolchain install is
+  fatal, missing Moonraker packages are a warning, as in Bash); `git clone`
+  into a staging directory below `--home`, moved into place only when the
+  entry point and requirements file exist; `virtualenv -p python3` when the
+  virtualenv is missing; `pip install -r` (Klipper: only into a new
+  virtualenv, as in Bash; Moonraker: on every run, after upgrading pip,
+  setuptools and wheel); the data directories; a default
+  `printer.cfg` only when no entry exists (never through a symlink) or a
+  `moonraker.conf`; then unit and polkit files, `daemon-reload`, `enable` and
+  `restart`. An existing `moonraker.conf` is checked with the built-in
+  validator: a valid file is kept byte for byte, an invalid one is renamed to
+  `moonraker.conf.broken.<unix time>` and regenerated, an unreadable one stops
+  the run unchanged.
+- Deadlines: apt update 600 s, apt install 1800 s, git clone 900 s (and
+  aborts below 1000 B/s for 60 s, no credential prompt), virtualenv 300 s,
+  pip 3600 s (60 s socket timeout, no input), systemctl 120 s. Privileged
+  commands run as `sudo -- timeout -k 10 <deadline> <program>`, so the root
+  process itself is terminated; the binary's own deadline is 30 s longer.
+  Unprivileged commands receive SIGTERM, then SIGKILL after 10 s. Either way
+  the step fails; a timed-out Moonraker package install is fatal.
+- Rollback: a failed clone leaves nothing at the final path. A virtualenv
+  created by the run is removed when it or the requirements fail; an existing
+  one is left as found. After the first system file is written, a failure of a
+  later write, `daemon-reload`, `enable` or the Moonraker health check (the unit must be
+  active in three consecutive one-second polls within 15 s; otherwise the last
+  15 journal lines go into the report) stops a service that was not running
+  before (`active`, `activating` and `reloading` count as running), disables
+  the unit when it was `disabled`, `bad` or unknown before the run, restores
+  replaced files from memory, removes new files and the polkit directories the
+  run created, puts a regenerated `moonraker.conf` back to the original,
+  reloads systemd and restarts a service that was running before. A complete
+  clone and an installed virtualenv are kept.
+  If rollback itself fails, the report says so and names the `.katana-bak`
+  copies.
+- Output of apt, git and pip and one progress line per step go to
+  `--log-file` (opened without following symlinks, mode 0600); progress lines
+  also go to stderr. Privileged commands run as `sudo -- <program>` with fixed
+  arguments (wrapped in `timeout`), `sudo -n` in unattended runs. One run per home at a time: the
+  command takes the same lock as `install-ui`.
+- Exit 0 means the plan or install succeeded, exit 1 carries a single fatal
+  `plan_<component>` or `install_<component>` result (including consent
+  refusals), exit 2 reports invalid arguments on stderr without JSON.
+
+The Bash functions select this backend only with an absolute `KATANA_RUST_BIN`
+(`katana_rust_core_install` in `modules/engine/install_klipper.sh`); the
+Kalico/RatOS variants and the update functions stay in Bash. Destinations come
+from `KATANA_SYSTEMD_DIR` and `KATANA_POLKIT_DIR`, defaulting to
+`/etc/systemd/system` and `/etc/polkit-1`.
 
 ## Artifact contents
 
