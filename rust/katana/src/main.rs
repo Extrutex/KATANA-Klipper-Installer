@@ -11,6 +11,11 @@ mod report;
 
 use std::process::ExitCode;
 
+// A child being spawned can keep a fixture's flock alive after the installer
+// closes its descriptor. Fixtures share this guard, and spawn takes it exclusively.
+#[cfg(test)]
+static INSTALL_FD_GUARD: std::sync::RwLock<()> = std::sync::RwLock::new(());
+
 const USAGE: &str = "usage: katana <command> [--json]\n\ncommands:\n  env-check   host preflight check (reports only, installs nothing)\n  config-check --printer PATH | --moonraker PATH [--json]\n              validate explicit config files (read-only)\n  install-ui --ui {mainsail|fluidd|horizon} --versions-file PATH --home DIR --nginx-dir DIR --nginx-log-dir DIR [--dry-run] [--json] [--yes]\n  install-klipper --home DIR --data-dir DIR --service NAME --user NAME --systemd-dir DIR --log-file PATH [--dry-run] [--json] [--yes]\n  install-moonraker --home DIR --data-dir DIR --service NAME --user NAME --port N --systemd-dir DIR --polkit-dir DIR --log-file PATH [--dry-run] [--json] [--yes]\n  version     print the version\n";
 
 fn main() -> ExitCode {

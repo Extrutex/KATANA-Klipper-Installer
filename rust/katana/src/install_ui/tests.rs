@@ -256,7 +256,11 @@ impl Fixture {
         self.pin("v1", &format!("{:x}", Sha256::digest(&self.release.bytes)));
     }
     fn run(&self, allow: bool) -> Result<String> {
-        install(&self.o, &self.release, &LocalFs, &self.host, allow)
+        self.run_with_fs(allow, &LocalFs)
+    }
+    fn run_with_fs(&self, allow: bool, files: &dyn BundleFs) -> Result<String> {
+        let _guard = crate::INSTALL_FD_GUARD.read().unwrap();
+        install(&self.o, &self.release, files, &self.host, allow)
     }
     fn default(&mut self, modified: bool) {
         let mut content = "server { listen [::]:80 default_server; }\n".to_owned();
@@ -499,7 +503,7 @@ fn staging_and_atomic_swap_failures_preserve_live_tree() {
     for failure in ["stage", "switch"] {
         let f = Fixture::new("fluidd");
         f.old_web();
-        assert!(install(&f.o, &f.release, &BrokenFs(failure), &f.host, true).is_err());
+        assert!(f.run_with_fs(true, &BrokenFs(failure)).is_err());
         assert_eq!(fs::read(f.o.web().join("index.html")).unwrap(), b"old");
         assert!(!f.o.nginx.join("sites-enabled/fluidd").exists());
         f.clean();

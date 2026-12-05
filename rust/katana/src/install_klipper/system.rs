@@ -171,9 +171,12 @@ impl System for Host {
             })
             .stdout(if capture { Stdio::piped() } else { self.sink() })
             .stderr(self.sink());
-        let mut child = command
-            .spawn()
-            .map_err(|e| format!("cannot start {}: {e}", cmd.program.to_string_lossy()))?;
+        let mut child = {
+            #[cfg(test)]
+            let _guard = crate::INSTALL_FD_GUARD.write().unwrap();
+            command.spawn()
+        }
+        .map_err(|e| format!("cannot start {}: {e}", cmd.program.to_string_lossy()))?;
         let reader = child.stdout.take().map(|mut out| {
             std::thread::spawn(move || {
                 let mut text = Vec::new();

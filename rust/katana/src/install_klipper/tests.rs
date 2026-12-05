@@ -270,6 +270,11 @@ struct Env {
     fake: Fake,
 }
 
+fn install(options: &Options, sys: &Fake, overwrite: bool, now: u64) -> Result<String> {
+    let _guard = crate::INSTALL_FD_GUARD.read().unwrap();
+    super::install(options, sys, overwrite, now)
+}
+
 impl Env {
     fn new() -> Self {
         let dir = TempDir::new().unwrap();
@@ -997,9 +1002,11 @@ fn changed_polkit_rule_needs_overwrite() {
 #[test]
 fn held_lock_refuses_apply() {
     let env = Env::new();
+    let options = env.options(Component::Klipper, &["--yes"]);
+    let _guard = crate::INSTALL_FD_GUARD.read().unwrap();
     let home = File::open(env.p("home")).unwrap();
     rustix::fs::flock(&home, rustix::fs::FlockOperation::NonBlockingLockExclusive).unwrap();
-    let e = err(env.apply(Component::Klipper, false));
+    let e = err(super::install(&options, &env.fake, false, 0));
     assert!(e.contains("another installation running"), "{e}");
     assert!(!env.fake.calls().iter().any(|c| c.starts_with("sudo")));
 }
