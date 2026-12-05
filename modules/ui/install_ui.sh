@@ -460,7 +460,14 @@ function katana_install_ui_site() {
         return $?
     fi
     if katana_web_ui_installed "$ui"; then
-        log_warn "$ui already exists at $HOME/$ui — skipping download."
+        local name
+        case "$ui" in
+            mainsail) name="Mainsail" ;;
+            fluidd)   name="Fluidd" ;;
+            horizon)  name="HORIZON" ;;
+            *)        name="$ui" ;;
+        esac
+        log_warn "$name already exists at $HOME/$ui — skipping download."
     else
         install_web_ui_bundle "$ui" "$HOME/$ui" || return 1
     fi
