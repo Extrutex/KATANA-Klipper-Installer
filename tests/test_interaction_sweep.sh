@@ -94,6 +94,7 @@ probe() {
     env -i PATH="$PATH" TERM=dumb \
         HOME="$dir/home" \
         KATANA_RUST_BIN="${PROBE_UI_BINARY:-}" KATANA_NGINX_DIR="$dir/nginx" \
+        KATANA_SYSTEMD_DIR="${PROBE_SYSTEMD_DIR:-$dir/systemd}" KATANA_POLKIT_DIR="$dir/polkit" \
         KATANA_NONINTERACTIVE=1 \
         KATANA_ALLOW_DESTRUCTIVE="${ALLOW:-}" \
         PROBE_CALLLOG="$P_CALLS" \
@@ -240,6 +241,26 @@ if [[ -n "${KATANA_RUST_BIN:-}" ]]; then
         pass "Rust UI install requires overwrite consent and preserves existing files"
     else
         fail "Rust UI installer did not preserve the existing directory with a named refusal"
+    fi
+fi
+if [[ -n "${KATANA_RUST_BIN:-}" ]]; then
+    core_home="$WORKROOT/core-overwrite"
+    core_units="$WORKROOT/core-units"
+    # The probe prefix seeds a bare ~/klipper; give it a complete checkout and
+    # virtualenv so that the unit consent is the reason for the refusal.
+    mkdir -p "$core_home/klipper/klippy" "$core_home/klipper/scripts" "$core_home/klippy-env/bin" "$core_units"
+    : > "$core_home/klipper/klippy/klippy.py"
+    : > "$core_home/klipper/scripts/klippy-requirements.txt"
+    printf '#!/bin/sh\nexit 87\n' > "$core_home/klippy-env/bin/python"
+    chmod +x "$core_home/klippy-env/bin/python"
+    printf 'customised\n' > "$core_units/klipper.service"
+    PROBE_HOME_DIR="$core_home" PROBE_SYSTEMD_DIR="$core_units" PROBE_UI_BINARY="$KATANA_RUST_BIN" \
+        assert_refuses "Rust Klipper install over a changed unit" do_install_klipper
+    if grep -q 'KATANA_ALLOW_DESTRUCTIVE=overwrite' "$P_OUT" \
+        && [[ "$(cat "$core_units/klipper.service")" == customised ]] && [[ ! -s "$P_CALLS" ]]; then
+        pass "Rust Klipper install requires overwrite consent before any host command"
+    else
+        fail "Rust Klipper installer did not refuse a changed unit with a named consent class"
     fi
 fi
 assert_refuses "do_remove_crowsnest"  do_remove_crowsnest

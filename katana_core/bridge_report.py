@@ -1,7 +1,7 @@
 """Validate the report/exit-code boundary before Bash acts on a check backend.
 
 This transitional JSON decoder is shared by the explicitly selected Rust binary
-and the Python fallback. It emits validated JSON for checks and a single escaped message for UI installs.
+and the Python fallback. It emits validated JSON for checks and a single escaped message for UI and core installs.
 """
 from __future__ import annotations
 
@@ -11,6 +11,7 @@ import re
 import sys
 
 
+CORE_COMMANDS = ("install-klipper", "plan-klipper", "install-moonraker", "plan-moonraker")
 ENV_CHECKS = frozenset((
     "not_root", "os", "disk_space", "connectivity", "time_sync", "binaries", "apt_packages",
 ))
@@ -74,6 +75,11 @@ def validate(report, command, status, targets=()):
         check = _one(checks, f"{prefix}_{targets[0]}")
         if len(checks) != 1 or check["ok"] == check["fatal"]:
             raise ValueError("incomplete installer result")
+    if command in CORE_COMMANDS:
+        action, component = command.split("-")
+        check = _one(checks, f"{action}_{component}")
+        if len(checks) != 1 or check["ok"] == check["fatal"]:
+            raise ValueError("incomplete installer result")
     if command == "config-check":
         if not targets or set(targets) - {"moonraker", "printer"}:
             raise ValueError("config report requires an explicit requested scope")
@@ -114,7 +120,7 @@ def validate(report, command, status, targets=()):
 
 def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__.splitlines()[0])
-    parser.add_argument("--command", choices=("env-check", "config-check", "install-ui", "plan-ui"), required=True)
+    parser.add_argument("--command", choices=("env-check", "config-check", "install-ui", "plan-ui") + CORE_COMMANDS, required=True)
     parser.add_argument("--status", type=int, choices=(0, 1), required=True)
     parser.add_argument("--scope", choices=("moonraker", "printer", "mainsail", "fluidd", "horizon"), action="append", default=[])
     args = parser.parse_args(argv)
@@ -124,7 +130,7 @@ def main(argv=None):
     except (ValueError, TypeError, OSError) as exc:
         print(f"invalid check report: {exc}", file=sys.stderr)
         return 2
-    if args.command in ("install-ui", "plan-ui"):
+    if args.command in ("install-ui", "plan-ui") + CORE_COMMANDS:
         print(report["checks"][0]["detail"])
         return 0
     json.dump(report, sys.stdout)

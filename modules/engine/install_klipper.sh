@@ -120,12 +120,88 @@ function do_install_kalico() {
     install_engine_variant kalico "Kalico" "https://github.com/KalicoCrew/kalico.git"
 }
 
+# System destinations for the Rust core installer. Overridable for tests,
+# like KATANA_NGINX_DIR for the web UI installer.
+function katana_systemd_dir() {
+    printf '%s\n' "${KATANA_SYSTEMD_DIR:-/etc/systemd/system}"
+}
+function katana_polkit_dir() {
+    printf '%s\n' "${KATANA_POLKIT_DIR:-/etc/polkit-1}"
+}
+
+# Rust backend for do_install_klipper / do_install_moonraker, selected only by
+# an absolute KATANA_RUST_BIN. Once a mutating run starts, every failure is
+# final for this invocation, including a malformed report: there is no retry
+# through the Bash installer. do_install_* is the confirmed action itself (menu
+# choice, Auto-Pilot, instance manager, headless --yes), so the apply call
+# carries --yes; replacing a changed unit or polkit rule additionally needs the
+# 'overwrite' consent class.
+# Usage: katana_rust_core_install <klipper|moonraker> <--dry-run|--apply> <data_dir> <service> [port]
+function katana_rust_core_install() {
+    local component="$1" mode="$2" data_dir="$3" service="$4" port="${5:-}"
+    local bin="${KATANA_RUST_BIN:-}" decoder="$KATANA_ROOT/katana_core/bridge_report.py"
+    local command="install-$component" report detail rc=0 allow="${KATANA_ALLOW_DESTRUCTIVE:-}" user reason
+    case "$component" in klipper|moonraker) ;; *) echo "Unknown core component: $component" >&2; return 1 ;; esac
+    if [[ "$bin" != /* || ! -f "$bin" || ! -x "$bin" || ! -f "$decoder" ]] || ! command -v python3 >/dev/null; then
+        echo "Rust $component install requires an absolute executable KATANA_RUST_BIN and the Python report decoder." >&2
+        return 1
+    fi
+    user="$(id -un)" || return 1
+    local args=("install-$component" --home "$HOME" --data-dir "$data_dir" --service "$service" --user "$user"
+        --systemd-dir "$(katana_systemd_dir)" --log-file "${LOG_FILE:-/dev/null}" --json)
+    if [[ "$component" == moonraker ]]; then
+        args+=(--port "$port" --polkit-dir "$(katana_polkit_dir)")
+    fi
+    if [[ "$mode" == "--dry-run" ]]; then
+        command="plan-$component"
+        args+=(--dry-run)
+    elif [[ "$mode" == "--apply" ]]; then
+        args+=(--yes)
+        if katana_is_interactive; then
+            allow=""
+            if ! reason="$(KATANA_ALLOW_DESTRUCTIVE="" katana_rust_core_install "$component" --dry-run "$data_dir" "$service" "$port")"; then
+                # Offer consent only when it makes the backend's plan viable.
+                if ! KATANA_ALLOW_DESTRUCTIVE=overwrite katana_rust_core_install "$component" --dry-run "$data_dir" "$service" "$port" >/dev/null; then
+                    printf '%s\n' "$reason" >&2
+                    return 1
+                fi
+                if ! katana_confirm_destructive "  Replace the existing $component unit or polkit rules (a .katana-bak copy is kept)? [y/N]: " overwrite; then
+                    printf '%s\n' "$reason" >&2
+                    return 1
+                fi
+                allow=overwrite
+            fi
+        fi
+    else
+        echo "katana_rust_core_install: mode must be --dry-run or --apply" >&2
+        return 1
+    fi
+    report=$(KATANA_ALLOW_DESTRUCTIVE="$allow" "$bin" "${args[@]}") || rc=$?
+    if [[ "$rc" -gt 1 ]] || ! detail=$(printf '%s' "$report" | python3 "$decoder" --command "$command" --status "$rc"); then
+        echo "Invalid Rust $component installer result (exit $rc)." >&2
+        return 1
+    fi
+    printf '%s\n' "$detail"
+    return "$rc"
+}
+
 function do_install_klipper() {
     local variant="${1:-Standard}"
     local data_dir="${2:-$HOME/printer_data}"
     local service_name="${3:-klipper}"
     
     log_info "Installing Klipper ($variant) into $data_dir..."
+    if [[ -n "${KATANA_RUST_BIN:-}" ]]; then
+        if [[ "$variant" != "Standard" ]]; then
+            log_error "The Rust installer only provides the Standard Klipper variant."
+            return 1
+        fi
+        if katana_rust_core_install klipper --apply "$data_dir" "$service_name"; then
+            return 0
+        fi
+        log_error "Klipper installation failed."
+        return 1
+    fi
     
     # 0. System Dependencies
     log_info "Installing Klipper System Dependencies (sudo required)..."
@@ -246,6 +322,13 @@ function do_install_moonraker() {
     local port="${3:-7125}"
     
     log_info "Installing Moonraker into $data_dir (Port: $port)..."
+    if [[ -n "${KATANA_RUST_BIN:-}" ]]; then
+        if katana_rust_core_install moonraker --apply "$data_dir" "$service_name" "$port"; then
+            return 0
+        fi
+        log_error "Moonraker installation failed."
+        return 1
+    fi
     
     # 1. System Dependencies
     log_info "Installing system dependencies..."

@@ -97,6 +97,25 @@ headless_ui_blocked_reason() {
     )
 }
 
+# Read-only Rust plan for the klipper/moonraker step, only when the Rust
+# installer is selected; the Bash installer has no offline plan. Uses the
+# same instance defaults as do_install_klipper / do_install_moonraker. Prints
+# the reason a step would fail, or nothing when it can start.
+headless_core_blocked_reason() {
+    local component="$1" detail
+    [[ -n "${KATANA_RUST_BIN:-}" ]] || return 0
+    if ! declare -f katana_rust_core_install > /dev/null; then
+        printf '%s\n' "core install module not loaded"
+        return 0
+    fi
+    local args=("$HOME/printer_data" "$component")
+    [[ "$component" == moonraker ]] && args+=(7125)
+    if ! detail="$(katana_rust_core_install "$component" --dry-run "${args[@]}" 2>&1)"; then
+        printf '%s\n' "${detail:-Rust $component plan failed}" | tail -n 1
+    fi
+    return 0
+}
+
 # Prints the plan a run would execute. Reads the pin and installation destinations, writes
 # nothing, needs no root — which is what makes the CLI testable off the target
 # hardware. Returns 1 when a step is BLOCKED, i.e. the run would fail.
@@ -124,8 +143,14 @@ headless_print_plan() {
         [[ "$component" == "ui" && "$ui" == "none" ]] && continue
         step=$((step + 1))
         case "$component" in
-            klipper)   headless_log "    $step. klipper" ;;
-            moonraker) headless_log "    $step. moonraker" ;;
+            klipper|moonraker)
+                reason="$(headless_core_blocked_reason "$component")"
+                if [[ -n "$reason" ]]; then
+                    headless_log "    $step. $component   BLOCKED: $reason"
+                    blocked=1
+                else
+                    headless_log "    $step. $component"
+                fi ;;
             ui)
                 reason="$(headless_ui_blocked_reason "$ui")"
                 if [[ -n "$reason" ]]; then
@@ -337,6 +362,16 @@ run_headless_install() {
             return $KATANA_EXIT_STEP_FAILED
         fi
     fi
+
+    local core_component
+    for core_component in $(headless_components_for "$profile"); do
+        [[ "$core_component" == klipper || "$core_component" == moonraker ]] || continue
+        blocked_reason="$(headless_core_blocked_reason "$core_component")"
+        if [[ -n "$blocked_reason" ]]; then
+            headless_err "KATANA: step '$core_component' is BLOCKED: $blocked_reason — nothing installed."
+            return $KATANA_EXIT_STEP_FAILED
+        fi
+    done
 
     if declare -f check_environment > /dev/null && ! check_environment; then
         headless_err "KATANA: environment check failed."

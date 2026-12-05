@@ -271,7 +271,8 @@ def test_invalid_report_is_not_a_broken_moonraker_config(sandbox):
     assert result.returncode == 2
 
 
-def test_installer_preserves_config_on_protocol_error(sandbox):
+@pytest.mark.parametrize("backend", ["rust", "python"])
+def test_installer_preserves_config_on_protocol_error(sandbox, backend):
     (sandbox / "moonraker").mkdir()
     venv = sandbox / "moonraker-env" / "bin"
     venv.mkdir(parents=True)
@@ -284,11 +285,24 @@ def test_installer_preserves_config_on_protocol_error(sandbox):
 wait_for_apt_lock() { :; }
 sudo() { printf '%s\n' "$*" >> "$HOME/sudo"; return 0; }
 exec_silent() { echo "unexpected external command" >&2; return 99; }
-do_install_moonraker
 '''
-    result = shell(sandbox, script, binary(sandbox, code=1, raw="invalid JSON"))
+    if backend == "rust":
+        # A selected binary also runs the installer; its invalid result is final.
+        result = shell(sandbox, script + "do_install_moonraker\n", binary(sandbox, code=1, raw="invalid JSON"))
+        message = "Invalid Rust moonraker installer result"
+    else:
+        # Bash installer with the Python validator returning an invalid report.
+        result = shell(sandbox, script + r'''
+katana_py_core_available() { return 0; }
+python3() {
+    if [ "$1" = "-m" ]; then printf 'invalid JSON\n'; return 1; fi
+    command python3 "$@"
+}
+do_install_moonraker
+''')
+        message = "Could not validate"
     assert result.returncode == 1, result.stderr
-    assert "Could not validate" in result.stderr
+    assert message in result.stderr
     assert before == (config.read_bytes(), config.stat().st_mtime_ns)
     assert not list(config.parent.glob("*.broken.*"))
 
