@@ -58,14 +58,22 @@ the repository's version file and absolute web, nginx and log directory paths.
   an existing bundle or changed site additionally requires the exact
   `overwrite` token in `KATANA_ALLOW_DESTRUCTIVE` (comma or whitespace separated).
   An existing transaction blocks the plan and reports its recovery path.
-  An implicit or uncertain listener reserves port 80. A modified or
+  A server with no explicit listener reserves port 80. The installer scans
+  `nginx.conf` and the standard Debian includes (`mime.types`, `modules-enabled/*.conf`,
+  `conf.d/*.conf` and `sites-enabled/*`). An unresolved include blocks port
+  selection and the error names the include. A matching managed site keeps
+  its current port if available. A modified or
   unverifiable default site keeps its port unless overwrite is
   granted. A package-identical Debian default can be disabled by removing its
   enabled link. The available file stays in place.
-- `--keep-installed` reuses a readable, plain installed bundle. The menu and
+- Existing access and error logs must be regular files with a single hard link.
+- `--keep-installed` reuses a readable, plain installed bundle only when every
+  directory and file has group and world write permission disabled. The menu and
   unattended bridge pass this flag and `--provision-nginx`, which permits apt
   to install a missing nginx package. Direct invocation expects nginx to be
-  provisioned unless this option is supplied. Optional Moonraker registration
+  provisioned unless this option is supplied. A missing `nginx.conf` blocks the
+  plan unless a pending package install can supply it in `/etc/nginx`.
+  Optional Moonraker registration
   for Mainsail and Fluidd runs in the calling Bash module.
 - Pins use the five columns documented in `configs/ui_versions.conf`. A
   `release` digest comes from the same pinned release's `<asset>.sha256`.
@@ -80,7 +88,9 @@ the repository's version file and absolute web, nginx and log directory paths.
   at 16,384 entries and 512 MiB of expanded data. ZIP directory counts and
   record boundaries are checked before the in-memory index is built. Staging and live web files share a filesystem supporting
   atomic directory exchange. A mounted file or directory in the old tree
-  blocks replacement. The privileged adapter uses sudo, Debian file
+  blocks replacement. After rollback, a mount or inspection failure in the
+  returned payload preserves the staging directory and reports its recovery path.
+  The privileged adapter uses sudo, Debian file
   utilities, nginx and systemctl. It uses noninteractive sudo in unattended runs.
 - Exit 0 means the plan or install succeeded. Exit 1 carries a fatal finding,
   including consent refusals and blocked pins. Exit 2 reports invalid arguments

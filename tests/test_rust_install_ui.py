@@ -65,9 +65,15 @@ def result(proc, code, name):
 
 @pytest.mark.parametrize("ui,code", [("mainsail", 0), ("fluidd", 0), ("horizon", 1)])
 def test_plan_leaves_destinations_untouched(binary, env, tmp_path, ui, code):
+    nginx = tmp_path / "nginx"
+    nginx.mkdir()
+    main = nginx / "nginx.conf"
+    config = "events {} http { include sites-enabled/*; }"
+    main.write_text(config)
     detail = result(invoke(binary, env, *paths(env, ui), "--dry-run"), code, "plan_" + ui)
     assert ("BLOCKED" in detail) == (code == 1)
-    assert list(tmp_path.iterdir()) == [tmp_path / "bin"]
+    assert set(tmp_path.iterdir()) == {tmp_path / "bin", nginx}
+    assert list(nginx.iterdir()) == [main] and main.read_text() == config
 
 
 @pytest.mark.parametrize("args", [[], ["--ui", "other"], ["--home", "relative"],
@@ -223,6 +229,9 @@ def test_mirror_cannot_supply_a_missing_pin(tmp_path, env, binary, pin):
 
 @pytest.mark.parametrize("stalled", ["archive", "checksum"])
 def test_stalled_release_transfers_are_bounded_and_cleaned_up(binary, env, tmp_path, stalled):
+    nginx = tmp_path / "nginx"
+    nginx.mkdir()
+    (nginx / "nginx.conf").write_text("events {} http { include sites-enabled/*; }")
     pins = tmp_path / "pins"
     pins.write_text("fluidd fixture/repo ui.zip v1 release\n")
     env["STALLED"] = stalled

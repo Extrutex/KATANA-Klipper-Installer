@@ -9,7 +9,7 @@ use std::io::{self, Read, Write};
 #[cfg(any(test, not(target_os = "macos")))]
 use std::os::unix::ffi::OsStrExt;
 use std::os::unix::fs::MetadataExt;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::time::Duration;
 
@@ -42,6 +42,9 @@ pub trait Admin {
     }
     fn verify_site(&self, port: u16, index: &Path, nonce: &str) -> Result<()>;
     fn nginx_installed(&self) -> bool;
+    fn nginx_package_dir(&self) -> PathBuf {
+        PathBuf::from("/etc/nginx")
+    }
     fn run(&self, program: &str, args: &[&Path], input: Option<&[u8]>) -> Result<()>;
     fn default_digest(&self) -> Option<String>;
     fn service_state(&self) -> Result<ServiceState>;

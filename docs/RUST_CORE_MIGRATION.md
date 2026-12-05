@@ -281,10 +281,10 @@ refusal and file-preservation case to pass after building the binary.
   provisioning or nginx validation. Both paths also check for an existing
   transaction and report where to inspect its recovery files. Exclusive
   directory creation still protects competing installs after preflight.
-- Port selection accounts for each server block's implicit listener.
-  An unresolved include, unknown listener address or unreadable main config
-  reserves port 80. The generated site claims `default_server` only when
-  port 80 is available.
+- The second round accounted for each server block's implicit listener and
+  reserved port 80 for an unresolved include or unreadable main config. The
+  third round below corrects both cases. The generated site claims
+  `default_server` only when port 80 is available.
 - Both the release ZIP and its checksum transfer have a 600-second deadline
   and a low-speed cutoff of 1 KiB/s for 30 seconds. Recording curl tests check
   the arguments, simulate a timeout on each transfer and verify staging cleanup.
@@ -318,3 +318,54 @@ nginx/systemd activation and Pi acceptance remain unverified. Hosted CI and
 ARM emulation for this installer revision are pending. The earlier hosted ARM
 results apply to the validators. The Bash installer remains available pending
 independent re-review and real-host acceptance.
+
+### Third review round on `eb6aa3c`
+
+- After a failed activation and successful rollback rename, the installer
+  checks the returned payload for mounts before recursive cleanup. If the
+  check fails, it keeps the stage and reports its path alongside the activation
+  error. A probe fixture simulates a nested mount during both a fresh install
+  and a replacement and verifies that the staged contents survive.
+- Bundle reuse rejects group- or world-writable files and directories.
+  Regression cases cover the web root, the index, an asset directory and a
+  nested file. Replacement still requires overwrite consent.
+- An include outside the scanned Debian layout blocks automatic port selection.
+  Tests put port 81 behind a main-config include and a server-level include.
+  Both plan and apply identify the unresolved include before downloading, even
+  with overwrite consent. A further case covers an nginx directory whose name
+  would expand as a glob in an include path. The CLI has no explicit port override.
+- Both access and error logs must have a single hard link. Tests link each log
+  to the retained index and verify that plan and apply refuse it.
+- A missing nginx directory or main config blocks plan and apply before download.
+  A pending Debian package install can supply its own config directory. Tests
+  cover the missing paths, a custom directory, an already installed executable
+  and a fresh package install. Apply reads the provisioned config again under
+  the transaction lock before choosing the live port.
+- Reinstallation compares the entire existing template using its own listener
+  and probe marker. Removing Mainsail from port 80 leaves an unchanged Fluidd
+  site on 81, with or without overwrite consent. If another site takes 81,
+  moving Fluidd requires consent.
+
+### Local verification after the third review
+
+The native format check, Clippy on all targets with warnings denied, all 53
+Rust tests and the release build passed offline. ShellCheck at error severity
+passed on the three shell files changed by `eb6aa3c`. This round changed Rust,
+Python fixtures and documentation.
+
+| Suite | Release binary selected | Binary unset |
+|---|---:|---:|
+| Five selected pytest files (installer, bridge, config, environment and flash registry) | 165 passed | 134 passed, 31 skipped |
+| Bash web UI | 25 passed | 25 passed |
+| Module integrity | 8 passed | 8 passed |
+| Interaction sweep | 151 passed | 147 passed |
+
+Each module run also passed 173 NEXUS cases in normal Bash and 173 under
+`bash -u`, and reported the existing guarded `run_can_setup` warning. Python
+connectivity probes were blocked locally. The module harness skipped its
+optional full pytest invocation. The interaction sweep skipped answered PTY
+cases because the local `script` lacks the util-linux interface.
+
+The mount and package regressions use fixtures. Independent re-review of
+these corrections, hosted CI, ARM verification for this revision and live
+Debian/nginx/systemd and Raspberry Pi acceptance remain pending.

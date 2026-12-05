@@ -34,6 +34,9 @@ impl Admin for FakeHost {
             self.root.join("bin").to_str().unwrap(),
         )
     }
+    fn nginx_package_dir(&self) -> PathBuf {
+        self.root.join("nginx")
+    }
     fn check_mount_table(&self, root: &Path) -> Result<()> {
         if self.failure.get() == Some("late mount") && root.ends_with("payload") {
             return fail("mount point appeared during activation");
@@ -41,7 +44,9 @@ impl Admin for FakeHost {
         host::check_mountinfo(&self.mountinfo, root)
     }
     fn crosses_mount(&self, path: &Path, meta: &fs::Metadata, device: u64) -> Result<bool> {
-        Ok(meta.dev() != device || self.other_device.as_deref() == Some(path))
+        Ok(meta.dev() != device
+            || self.other_device.as_deref() == Some(path)
+            || (self.failure.get() == Some("mounted rollback") && path.ends_with("payload/data")))
     }
     fn verify_site(&self, port: u16, index: &Path, nonce: &str) -> Result<()> {
         assert_eq!(self.calls.borrow().last().unwrap(), "systemctl reload");
@@ -54,6 +59,12 @@ impl Admin for FakeHost {
             "location = /.katana-install {{ return 200 \"{nonce}\"; }}"
         )));
         self.calls.borrow_mut().push(format!("probe {port}"));
+        if self.failure.get() == Some("mounted rollback") {
+            let mount = index.with_file_name("data");
+            fs::create_dir(&mount)?;
+            fs::write(mount.join("keep"), "operator data")?;
+            return fail("wrong site served");
+        }
         if self.failure.get() == Some("probe") {
             return fail("wrong site served");
         }
@@ -111,10 +122,20 @@ impl Admin for FakeHost {
                     ]
                 );
             }
-            "apt-get" => assert_eq!(
-                a,
-                [Path::new("install"), Path::new("-y"), Path::new("nginx")]
-            ),
+            "apt-get" => {
+                assert_eq!(
+                    a,
+                    [Path::new("install"), Path::new("-y"), Path::new("nginx")]
+                );
+                let dir = self.nginx_package_dir();
+                fs::create_dir_all(&dir)?;
+                if !dir.join("nginx.conf").exists() {
+                    fs::write(
+                        dir.join("nginx.conf"),
+                        "http { server { listen 80; } include sites-enabled/*; }",
+                    )?;
+                }
+            }
             "systemctl" => assert_eq!(a[1], Path::new("nginx")),
             _ => panic!("unexpected privileged command {program}"),
         }
@@ -790,7 +811,7 @@ fn unsafe_final_log_files_are_refused_in_plan_and_apply() {
 }
 
 #[test]
-fn implicit_or_uncertain_listeners_leave_port_80_to_existing_sites() {
+fn implicit_listeners_leave_port_80_to_existing_sites() {
     for (name, site, port) in [
         (
             "sites-enabled/other",
@@ -798,12 +819,6 @@ fn implicit_or_uncertain_listeners_leave_port_80_to_existing_sites() {
             81,
         ),
         ("sites-enabled/other", "server { listen localhost; }", 81),
-        ("sites-enabled/other", "include another/site.conf;", 81),
-        (
-            "nginx.conf",
-            "http { include custom/*.conf; include sites-enabled/*; }",
-            81,
-        ),
         (
             "nginx.conf",
             "http { server { server_name local; } include sites-enabled/*; }",
@@ -866,4 +881,184 @@ fn competing_transaction_after_preflight_keeps_its_recovery_files() {
         b"competing transaction"
     );
     assert!(!f.o.web().exists());
+}
+
+#[test]
+fn rollback_retains_mounted_payload_and_names_recovery_path() {
+    for existing in [false, true] {
+        let f = Fixture::new("fluidd");
+        if existing {
+            f.old_web();
+        }
+        f.host.failure.set(Some("mounted rollback"));
+        let err = f.run(existing).unwrap_err().to_string();
+        let stage = fs::read_dir(&f.o.home)
+            .unwrap()
+            .map(|e| e.unwrap().path())
+            .find(|path| path.join("payload/data/keep").exists())
+            .unwrap();
+        assert!(err.contains("wrong site served") && err.contains("mount point"));
+        assert!(err.contains(&format!("retained stage at {}", stage.display())));
+        assert!(!f.o.nginx.join(".katana-install-ui").exists());
+        assert_eq!(
+            fs::read(stage.join("payload/data/keep")).unwrap(),
+            b"operator data"
+        );
+        assert_eq!(fs::read(stage.join("payload/index.html")).unwrap(), b"new");
+        if existing {
+            assert_eq!(fs::read(f.o.web().join("index.html")).unwrap(), b"old");
+        } else {
+            assert!(!f.o.web().exists());
+        }
+    }
+}
+
+#[test]
+fn keep_installed_refuses_group_or_world_writable_entries() {
+    for (name, mode) in [
+        ("", 0o775),
+        ("index.html", 0o646),
+        ("assets", 0o757),
+        ("assets/app", 0o664),
+    ] {
+        let mut f = Fixture::new("fluidd");
+        f.old_web();
+        fs::create_dir(f.o.web().join("assets")).unwrap();
+        fs::write(f.o.web().join("assets/app"), "asset").unwrap();
+        fs::set_permissions(f.o.web().join(name), Permissions::from_mode(mode)).unwrap();
+        f.o.keep_installed = true;
+        for dry_run in [true, false] {
+            f.o.dry_run = dry_run;
+            assert!(f.run(false).unwrap_err().to_string().contains("overwrite"));
+            assert!(f.release.calls.borrow().is_empty() && f.host.calls.borrow().is_empty());
+        }
+        assert!(f.run(true).unwrap().contains("fluidd v1"));
+        assert_eq!(fs::read(f.o.web().join("index.html")).unwrap(), b"new");
+    }
+}
+
+#[test]
+fn unresolved_includes_block_port_selection_even_with_overwrite() {
+    for (file, config, included) in [
+        (
+            "nginx.conf",
+            "http { include custom/*.conf; include sites-enabled/*; }",
+            "server { listen 81; }",
+        ),
+        (
+            "sites-enabled/other",
+            "server { listen 80; include custom/listeners.conf; }",
+            "listen 81;",
+        ),
+    ] {
+        let mut f = Fixture::new("fluidd");
+        fs::create_dir(f.o.nginx.join("custom")).unwrap();
+        fs::write(f.o.nginx.join("custom/listeners.conf"), included).unwrap();
+        fs::write(f.o.nginx.join(file), config).unwrap();
+        for dry_run in [true, false] {
+            f.o.dry_run = dry_run;
+            let err = f.run(true).unwrap_err().to_string();
+            assert!(
+                err.contains("cannot select a port")
+                    && err.contains("unresolved nginx include 'custom/")
+            );
+            assert!(f.release.calls.borrow().is_empty() && f.host.calls.borrow().is_empty());
+            f.clean();
+        }
+    }
+    let mut f = Fixture::new("fluidd");
+    let prefix = f.host.root.join("nginx[12]");
+    fs::rename(&f.o.nginx, &prefix).unwrap();
+    f.o.nginx = prefix;
+    let sites = f.host.root.join("nginx1/sites-enabled");
+    fs::create_dir_all(&sites).unwrap();
+    fs::write(sites.join("other"), "server { listen 81; }").unwrap();
+    f.o.dry_run = true;
+    assert!(f
+        .run(true)
+        .unwrap_err()
+        .to_string()
+        .contains("unresolved nginx include"));
+}
+
+#[test]
+fn hard_links_from_nginx_logs_to_retained_assets_block_plan_and_apply() {
+    for suffix in ["access", "error"] {
+        let mut f = Fixture::new("fluidd");
+        f.old_web();
+        f.o.keep_installed = true;
+        fs::create_dir(&f.o.logs).unwrap();
+        let log = f.o.logs.join(format!("fluidd_{suffix}.log"));
+        fs::hard_link(f.o.web().join("index.html"), &log).unwrap();
+        for dry_run in [true, false] {
+            f.o.dry_run = dry_run;
+            let err = f.run(true).unwrap_err().to_string();
+            assert!(err.contains("unsafe nginx log file") && err.contains(log.to_str().unwrap()));
+            assert!(f.release.calls.borrow().is_empty() && f.host.calls.borrow().is_empty());
+        }
+        assert_eq!(fs::read(log).unwrap(), b"old");
+    }
+}
+
+#[test]
+fn missing_nginx_configuration_requires_pending_package_provisioning() {
+    for missing_root in [true, false] {
+        let mut f = Fixture::new("fluidd");
+        if missing_root {
+            fs::remove_dir_all(&f.o.nginx).unwrap();
+        } else {
+            fs::remove_file(f.o.nginx.join("nginx.conf")).unwrap();
+        }
+        for dry_run in [true, false] {
+            f.o.dry_run = dry_run;
+            let err = f.run(false).unwrap_err().to_string();
+            assert!(err.contains("cannot read nginx configuration") && err.contains("nginx.conf"));
+            assert!(f.release.calls.borrow().is_empty() && f.host.calls.borrow().is_empty());
+        }
+        f.o.provision = true;
+        f.o.dry_run = true;
+        let package_dir = f.host.nginx_package_dir();
+        f.o.nginx = f.host.root.join("custom-nginx");
+        assert!(f
+            .run(false)
+            .unwrap_err()
+            .to_string()
+            .contains("custom-nginx"));
+        f.o.nginx = package_dir;
+        let executable = f.host.root.join("usr/sbin/nginx");
+        fs::create_dir_all(executable.parent().unwrap()).unwrap();
+        fs::write(&executable, "").unwrap();
+        fs::set_permissions(&executable, Permissions::from_mode(0o755)).unwrap();
+        assert!(f.run(false).unwrap_err().to_string().contains("nginx.conf"));
+        fs::remove_file(executable).unwrap();
+        f.run(false).unwrap();
+        assert!(f.release.calls.borrow().is_empty() && f.host.calls.borrow().is_empty());
+        assert!(!f.o.nginx.join("nginx.conf").exists());
+        f.o.dry_run = false;
+        assert!(f.run(false).unwrap().ends_with("port 81"));
+    }
+}
+
+#[test]
+fn unchanged_managed_site_keeps_its_port_when_a_lower_port_becomes_free() {
+    let mut f = Fixture::new("mainsail");
+    f.run(false).unwrap();
+    f.o.ui = "fluidd".into();
+    f.pin_digest();
+    assert!(f.run(false).unwrap().ends_with("port 81"));
+    fs::remove_file(f.o.nginx.join("sites-enabled/mainsail")).unwrap();
+    f.o.keep_installed = true;
+    for allow in [false, true] {
+        assert!(f.run(allow).unwrap().ends_with("port 81"));
+        assert!(fs::read_to_string(f.o.nginx.join("sites-enabled/fluidd"))
+            .unwrap()
+            .contains("listen [::]:81;"));
+    }
+    fs::write(
+        f.o.nginx.join("sites-enabled/other"),
+        "server { listen 81; }",
+    )
+    .unwrap();
+    assert!(f.run(false).unwrap_err().to_string().contains("overwrite"));
+    assert!(f.run(true).unwrap().ends_with("port 80"));
 }

@@ -33,10 +33,31 @@ fn read_site(path: &Path) -> std::io::Result<String> {
     fs::read_to_string(path)
 }
 
+// Address-only listeners use nginx's default HTTP port. A compound port
+// expression cannot be treated as an address with an omitted port.
+fn listener_port(addr: &str) -> Result<u16> {
+    let port = if addr.ends_with(']') {
+        return Ok(80);
+    } else if let Some((_, port)) = addr.rsplit_once(':') {
+        port
+    } else if addr.bytes().all(|b| b.is_ascii_digit() || b == b'-') {
+        addr
+    } else {
+        return Ok(80);
+    };
+    port.parse()
+        .map_err(|_| format!("cannot select a port: unsupported nginx listener {addr}").into())
+}
+
 // Track each server separately: an explicit listener in one block says
-// nothing about the default port of its neighbour. Unresolved includes or
-// syntax outside this inspection reserve 80 rather than claiming its default.
-fn used_ports(text: &str, used: &mut BTreeSet<u16>, scanned_includes: &[PathBuf], nginx: &Path) {
+// nothing about the default port of its neighbour. Only the listed include
+// patterns are covered by the directory scans below.
+fn used_ports(
+    text: &str,
+    used: &mut BTreeSet<u16>,
+    scanned_includes: &[PathBuf],
+    nginx: &Path,
+) -> Result<()> {
     let mut blocks = Vec::new();
     let mut words = Vec::new();
     let mut word = String::new();
@@ -45,9 +66,7 @@ fn used_ports(text: &str, used: &mut BTreeSet<u16>, scanned_includes: &[PathBuf]
     while let Some(c) = chars.next() {
         if c == '\\' {
             // Escapes can alter token boundaries or spell directive names.
-            used.insert(80);
-            word.extend(chars.next());
-            continue;
+            return fail("cannot select a port: escaped nginx syntax prevents listener inspection");
         }
         if let Some(q) = quote {
             if c == q {
@@ -65,7 +84,7 @@ fn used_ports(text: &str, used: &mut BTreeSet<u16>, scanned_includes: &[PathBuf]
             c if c.is_ascii_whitespace() || matches!(c, ';' | '{' | '}') => {
                 if c == '{' && word.ends_with('$') {
                     // Braced variable expansion is outside this block grammar.
-                    used.insert(80);
+                    return fail("cannot select a port: unsupported braced nginx variable");
                 }
                 if !word.is_empty() {
                     words.push(std::mem::take(&mut word));
@@ -74,7 +93,14 @@ fn used_ports(text: &str, used: &mut BTreeSet<u16>, scanned_includes: &[PathBuf]
                 match c {
                     '{' => blocks.push((directive == Some("server")).then_some(false)),
                     '}' => {
-                        if !words.is_empty() || matches!(blocks.pop(), Some(Some(false)) | None) {
+                        if !words.is_empty() {
+                            return fail("cannot select a port: incomplete nginx directive");
+                        }
+                        if blocks
+                            .pop()
+                            .ok_or("cannot select a port: unmatched nginx brace")?
+                            == Some(false)
+                        {
                             used.insert(80);
                         }
                     }
@@ -82,19 +108,19 @@ fn used_ports(text: &str, used: &mut BTreeSet<u16>, scanned_includes: &[PathBuf]
                         if let Some(Some(listens)) = blocks.last_mut() {
                             *listens = true;
                         }
-                        let addr = words.get(1).map_or("", String::as_str);
+                        let addr = words
+                            .get(1)
+                            .ok_or("cannot select a port: missing listen address")?;
                         if !addr.starts_with("unix:") {
-                            used.insert(
-                                addr.rsplit(':')
-                                    .next()
-                                    .and_then(|p| p.parse().ok())
-                                    .unwrap_or(80),
-                            );
+                            used.insert(listener_port(addr)?);
                         }
                     }
                     ';' if directive == Some("include") => {
                         if words.len() != 2 || !scanned_includes.contains(&nginx.join(&words[1])) {
-                            used.insert(80);
+                            return fail(format!(
+                                "cannot select a port: unresolved nginx include '{}'; inspect its listeners before retrying",
+                                words[1..].join(" ")
+                            ));
                         }
                     }
                     ';' => {}
@@ -106,12 +132,60 @@ fn used_ports(text: &str, used: &mut BTreeSet<u16>, scanned_includes: &[PathBuf]
         }
     }
     if quote.is_some() || !blocks.is_empty() || !words.is_empty() || !word.is_empty() {
-        used.insert(80);
+        return fail("cannot select a port: incomplete nginx configuration");
     }
+    Ok(())
+}
+
+const PROBE_PREFIX: &str = "    location = /.katana-install { return 200 ";
+
+fn render_site(o: &Options, port: u16, nonce: Option<&str>) -> String {
+    let listener = if port == 80 {
+        "80 default_server".to_owned()
+    } else {
+        port.to_string()
+    };
+    format!(
+        include_str!("site.conf"),
+        ui = o.ui,
+        listener = listener,
+        root = o.web().display(),
+        logs = o.logs.display(),
+        probe_location =
+            nonce.map_or_else(String::new, |n| format!("{PROBE_PREFIX}\"{n}\"; }}\n\n"))
+    )
+}
+
+// Compare every byte, including both listeners, using the old site's own port
+// and probe marker. Older templates have no marker.
+fn managed_site_port(o: &Options, previous: &[u8]) -> Option<u16> {
+    let site = std::str::from_utf8(previous).ok()?;
+    let listener = site
+        .lines()
+        .find_map(|line| line.strip_prefix("    listen "))?;
+    let port = listener
+        .strip_suffix(';')?
+        .split_whitespace()
+        .next()?
+        .parse()
+        .ok()?;
+    let nonce = site.lines().find_map(|line| {
+        let value = line
+            .strip_prefix(PROBE_PREFIX)?
+            .strip_prefix('"')?
+            .strip_suffix("\"; }")?;
+        (value.len() == 32 && value.bytes().all(|b| b.is_ascii_hexdigit())).then_some(value)
+    });
+    (port >= 80 && site == render_site(o, port, nonce)).then_some(port)
 }
 
 impl Plan {
-    pub fn read(o: &Options, admin: &dyn Admin, overwrite: bool) -> Result<Self> {
+    pub fn read(
+        o: &Options,
+        admin: &dyn Admin,
+        overwrite: bool,
+        provisioning: bool,
+    ) -> Result<Self> {
         let available = o.nginx.join("sites-available");
         let enabled = o.nginx.join("sites-enabled");
         for path in [&available, &enabled] {
@@ -144,13 +218,27 @@ impl Plan {
             modules.join("*.conf"),
         ];
         if let Ok(text) = read_site(&mime) {
-            used_ports(&text, &mut used, &[], &o.nginx);
+            used_ports(&text, &mut used, &[], &o.nginx)?;
             scanned_includes.push(mime);
         }
-        match read_site(&o.nginx.join("nginx.conf")) {
-            Ok(text) => used_ports(&text, &mut used, &scanned_includes, &o.nginx),
-            Err(_) => {
-                used.insert(80);
+        // nginx expands globs on the full include pathname. If the prefix
+        // itself is a pattern, enumerating its literal directories is insufficient.
+        if o.nginx.to_string_lossy().contains(['*', '?', '[']) {
+            scanned_includes.clear();
+        }
+        let main = o.nginx.join("nginx.conf");
+        match read_site(&main) {
+            Ok(text) => used_ports(&text, &mut used, &scanned_includes, &o.nginx)?,
+            Err(e)
+                if e.kind() == std::io::ErrorKind::NotFound
+                    && provisioning
+                    && o.nginx == admin.nginx_package_dir()
+                    && kind(&main)?.is_none() => {}
+            Err(e) => {
+                return fail(format!(
+                    "cannot select a port: cannot read nginx configuration {}: {e}",
+                    main.display()
+                ))
             }
         }
         for (dir, sites) in [(&enabled, true), (&conf, false), (&modules, false)] {
@@ -167,59 +255,30 @@ impl Plan {
                 {
                     continue;
                 }
-                match read_site(&item.path()) {
-                    Ok(text) => used_ports(&text, &mut used, &[], &o.nginx),
-                    Err(e)
-                        if e.kind() == std::io::ErrorKind::NotFound
-                            && item.file_type()?.is_symlink() =>
-                    {
-                        used.insert(80);
-                    }
-                    Err(e) => return Err(e.into()),
-                }
+                let path = item.path();
+                let text = read_site(&path).map_err(|e| {
+                    format!(
+                        "cannot select a port: cannot inspect nginx include {}: {e}",
+                        path.display()
+                    )
+                })?;
+                used_ports(&text, &mut used, &[], &o.nginx)?;
             }
         }
-        let port = (80..=u16::MAX)
-            .find(|p| !used.contains(p))
-            .ok_or("no available port")?;
-        let listener = if port == 80 {
-            "80 default_server".to_owned()
+        let managed_port = if old_cfg.is_some() {
+            managed_site_port(o, &fs::read(&cfg)?)
         } else {
-            port.to_string()
+            None
         };
-        const PROBE_PREFIX: &str = "    location = /.katana-install { return 200 ";
-        let render = |nonce: Option<&str>| {
-            format!(
-                include_str!("site.conf"),
-                ui = o.ui,
-                listener = listener,
-                root = o.web().display(),
-                logs = o.logs.display(),
-                probe_location =
-                    nonce.map_or_else(String::new, |n| format!("{PROBE_PREFIX}\"{n}\"; }}\n\n"))
-            )
-        };
-        // Consent covers changes to the site. Rotating our own probe marker
-        // is safe only when every byte of the previous template matches.
-        let mut changed_site = false;
-        if old_cfg.is_some() {
-            let previous = fs::read(&cfg)?;
-            let previous_nonce = std::str::from_utf8(&previous).ok().and_then(|cfg| {
-                cfg.lines().find_map(|line| {
-                    let value = line
-                        .strip_prefix(PROBE_PREFIX)?
-                        .strip_prefix('"')?
-                        .strip_suffix("\"; }")?;
-                    (value.len() == 32 && value.bytes().all(|b| b.is_ascii_hexdigit()))
-                        .then_some(value)
-                })
-            });
-            changed_site = previous != render(previous_nonce).as_bytes();
-        }
+        let port = managed_port
+            .filter(|p| !used.contains(p))
+            .or_else(|| (80..=u16::MAX).find(|p| !used.contains(p)))
+            .ok_or("no available port")?;
+        let changed_site = old_cfg.is_some() && managed_port != Some(port);
         let mut random = [0; 16];
         fs::File::open("/dev/urandom")?.read_exact(&mut random)?;
         let nonce = format!("{:032x}", u128::from_be_bytes(random));
-        let config = render(Some(&nonce));
+        let config = render_site(o, port, Some(&nonce));
         let write_link = old_link.is_none() || {
             let target = fs::read_link(&link)?;
             target != cfg && target != Path::new("../sites-available").join(&o.ui)

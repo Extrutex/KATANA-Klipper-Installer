@@ -110,6 +110,9 @@ fn reusable_tree(root: &Path) -> Result<bool> {
     while let Some(path) = pending.pop() {
         let meta = fs::symlink_metadata(&path)?;
         let mode = meta.permissions().mode();
+        if mode & 0o022 != 0 {
+            return Ok(false);
+        }
         if meta.is_dir() && mode & 5 == 5 {
             for item in fs::read_dir(path)? {
                 pending.push(item?.path());
@@ -144,6 +147,11 @@ fn check_replacement_tree(root: &Path, admin: &dyn Admin) -> Result<()> {
     Ok(())
 }
 
+fn check_staged_payload(stage: &tempfile::TempDir, admin: &dyn Admin) -> Result<()> {
+    let payload = fs::canonicalize(stage.path())?.join("payload");
+    check_replacement_tree(&payload, admin)
+}
+
 // Provisioning can create a missing directory. Resolve its existing ancestors
 // and reject dangling symlinks, whose eventual destination is unknown.
 fn resolved_destination(path: &Path) -> Result<PathBuf> {
@@ -165,9 +173,12 @@ fn check_nginx_destinations(o: &Options, web: &Path) -> Result<()> {
     }
     for suffix in ["access", "error"] {
         let path = o.logs.join(format!("{}_{suffix}.log", o.ui));
-        if kind(&path)?.is_some_and(|t| !t.is_file())
-            || resolved_destination(&path)?.starts_with(web)
-        {
+        let unsafe_file = match fs::symlink_metadata(&path) {
+            Ok(meta) => !meta.is_file() || meta.nlink() != 1,
+            Err(e) if e.kind() == ErrorKind::NotFound => false,
+            Err(e) => return Err(e.into()),
+        };
+        if unsafe_file || resolved_destination(&path)?.starts_with(web) {
             return fail(format!("unsafe nginx log file: {}", path.display()));
         }
     }
@@ -243,8 +254,9 @@ fn install(
     if deploy && existing.is_some() {
         check_replacement_tree(&resolved_web, admin)?;
     }
+    let provision = o.provision && !admin.nginx_installed();
+    nginx::Plan::read(o, admin, overwrite, provision)?;
     if o.dry_run {
-        nginx::Plan::read(o, admin, overwrite)?;
         let action = if deploy {
             format!("deploy {} {}", o.ui, pin.version)
         } else {
@@ -265,7 +277,7 @@ fn install(
     } else {
         None
     };
-    if o.provision && !admin.nginx_installed() {
+    if provision {
         admin.run(
             "apt-get",
             &["install".as_ref(), "-y".as_ref(), "nginx".as_ref()],
@@ -283,7 +295,7 @@ fn install(
         )
         .map_err(|e| format!("cannot reserve nginx transaction at {}: {e}", tx.display()))?;
     let result = (|| {
-        let plan = nginx::Plan::read(o, admin, overwrite)?;
+        let plan = nginx::Plan::read(o, admin, overwrite, false)?;
         let mode = home.metadata()?.permissions().mode();
         if let Some(stage) = &stage {
             if existing.is_some() {
@@ -316,12 +328,22 @@ fn install(
                         "web root rollback failed: {e}; retained {}",
                         stage.keep().display()
                     ));
+                } else if let Err(e) = check_staged_payload(&stage, admin) {
+                    let recovery = format!(
+                        "rolled-back payload is unsafe to remove: {e}; retained stage at {}",
+                        stage.keep().display()
+                    );
+                    if errors.is_empty() && !cause.is::<nginx::RollbackFailure>() {
+                        return fail(format!("{cause}; {recovery}"));
+                    }
+                    errors.push(recovery);
                 }
             }
             if !errors.is_empty() {
                 return Err(Box::new(nginx::RollbackFailure(format!(
-                    "{cause}; {}",
-                    errors.join(", ")
+                    "{cause}; {}; nginx transaction retained at {}",
+                    errors.join(", "),
+                    tx.display()
                 ))) as Box<dyn std::error::Error>);
             }
             return Err(cause);
@@ -330,11 +352,7 @@ fn install(
             // Mounts can change while waiting for nginx. Keep the old tree
             // intact if it can no longer be proved safe to recursively remove.
             if existing.is_some() {
-                let payload = stage.path().join("payload");
-                let check = fs::canonicalize(&payload)
-                    .map_err(Into::into)
-                    .and_then(|path| check_replacement_tree(&path, admin));
-                if let Err(e) = check {
+                if let Err(e) = check_staged_payload(&stage, admin) {
                     return fail(format!(
                         "UI is active; old web tree retained at {}: {e}",
                         stage.keep().display()

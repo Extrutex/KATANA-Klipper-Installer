@@ -414,6 +414,8 @@ def test_menu_uses_rust_reuse_decision_for_overwrite(sandbox, unusable, approve)
     selected = os.environ.get("KATANA_RUST_BIN")
     if not selected:
         pytest.skip("set KATANA_RUST_BIN for the real installer plan")
+    (sandbox / "nginx").mkdir()
+    (sandbox / "nginx/nginx.conf").write_text("events {} http { include sites-enabled/*; }")
     web = sandbox / "mainsail"
     web.mkdir(mode=0o755)
     index = web / "index.html"
