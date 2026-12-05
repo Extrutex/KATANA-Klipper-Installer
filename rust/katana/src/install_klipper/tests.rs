@@ -1,0 +1,1063 @@
+use super::system::{Cmd, Output, System};
+use super::*;
+use std::cell::{Cell, RefCell};
+use std::os::unix::fs::symlink;
+use tempfile::TempDir;
+
+// Recording host: git, virtualenv, pip, apt-get, sudo, systemctl and journalctl
+// are never executed. Every absolute operand must be below the fixture root.
+type Recorded = (String, Duration, Vec<(&'static str, &'static str)>);
+type Case = (&'static str, fn(&Env), &'static str);
+
+struct Fake {
+    root: PathBuf,
+    euid: u32,
+    id_uid: Option<u32>,
+    calls: RefCell<Vec<String>>,
+    commands: RefCell<Vec<Recorded>>,
+    failing: RefCell<Vec<&'static str>>,
+    hanging: RefCell<Vec<&'static str>>,
+    enabled: RefCell<String>,
+    active: Cell<bool>,
+    starts: Cell<bool>,
+    incomplete_clone: Cell<bool>,
+}
+
+impl Fake {
+    fn new(root: &Path, euid: u32) -> Self {
+        Self {
+            root: root.to_owned(),
+            euid,
+            id_uid: Some(euid),
+            calls: RefCell::default(),
+            commands: RefCell::default(),
+            failing: RefCell::default(),
+            hanging: RefCell::default(),
+            enabled: RefCell::new("not-found".into()),
+            active: Cell::new(false),
+            starts: Cell::new(true),
+            incomplete_clone: Cell::new(false),
+        }
+    }
+    fn fail(&self, prefix: &'static str) {
+        self.failing.borrow_mut().push(prefix);
+    }
+    fn calls(&self) -> Vec<String> {
+        self.calls.borrow().clone()
+    }
+    fn render(&self, cmd: &Cmd) -> String {
+        let root = self.root.to_string_lossy().into_owned();
+        let mut words = vec![cmd.program.to_string_lossy().into_owned()];
+        words.extend(cmd.args.iter().map(|a| a.to_string_lossy().into_owned()));
+        let mut call = words
+            .into_iter()
+            .map(|w| {
+                let w = w.replace(&root, "@");
+                match w.find(".katana-clone-") {
+                    Some(i) => {
+                        let rest = &w[i..];
+                        let end = rest.find('/').unwrap_or(rest.len());
+                        format!("{}.katana-clone-*{}", &w[..i], &rest[end..])
+                    }
+                    None => w,
+                }
+            })
+            .collect::<Vec<_>>()
+            .join(" ");
+        if cmd.privileged {
+            call = format!("sudo {call}");
+        }
+        call
+    }
+}
+
+fn ok(stdout: impl Into<String>) -> Result<Output> {
+    Ok(Output {
+        success: true,
+        status: "exit status: 0".into(),
+        stdout: stdout.into(),
+    })
+}
+
+impl System for Fake {
+    fn euid(&self) -> u32 {
+        self.euid
+    }
+    fn pause(&self, _: Duration) {}
+    fn progress(&self, _: &str) {}
+    fn exec(&self, cmd: &Cmd, _capture: bool) -> Result<Output> {
+        for a in &cmd.args {
+            let p = Path::new(a);
+            if p.is_absolute() {
+                assert!(p.starts_with(&self.root), "operand outside fixture: {p:?}");
+            }
+        }
+        let call = self.render(cmd);
+        self.calls.borrow_mut().push(call.clone());
+        self.commands
+            .borrow_mut()
+            .push((call.clone(), cmd.timeout, cmd.env.clone()));
+        if self.hanging.borrow().iter().any(|p| call.starts_with(p)) {
+            return fail(format!(
+                "{} timed out after {} s",
+                cmd.label(),
+                cmd.timeout.as_secs()
+            ));
+        }
+        if self.failing.borrow().iter().any(|p| call.starts_with(p)) {
+            return Ok(Output {
+                success: false,
+                status: "exit status: 1".into(),
+                stdout: String::new(),
+            });
+        }
+        let program = cmd.program.to_string_lossy().into_owned();
+        let a: Vec<&Path> = cmd.args.iter().map(Path::new).collect();
+        match program.as_str() {
+            "id" => {
+                return match self.id_uid {
+                    Some(uid) => ok(format!("{uid}\n")),
+                    None => Ok(Output {
+                        success: false,
+                        status: "exit status: 1".into(),
+                        stdout: String::new(),
+                    }),
+                }
+            }
+            "git" => {
+                let dest = a.last().unwrap();
+                let origin = a[a.len() - 2].to_string_lossy();
+                let files = if origin.contains("moonraker") {
+                    Component::Moonraker.checkout_files()
+                } else {
+                    Component::Klipper.checkout_files()
+                };
+                for f in files
+                    .iter()
+                    .take(if self.incomplete_clone.get() { 1 } else { 2 })
+                {
+                    let path = dest.join(f);
+                    fs::create_dir_all(path.parent().unwrap())?;
+                    fs::write(path, "fixture")?;
+                }
+            }
+            "virtualenv" => {
+                let python = a.last().unwrap().join("bin/python");
+                fs::create_dir_all(python.parent().unwrap())?;
+                fs::write(&python, "#!/bin/sh\n")?;
+                fs::set_permissions(&python, fs::Permissions::from_mode(0o755))?;
+            }
+            "tee" => fs::write(a[1], cmd.input.as_deref().unwrap())?,
+            "chmod" => fs::set_permissions(a[2], fs::Permissions::from_mode(0o644))?,
+            "cp" => {
+                fs::copy(a[2], a[3])?;
+            }
+            "rm" => fs::remove_file(a[2])?,
+            "mkdir" => {
+                for d in &a[2..] {
+                    fs::create_dir_all(d)?;
+                }
+            }
+            "journalctl" => return ok("moonraker[1]: boom\n"),
+            "systemctl" => match a[0].to_str().unwrap() {
+                "is-enabled" => return ok(format!("{}\n", self.enabled.borrow())),
+                "is-active" if a.len() == 2 => {
+                    return ok(if self.active.get() {
+                        "active\n"
+                    } else {
+                        "inactive\n"
+                    })
+                }
+                "is-active" => {
+                    return Ok(Output {
+                        success: self.active.get(),
+                        status: String::new(),
+                        stdout: String::new(),
+                    })
+                }
+                "enable" => *self.enabled.borrow_mut() = "enabled".into(),
+                "disable" => *self.enabled.borrow_mut() = "disabled".into(),
+                "restart" => self.active.set(self.starts.get()),
+                "stop" => self.active.set(false),
+                "daemon-reload" | "apt-get" => {}
+                other => panic!("unexpected systemctl {other}"),
+            },
+            p if p.ends_with("/bin/python") => assert!(Path::new(p).is_file()),
+            "apt-get" => {}
+            other => panic!("unexpected program {other}"),
+        }
+        ok("")
+    }
+}
+
+struct Env {
+    _dir: TempDir,
+    root: PathBuf,
+    fake: Fake,
+}
+
+impl Env {
+    fn new() -> Self {
+        let dir = TempDir::new().unwrap();
+        let root = fs::canonicalize(dir.path()).unwrap();
+        for d in ["home", "systemd"] {
+            fs::create_dir(root.join(d)).unwrap();
+        }
+        let mut uid = fs::metadata(root.join("home")).unwrap().uid();
+        if uid == 0 {
+            // Tests running as root model an ordinary account.
+            std::os::unix::fs::chown(root.join("home"), Some(1000), None).unwrap();
+            uid = 1000;
+        }
+        let fake = Fake::new(&root, uid);
+        Self {
+            _dir: dir,
+            root,
+            fake,
+        }
+    }
+    fn p(&self, rel: &str) -> PathBuf {
+        self.root.join(rel)
+    }
+    fn args(&self, c: Component, extra: &[&str]) -> Vec<String> {
+        let r = self.root.display();
+        let mut args = vec![
+            "--home".to_owned(),
+            format!("{r}/home"),
+            "--data-dir".into(),
+            format!("{r}/home/printer_data"),
+            "--service".into(),
+            c.name().into(),
+            "--user".into(),
+            "pi".into(),
+            "--systemd-dir".into(),
+            format!("{r}/systemd"),
+            "--log-file".into(),
+            format!("{r}/install.log"),
+        ];
+        if c == Component::Moonraker {
+            args.extend([
+                "--port".into(),
+                "7125".into(),
+                "--polkit-dir".into(),
+                format!("{r}/polkit"),
+            ]);
+        }
+        args.extend(extra.iter().map(|s| s.to_string()));
+        args
+    }
+    fn options(&self, c: Component, extra: &[&str]) -> Options {
+        Options::parse(c, &self.args(c, extra)).unwrap()
+    }
+    fn apply(&self, c: Component, overwrite: bool) -> Result<String> {
+        install(
+            &self.options(c, &["--yes"]),
+            &self.fake,
+            overwrite,
+            1700000000,
+        )
+    }
+    fn plan(&self, c: Component, overwrite: bool) -> Result<String> {
+        install(&self.options(c, &["--dry-run"]), &self.fake, overwrite, 0)
+    }
+    // An existing complete checkout and virtualenv, as after an earlier run.
+    fn installed(&self, c: Component) {
+        for f in c.checkout_files() {
+            let path = self.p("home").join(c.name()).join(f);
+            fs::create_dir_all(path.parent().unwrap()).unwrap();
+            fs::write(path, "existing").unwrap();
+        }
+        let python = self.p("home").join(c.env_name()).join("bin/python");
+        fs::create_dir_all(python.parent().unwrap()).unwrap();
+        fs::write(&python, "").unwrap();
+        fs::set_permissions(&python, fs::Permissions::from_mode(0o755)).unwrap();
+    }
+    fn tree(&self) -> Vec<PathBuf> {
+        let mut out = Vec::new();
+        let mut pending = vec![self.root.clone()];
+        while let Some(dir) = pending.pop() {
+            for e in fs::read_dir(dir).unwrap() {
+                let path = e.unwrap().path();
+                if path.is_dir() && !path.is_symlink() {
+                    pending.push(path.clone());
+                }
+                out.push(path);
+            }
+        }
+        out.sort();
+        out
+    }
+}
+
+fn err(r: Result<String>) -> String {
+    r.expect_err("expected a refusal").to_string()
+}
+
+fn klipper_sequence() -> Vec<&'static str> {
+    vec![
+        "id -u -- pi",
+        "id -u -- pi",
+        "sudo apt-get -o DPkg::Lock::Timeout=60 update -qq",
+        "sudo apt-get -o DPkg::Lock::Timeout=60 install -y virtualenv python3-dev libffi-dev build-essential libncurses-dev libusb-dev avrdude gcc-avr binutils-avr avr-libc stm32flash libnewlib-arm-none-eabi gcc-arm-none-eabi binutils-arm-none-eabi libusb-1.0-0-dev",
+        "git -c http.lowSpeedLimit=1000 -c http.lowSpeedTime=60 clone -- https://github.com/Klipper3d/klipper.git @/home/.katana-clone-*/klipper",
+        "virtualenv -p python3 -- @/home/klippy-env",
+        "@/home/klippy-env/bin/python -m pip install --disable-pip-version-check --no-input --timeout 60 -r @/home/klipper/scripts/klippy-requirements.txt",
+        "systemctl is-enabled klipper",
+        "systemctl is-active klipper",
+        "sudo tee -- @/systemd/klipper.service",
+        "sudo chmod 0644 -- @/systemd/klipper.service",
+        "sudo systemctl daemon-reload",
+        "sudo systemctl enable klipper",
+        "sudo systemctl restart klipper",
+    ]
+}
+
+#[test]
+fn klipper_fresh_install_matches_bash_sequence_and_files() {
+    let env = Env::new();
+    let detail = env.apply(Component::Klipper, false).unwrap();
+    assert_eq!(env.fake.calls(), klipper_sequence());
+    assert!(
+        detail.starts_with("Klipper instance 'klipper' ready"),
+        "{detail}"
+    );
+    let home = env.p("home");
+    let data = home.join("printer_data");
+    let unit = fs::read_to_string(env.p("systemd/klipper.service")).unwrap();
+    assert!(unit.contains("User=pi\n"));
+    assert!(unit.contains(&format!(
+        "ExecStart={h}/klippy-env/bin/python {h}/klipper/klippy/klippy.py {d}/config/printer.cfg -l {d}/logs/klippy.log -a {d}/comms/klippy.sock\n",
+        h = home.display(),
+        d = data.display()
+    )));
+    for d in ["config", "logs", "comms", "gcodes"] {
+        assert!(data.join(d).is_dir());
+    }
+    assert!(!data.join("systemd").exists());
+    assert_eq!(
+        fs::read_to_string(data.join("config/printer.cfg")).unwrap(),
+        PRINTER_CFG
+    );
+    assert!(home.join("klipper/klippy/klippy.py").is_file());
+    assert!(!fs::read_dir(&home).unwrap().any(|e| e
+        .unwrap()
+        .file_name()
+        .to_string_lossy()
+        .starts_with(".katana-clone-")));
+}
+
+#[test]
+fn network_commands_carry_deadlines_and_no_prompts() {
+    let env = Env::new();
+    env.apply(Component::Moonraker, false).unwrap();
+    for (call, timeout, vars) in env.fake.commands.borrow().iter() {
+        assert!(timeout.as_secs() > 0 && timeout.as_secs() <= 3600, "{call}");
+        if call.starts_with("git ") {
+            assert!(
+                call.contains("http.lowSpeedLimit=1000") && call.contains("http.lowSpeedTime=60")
+            );
+            assert_eq!(vars, &[("GIT_TERMINAL_PROMPT", "0")]);
+        }
+        if call.contains(" -m pip ") {
+            assert!(
+                call.contains("--timeout 60") && call.contains("--no-input"),
+                "{call}"
+            );
+        }
+        if call.contains("apt-get") {
+            assert!(call.contains("DPkg::Lock::Timeout=60"));
+        }
+    }
+}
+
+#[test]
+fn plan_runs_only_the_account_lookup_and_writes_nothing() {
+    for c in [Component::Klipper, Component::Moonraker] {
+        let env = Env::new();
+        let before = env.tree();
+        let detail = env.plan(c, false).unwrap();
+        assert_eq!(env.fake.calls(), ["id -u -- pi"]);
+        assert_eq!(env.tree(), before);
+        assert!(detail.starts_with("Plan: clone "), "{detail}");
+        assert!(detail.contains(&format!(
+            "create {}",
+            env.p("systemd")
+                .join(format!("{}.service", c.name()))
+                .display()
+        )));
+    }
+}
+
+#[test]
+fn second_run_reuses_checkout_and_leaves_identical_unit_alone() {
+    let env = Env::new();
+    env.apply(Component::Klipper, false).unwrap();
+    let cfg = env.p("home/printer_data/config/printer.cfg");
+    fs::write(&cfg, "[printer]\nkinematics: corexy\n").unwrap();
+    env.fake.calls.borrow_mut().clear();
+    let detail = env.apply(Component::Klipper, false).unwrap();
+    let calls = env.fake.calls();
+    assert!(!calls
+        .iter()
+        .any(|c| c.starts_with("git") || c.starts_with("virtualenv") || c.contains("tee")));
+    // Requirements are installed again: a half-provisioned venv is repaired.
+    assert!(calls.iter().any(|c| c.contains("-m pip install")));
+    assert!(calls.contains(&"sudo systemctl enable klipper".to_owned()));
+    assert!(detail.contains("unchanged"), "{detail}");
+    assert_eq!(
+        fs::read_to_string(cfg).unwrap(),
+        "[printer]\nkinematics: corexy\n"
+    );
+}
+
+#[test]
+fn klipper_dependency_failure_stops_before_any_change() {
+    let env = Env::new();
+    env.fake
+        .fail("sudo apt-get -o DPkg::Lock::Timeout=60 install");
+    let e = err(env.apply(Component::Klipper, false));
+    assert!(e.contains("required build dependencies are missing"), "{e}");
+    assert!(!env.p("home/klipper").exists() && !env.p("systemd/klipper.service").exists());
+    assert!(!env.p("home/printer_data").exists());
+}
+
+#[test]
+fn package_list_failure_is_a_warning() {
+    let env = Env::new();
+    env.fake
+        .fail("sudo apt-get -o DPkg::Lock::Timeout=60 update");
+    let detail = env.apply(Component::Klipper, false).unwrap();
+    assert!(
+        detail.contains("warnings: package list update failed"),
+        "{detail}"
+    );
+}
+
+#[test]
+fn moonraker_package_failure_is_tolerated_like_bash() {
+    let env = Env::new();
+    env.fake.active.set(false);
+    env.fake
+        .fail("sudo apt-get -o DPkg::Lock::Timeout=60 install");
+    let detail = env.apply(Component::Moonraker, false).unwrap();
+    assert!(
+        detail.contains("some Moonraker system packages were unavailable"),
+        "{detail}"
+    );
+}
+
+#[test]
+fn failed_or_timed_out_clone_leaves_no_checkout() {
+    for hang in [false, true] {
+        let env = Env::new();
+        if hang {
+            env.fake.hanging.borrow_mut().push("git ");
+        } else {
+            env.fake.fail("git ");
+        }
+        let e = err(env.apply(Component::Klipper, false));
+        assert!(
+            e.contains("cloning https://github.com/Klipper3d/klipper.git failed"),
+            "{e}"
+        );
+        assert_eq!(e.contains("timed out after 900 s"), hang, "{e}");
+        let names: Vec<String> = fs::read_dir(env.p("home"))
+            .unwrap()
+            .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
+            .collect();
+        assert!(names.is_empty(), "{names:?}");
+        assert!(!env.fake.calls().iter().any(|c| c.starts_with("virtualenv")));
+    }
+}
+
+#[test]
+fn incomplete_clone_is_not_moved_into_place() {
+    let env = Env::new();
+    env.fake.incomplete_clone.set(true);
+    let e = err(env.apply(Component::Klipper, false));
+    assert!(
+        e.contains("lacks klippy/klippy.py or scripts/klippy-requirements.txt"),
+        "{e}"
+    );
+    assert!(!env.p("home/klipper").exists());
+}
+
+#[test]
+fn foreign_directories_are_refused_in_plan_and_apply() {
+    let cases: [Case; 4] = [
+        (
+            "klipper",
+            |e| fs::create_dir_all(e.p("home/klipper/src")).unwrap(),
+            "is not a Klipper checkout",
+        ),
+        (
+            "env",
+            |e| fs::create_dir_all(e.p("home/klippy-env")).unwrap(),
+            "has no bin/python",
+        ),
+        (
+            "data",
+            |e| {
+                fs::create_dir_all(e.p("home/printer_data")).unwrap();
+                fs::write(e.p("home/printer_data/logs"), "").unwrap();
+            },
+            "is not a directory",
+        ),
+        (
+            "unit symlink",
+            |e| symlink("/dev/null", e.p("systemd/klipper.service")).unwrap(),
+            "masked or linked",
+        ),
+    ];
+    for (name, setup, message) in cases {
+        let env = Env::new();
+        setup(&env);
+        let before = env.tree();
+        for overwrite in [false, true] {
+            assert!(
+                err(env.plan(Component::Klipper, overwrite)).contains(message),
+                "{name}"
+            );
+            assert!(
+                err(env.apply(Component::Klipper, overwrite)).contains(message),
+                "{name}"
+            );
+        }
+        assert_eq!(env.tree(), before, "{name}");
+        assert!(
+            env.fake.calls().iter().all(|c| c == "id -u -- pi"),
+            "{name}"
+        );
+    }
+}
+
+#[test]
+fn account_checks_refuse_root_strangers_and_foreign_homes() {
+    let env = Env::new();
+    let uid = env.fake.euid;
+    let mut fake = Fake::new(&env.root, 0);
+    fake.id_uid = Some(0);
+    let o = env.options(Component::Klipper, &["--yes"]);
+    assert!(err(install(&o, &fake, false, 0)).contains("refusing to install as root"));
+    let mut fake = Fake::new(&env.root, uid);
+    fake.id_uid = Some(uid + 1);
+    assert!(err(install(&o, &fake, false, 0)).contains("--user pi is not the invoking account"));
+    fake.id_uid = None;
+    assert!(err(install(&o, &fake, false, 0)).contains("is not the invoking account"));
+    let fake = Fake::new(&env.root, uid + 1);
+    assert!(err(install(&o, &fake, false, 0)).contains("owned by the invoking account"));
+}
+
+#[test]
+fn apply_requires_yes_and_runs_nothing_without_it() {
+    let env = Env::new();
+    let o = env.options(Component::Klipper, &[]);
+    assert_eq!(
+        err(install(&o, &env.fake, true, 0)),
+        "installation requires --yes"
+    );
+    assert!(env.fake.calls().is_empty());
+}
+
+#[test]
+fn pip_failure_removes_a_new_virtualenv_but_keeps_an_existing_one() {
+    let env = Env::new();
+    env.fake.fail("@/home/klippy-env/bin/python");
+    let e = err(env.apply(Component::Klipper, false));
+    assert!(
+        e.contains("Klipper requirements installation failed"),
+        "{e}"
+    );
+    assert!(!env.p("home/klippy-env").exists());
+    assert!(env.p("home/klipper").is_dir(), "a complete clone is kept");
+    assert!(!env.p("systemd/klipper.service").exists());
+
+    let env = Env::new();
+    env.installed(Component::Klipper);
+    env.fake.fail("@/home/klippy-env/bin/python");
+    err(env.apply(Component::Klipper, false));
+    assert!(env.p("home/klippy-env/bin/python").is_file());
+}
+
+#[test]
+fn virtualenv_failure_is_fatal() {
+    let env = Env::new();
+    env.fake.fail("virtualenv");
+    let e = err(env.apply(Component::Klipper, false));
+    assert!(
+        e.contains("virtualenv @/home/klippy-env failed") || e.contains("virtualenv"),
+        "{e}"
+    );
+    assert!(!env.p("home/klippy-env").exists());
+}
+
+#[test]
+fn changed_unit_needs_overwrite_and_is_backed_up() {
+    let env = Env::new();
+    env.installed(Component::Klipper);
+    let unit = env.p("systemd/klipper.service");
+    fs::write(&unit, "[Service]\nExecStart=/opt/other\n").unwrap();
+    let e = err(env.plan(Component::Klipper, false));
+    assert!(
+        e.contains("requires KATANA_ALLOW_DESTRUCTIVE=overwrite") && e.contains("klipper.service"),
+        "{e}"
+    );
+    err(env.apply(Component::Klipper, false));
+    assert_eq!(
+        fs::read_to_string(&unit).unwrap(),
+        "[Service]\nExecStart=/opt/other\n"
+    );
+    assert!(env
+        .plan(Component::Klipper, true)
+        .unwrap()
+        .contains("replace "));
+    let detail = env.apply(Component::Klipper, true).unwrap();
+    assert!(detail.contains("previous files at"), "{detail}");
+    assert_eq!(
+        fs::read_to_string(backup_path(&unit)).unwrap(),
+        "[Service]\nExecStart=/opt/other\n"
+    );
+    assert!(fs::read_to_string(&unit).unwrap().contains("klippy.py"));
+}
+
+#[test]
+fn enable_failure_rolls_back_a_new_unit() {
+    let env = Env::new();
+    env.fake.fail("sudo systemctl enable");
+    let e = err(env.apply(Component::Klipper, false));
+    assert!(
+        e.contains("could not enable klipper") && e.contains("restored"),
+        "{e}"
+    );
+    assert!(!env.p("systemd/klipper.service").exists());
+    let calls = env.fake.calls();
+    let tail: Vec<&str> = calls
+        .iter()
+        .rev()
+        .take(3)
+        .rev()
+        .map(String::as_str)
+        .collect();
+    assert_eq!(
+        tail,
+        [
+            "sudo systemctl stop klipper",
+            "sudo rm -f -- @/systemd/klipper.service",
+            "sudo systemctl daemon-reload"
+        ]
+    );
+}
+
+#[test]
+fn enable_failure_restores_a_replaced_unit_and_running_service() {
+    let env = Env::new();
+    env.installed(Component::Klipper);
+    let unit = env.p("systemd/klipper.service");
+    fs::write(&unit, "old unit\n").unwrap();
+    *env.fake.enabled.borrow_mut() = "enabled".into();
+    env.fake.active.set(true);
+    env.fake.fail("sudo systemctl enable");
+    let e = err(env.apply(Component::Klipper, true));
+    assert!(e.contains("restored"), "{e}");
+    assert_eq!(fs::read_to_string(&unit).unwrap(), "old unit\n");
+    let calls = env.fake.calls();
+    assert!(
+        !calls.iter().any(
+            |c| c.starts_with("sudo systemctl disable") || c.starts_with("sudo systemctl stop")
+        ),
+        "{calls:?}"
+    );
+    assert_eq!(calls.last().unwrap(), "sudo systemctl restart klipper");
+}
+
+#[test]
+fn failed_rollback_names_the_backup() {
+    let env = Env::new();
+    env.installed(Component::Klipper);
+    let unit = env.p("systemd/klipper.service");
+    fs::write(&unit, "old unit\n").unwrap();
+    env.fake.fail("sudo systemctl enable");
+    env.fake.fail("sudo systemctl daemon-reload");
+    let e = err(env.apply(Component::Klipper, true));
+    assert!(
+        e.contains("rollback incomplete") && e.contains("klipper.service.katana-bak"),
+        "{e}"
+    );
+}
+
+#[test]
+fn klipper_start_failure_is_tolerated_like_bash() {
+    let env = Env::new();
+    env.fake.fail("sudo systemctl restart");
+    let detail = env.apply(Component::Klipper, false).unwrap();
+    assert!(detail.contains("did not start yet"), "{detail}");
+    assert!(env.p("systemd/klipper.service").is_file());
+}
+
+#[test]
+fn existing_printer_cfg_and_dangling_symlink_are_never_written() {
+    let env = Env::new();
+    let config = env.p("home/printer_data/config");
+    fs::create_dir_all(&config).unwrap();
+    symlink(env.p("elsewhere.cfg"), config.join("printer.cfg")).unwrap();
+    let detail = env.apply(Component::Klipper, false).unwrap();
+    assert!(detail.contains("kept "), "{detail}");
+    assert!(!env.p("elsewhere.cfg").exists());
+}
+
+fn moonraker_tail() -> Vec<&'static str> {
+    vec![
+        "systemctl is-enabled moonraker",
+        "systemctl is-active moonraker",
+        "sudo mkdir -p -- @/polkit/rules.d @/polkit/localauthority/50-local.d",
+        "sudo tee -- @/systemd/moonraker.service",
+        "sudo chmod 0644 -- @/systemd/moonraker.service",
+        "sudo tee -- @/polkit/rules.d/moonraker.rules",
+        "sudo chmod 0644 -- @/polkit/rules.d/moonraker.rules",
+        "sudo tee -- @/polkit/localauthority/50-local.d/moonraker.pkla",
+        "sudo chmod 0644 -- @/polkit/localauthority/50-local.d/moonraker.pkla",
+        "sudo systemctl daemon-reload",
+        "sudo systemctl enable moonraker",
+        "sudo systemctl restart moonraker",
+        "systemctl is-active --quiet moonraker",
+    ]
+}
+
+#[test]
+fn moonraker_fresh_install_writes_config_unit_and_polkit() {
+    let env = Env::new();
+    let detail = env.apply(Component::Moonraker, false).unwrap();
+    assert!(
+        detail.starts_with("Moonraker 'moonraker' is running on port 7125"),
+        "{detail}"
+    );
+    let calls = env.fake.calls();
+    assert_eq!(&calls[4..7], [
+        "git -c http.lowSpeedLimit=1000 -c http.lowSpeedTime=60 clone -- https://github.com/Arksine/moonraker.git @/home/.katana-clone-*/moonraker",
+        "virtualenv -p python3 -- @/home/moonraker-env",
+        "@/home/moonraker-env/bin/python -m pip install --disable-pip-version-check --no-input --timeout 60 --upgrade pip setuptools wheel",
+    ]);
+    assert_eq!(&calls[8..], moonraker_tail());
+    let data = env.p("home/printer_data");
+    let conf = fs::read_to_string(data.join("config/moonraker.conf")).unwrap();
+    assert!(conf.contains("port = 7125\n"));
+    assert!(conf.contains(&format!(
+        "klippy_uds_address = {}/comms/klippy.sock\n",
+        data.display()
+    )));
+    assert!(data.join("systemd").is_dir());
+    let rules = fs::read_to_string(env.p("polkit/rules.d/moonraker.rules")).unwrap();
+    assert!(rules.contains("subject.user == \"pi\")"));
+    let pkla =
+        fs::read_to_string(env.p("polkit/localauthority/50-local.d/moonraker.pkla")).unwrap();
+    assert!(pkla.contains("Identity=unix-user:pi\n"));
+    let unit = fs::read_to_string(env.p("systemd/moonraker.service")).unwrap();
+    assert!(unit.contains(&format!("-d {}\n", data.display())));
+}
+
+#[test]
+fn moonraker_conf_valid_is_kept_broken_is_preserved() {
+    let env = Env::new();
+    let config = env.p("home/printer_data/config");
+    fs::create_dir_all(&config).unwrap();
+    let conf = config.join("moonraker.conf");
+    let valid =
+        "[server]\nhost: 0.0.0.0\nport: 7200\n\n[authorization]\ntrusted_clients:\n  127.0.0.1\n";
+    fs::write(&conf, valid).unwrap();
+    assert!(env
+        .plan(Component::Moonraker, false)
+        .unwrap()
+        .contains("keep "));
+    env.apply(Component::Moonraker, false).unwrap();
+    assert_eq!(fs::read_to_string(&conf).unwrap(), valid);
+
+    fs::write(&conf, "no section here\n").unwrap();
+    assert!(env
+        .plan(Component::Moonraker, false)
+        .unwrap()
+        .contains("regenerate "));
+    let detail = env.apply(Component::Moonraker, false).unwrap();
+    assert!(
+        detail.contains("existing moonraker.conf was invalid"),
+        "{detail}"
+    );
+    assert_eq!(
+        fs::read_to_string(config.join("moonraker.conf.broken.1700000000")).unwrap(),
+        "no section here\n"
+    );
+    assert!(fs::read_to_string(&conf).unwrap().contains("port = 7125"));
+}
+
+#[test]
+fn unreadable_or_special_moonraker_conf_is_left_unchanged() {
+    let env = Env::new();
+    let config = env.p("home/printer_data/config");
+    fs::create_dir_all(config.join("moonraker.conf")).unwrap();
+    assert!(err(env.plan(Component::Moonraker, false)).contains("is not a regular file"));
+    fs::remove_dir(config.join("moonraker.conf")).unwrap();
+    if rustix::process::geteuid().as_raw() != 0 {
+        let conf = config.join("moonraker.conf");
+        fs::write(&conf, "[server]\n").unwrap();
+        fs::set_permissions(&conf, fs::Permissions::from_mode(0o000)).unwrap();
+        let e = err(env.apply(Component::Moonraker, false));
+        assert!(e.contains("leaving it unchanged"), "{e}");
+        assert!(env.fake.calls().iter().all(|c| c == "id -u -- pi"));
+        fs::set_permissions(&conf, fs::Permissions::from_mode(0o644)).unwrap();
+        assert_eq!(fs::read_dir(&config).unwrap().count(), 1);
+    }
+}
+
+#[test]
+fn moonraker_bootstrap_failure_removes_new_virtualenv() {
+    let env = Env::new();
+    env.fake.fail("@/home/moonraker-env/bin/python -m pip install --disable-pip-version-check --no-input --timeout 60 --upgrade");
+    let e = err(env.apply(Component::Moonraker, false));
+    assert!(e.contains("cannot bootstrap pip/setuptools/wheel"), "{e}");
+    assert!(!env.p("home/moonraker-env").exists());
+    assert!(!env.p("systemd/moonraker.service").exists());
+}
+
+#[test]
+fn moonraker_health_failure_reports_journal_and_rolls_back() {
+    let env = Env::new();
+    env.fake.starts.set(false);
+    let e = err(env.apply(Component::Moonraker, false));
+    assert!(
+        e.contains("did not come up within 15 s") && e.contains("moonraker[1]: boom"),
+        "{e}"
+    );
+    assert!(e.contains("restored"), "{e}");
+    let calls = env.fake.calls();
+    assert_eq!(
+        calls
+            .iter()
+            .filter(|c| *c == "systemctl is-active --quiet moonraker")
+            .count(),
+        15
+    );
+    assert!(!env.p("systemd/moonraker.service").exists());
+    assert!(!env.p("polkit/rules.d/moonraker.rules").exists());
+    let tail: Vec<&str> = calls
+        .iter()
+        .rev()
+        .take(6)
+        .rev()
+        .map(String::as_str)
+        .collect();
+    assert_eq!(
+        tail,
+        [
+            "sudo systemctl stop moonraker",
+            "sudo systemctl disable moonraker",
+            "sudo rm -f -- @/polkit/localauthority/50-local.d/moonraker.pkla",
+            "sudo rm -f -- @/polkit/rules.d/moonraker.rules",
+            "sudo rm -f -- @/systemd/moonraker.service",
+            "sudo systemctl daemon-reload",
+        ]
+    );
+    // A clean rerun is possible: nothing is left that needs consent.
+    env.fake.starts.set(true);
+    env.apply(Component::Moonraker, false).unwrap();
+}
+
+#[test]
+fn moonraker_health_failure_restores_previous_working_service() {
+    let env = Env::new();
+    env.installed(Component::Moonraker);
+    fs::write(env.p("systemd/moonraker.service"), "previous unit\n").unwrap();
+    *env.fake.enabled.borrow_mut() = "enabled".into();
+    env.fake.active.set(true);
+    env.fake.starts.set(false);
+    let e = err(env.apply(Component::Moonraker, true));
+    assert!(e.contains("restored"), "{e}");
+    assert_eq!(
+        fs::read_to_string(env.p("systemd/moonraker.service")).unwrap(),
+        "previous unit\n"
+    );
+    assert_eq!(
+        env.fake.calls().last().unwrap(),
+        "sudo systemctl restart moonraker"
+    );
+}
+
+#[test]
+fn changed_polkit_rule_needs_overwrite() {
+    let env = Env::new();
+    fs::create_dir_all(env.p("polkit/rules.d")).unwrap();
+    fs::write(env.p("polkit/rules.d/moonraker.rules"), "// other rule\n").unwrap();
+    let e = err(env.plan(Component::Moonraker, false));
+    assert!(
+        e.contains("moonraker.rules requires KATANA_ALLOW_DESTRUCTIVE=overwrite"),
+        "{e}"
+    );
+    let plan = env.plan(Component::Moonraker, true).unwrap();
+    assert!(
+        plan.contains("replace ") && plan.contains("moonraker.rules"),
+        "{plan}"
+    );
+}
+
+#[test]
+fn held_lock_refuses_apply() {
+    let env = Env::new();
+    let home = File::open(env.p("home")).unwrap();
+    rustix::fs::flock(&home, rustix::fs::FlockOperation::NonBlockingLockExclusive).unwrap();
+    let e = err(env.apply(Component::Klipper, false));
+    assert!(e.contains("another installation running"), "{e}");
+    assert!(!env.fake.calls().iter().any(|c| c.starts_with("sudo")));
+}
+
+#[test]
+fn log_file_must_not_be_a_symlink() {
+    let env = Env::new();
+    symlink(env.p("elsewhere"), env.p("install.log")).unwrap();
+    assert!(err(env.plan(Component::Klipper, false)).contains("must be a regular file"));
+    assert!(open_log(&env.p("install.log")).is_err());
+    assert!(!env.p("elsewhere").exists());
+}
+
+#[test]
+fn data_dir_symlink_into_checkout_is_refused() {
+    let env = Env::new();
+    env.installed(Component::Klipper);
+    symlink(env.p("home/klipper"), env.p("data")).unwrap();
+    let mut args = env.args(Component::Klipper, &["--dry-run"]);
+    args[3] = env.p("data/printer_data").display().to_string();
+    let o = Options::parse(Component::Klipper, &args).unwrap();
+    assert!(err(install(&o, &env.fake, false, 0)).contains("resolves into the checkout"));
+}
+
+#[test]
+fn option_parsing_rejects_unsafe_or_missing_values() {
+    let env = Env::new();
+    let base = env.args(Component::Moonraker, &[]);
+    let replace = |flag: &str, value: &str| {
+        let mut args = base.clone();
+        let i = args.iter().position(|a| a == flag).unwrap();
+        args[i + 1] = value.into();
+        Options::parse(Component::Moonraker, &args)
+            .err()
+            .unwrap_or_default()
+    };
+    assert!(replace("--port", "80").contains("1024"));
+    assert!(replace("--port", "seven").contains("1024"));
+    assert!(replace("--home", "relative").contains("absolute path"));
+    assert!(replace("--home", "/home/p i").contains("absolute path"));
+    assert!(replace("--data-dir", "/srv/%h").contains("absolute path"));
+    assert!(replace("--data-dir", "/srv/../etc").contains("absolute path"));
+    assert!(replace("--service", "moon raker").contains("--service"));
+    assert!(replace("--service", "moonraker@1").contains("--service"));
+    assert!(replace("--user", "Pi").contains("--user"));
+    assert!(replace(
+        "--data-dir",
+        &format!("{}/home/klipper", env.root.display())
+    )
+    .is_empty());
+    assert!(replace(
+        "--data-dir",
+        &format!("{}/home/moonraker-env/x", env.root.display())
+    )
+    .contains("overlaps"));
+    assert!(
+        replace("--systemd-dir", &format!("{}/home/sd", env.root.display())).contains("overlap")
+    );
+    assert!(replace(
+        "--log-file",
+        &format!("{}/systemd/x.log", env.root.display())
+    )
+    .contains("managed"));
+    let mut dup = base.clone();
+    dup.extend(["--json".into(), "--json".into()]);
+    assert!(Options::parse(Component::Moonraker, &dup)
+        .err()
+        .unwrap()
+        .contains("duplicate"));
+    let missing: Vec<String> = base.iter().take(base.len() - 2).cloned().collect();
+    assert!(Options::parse(Component::Moonraker, &missing)
+        .err()
+        .unwrap()
+        .contains("--polkit-dir is required"));
+    let klipper = env.args(Component::Klipper, &["--port", "7125"]);
+    assert!(Options::parse(Component::Klipper, &klipper)
+        .err()
+        .unwrap()
+        .contains("unknown option: --port"));
+    let empty = env.args(Component::Klipper, &["--service"]);
+    assert!(Options::parse(Component::Klipper, &empty).is_err());
+}
+
+#[test]
+fn consent_classes_are_whole_tokens() {
+    assert!(overwrite_allowed("flash,overwrite"));
+    assert!(overwrite_allowed("overwrite uninstall"));
+    assert!(!overwrite_allowed("overwrites"));
+    assert!(!overwrite_allowed("all"));
+}
+
+// The binary embeds copies so that the packaged crate source rebuilds alone.
+// These checks keep the copies identical to the files the Bash path uses.
+fn repo_file(rel: &str) -> String {
+    fs::read_to_string(
+        Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../..")
+            .join(rel),
+    )
+    .unwrap()
+}
+
+fn heredoc(script: &str, end: &str, first: &str) -> String {
+    let start = script
+        .find(&format!("<< {end}\n"))
+        .or_else(|| script.find(&format!("<<{end}\n")))
+        .unwrap();
+    let body = &script[script[start..].find('\n').unwrap() + start + 1..];
+    let body = &body[..body.find(&format!("\n{end}\n")).unwrap() + 1];
+    assert!(body.starts_with(first), "{end}: {body}");
+    body.to_owned()
+}
+
+#[test]
+fn embedded_templates_match_the_bash_sources() {
+    assert_eq!(
+        KLIPPER_UNIT,
+        repo_file("configs/templates/services/klipper.service.template")
+    );
+    assert_eq!(
+        MOONRAKER_UNIT,
+        repo_file("configs/templates/services/moonraker.service.template")
+    );
+    let bash = repo_file("modules/engine/install_klipper.sh");
+    let printer = bash.split("<<EOF\n").nth(1).unwrap();
+    assert_eq!(
+        &printer[..printer.find("\nEOF\n").unwrap() + 1],
+        PRINTER_CFG
+    );
+    let conf = bash.split("<<EOF\n").nth(2).unwrap();
+    assert_eq!(
+        &conf[..conf.find("\nEOF\n").unwrap() + 1],
+        MOONRAKER_CONF
+            .replace("{{PORT}}", "$port")
+            .replace("{{DATA_DIR}}", "$data_dir")
+    );
+    assert_eq!(
+        heredoc(&bash, "POLRULES", "// PolicyKit"),
+        POLKIT_RULES.replace("{{USER}}", "$current_user")
+    );
+    assert_eq!(
+        heredoc(&bash, "POLLIT", "[Allow"),
+        POLKIT_PKLA.replace("{{USER}}", "$current_user")
+    );
+}
+
+#[test]
+fn unit_rendering_matches_service_manager_substitutions() {
+    let env = Env::new();
+    let o = env.options(Component::Moonraker, &[]);
+    let unit = o.unit();
+    assert!(!unit.contains("{{"));
+    assert!(unit.ends_with("WantedBy=multi-user.target\n"));
+    assert!(unit.contains(&format!(
+        "WorkingDirectory={}/home/moonraker\n",
+        env.root.display()
+    )));
+}

@@ -10,7 +10,7 @@ rust-version.workspace = true
 [dependencies]
 glob = "0.3.4"
 md-5 = "0.10.6"
-rustix = { version = "1.1", features = ["fs"] }
+rustix = { version = "1.1", features = ["fs", "process"] }
 sha2 = "0.10.9"
 tempfile = "3.27"
 zip = { version = "9.1", default-features = false, features = ["deflate-flate2-zlib-rs"] }

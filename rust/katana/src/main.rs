@@ -3,13 +3,14 @@
 
 mod config_check;
 mod env_check;
+mod install_klipper;
 mod install_ui;
 mod json;
 mod report;
 
 use std::process::ExitCode;
 
-const USAGE: &str = "usage: katana <command> [--json]\n\ncommands:\n  env-check   host preflight check (reports only, installs nothing)\n  config-check --printer PATH | --moonraker PATH [--json]\n              validate explicit config files (read-only)\n  install-ui --ui {mainsail|fluidd|horizon} --versions-file PATH --home DIR --nginx-dir DIR --nginx-log-dir DIR [--dry-run] [--json] [--yes]\n  version     print the version\n";
+const USAGE: &str = "usage: katana <command> [--json]\n\ncommands:\n  env-check   host preflight check (reports only, installs nothing)\n  config-check --printer PATH | --moonraker PATH [--json]\n              validate explicit config files (read-only)\n  install-ui --ui {mainsail|fluidd|horizon} --versions-file PATH --home DIR --nginx-dir DIR --nginx-log-dir DIR [--dry-run] [--json] [--yes]\n  install-klipper --home DIR --data-dir DIR --service NAME --user NAME --systemd-dir DIR --log-file PATH [--dry-run] [--json] [--yes]\n  install-moonraker --home DIR --data-dir DIR --service NAME --user NAME --port N --systemd-dir DIR --polkit-dir DIR --log-file PATH [--dry-run] [--json] [--yes]\n  version     print the version\n";
 
 fn main() -> ExitCode {
     let args: Vec<String> = std::env::args().skip(1).collect();
@@ -69,6 +70,32 @@ fn main() -> ExitCode {
             }
             Err(msg) => usage_error(&msg),
         },
+        Some(command @ ("install-klipper" | "install-moonraker")) => {
+            let component = if command == "install-klipper" {
+                install_klipper::Component::Klipper
+            } else {
+                install_klipper::Component::Moonraker
+            };
+            match install_klipper::Options::parse(component, &args[1..]) {
+                Ok(options) => {
+                    let report = install_klipper::run_command(&options);
+                    if options.json {
+                        println!("{}", report.to_json().render());
+                    } else {
+                        print!(
+                            "{}",
+                            report.render_text_with_summary(if options.dry_run {
+                                "PLANNED"
+                            } else {
+                                "INSTALLED"
+                            })
+                        );
+                    }
+                    ExitCode::from(u8::from(!report.ready()))
+                }
+                Err(msg) => usage_error(&msg),
+            }
+        }
         Some(other) => usage_error(&format!("unknown command: {other}")),
         None => usage_error("no command given"),
     }
