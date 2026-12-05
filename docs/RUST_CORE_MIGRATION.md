@@ -369,3 +369,41 @@ cases because the local `script` lacks the util-linux interface.
 The mount and package regressions use fixtures. Independent re-review of
 these corrections, hosted CI, ARM verification for this revision and live
 Debian/nginx/systemd and Raspberry Pi acceptance remain pending.
+
+### Fourth review round on `db53cdf`
+
+- Listener inspection handles escaped characters and braced variables in
+  ordinary nginx arguments. A fixture combines a CSS location regex, a braced
+  variable and a quoted response containing a literal `listen 82;`. Plan
+  succeeds and apply selects port 82 after accounting for the real listener on
+  81 and a second server's implicit listener on 80.
+- The main config determines which supported includes contribute listeners.
+  Regression cases toggle each Debian include pattern. An unresolved nested
+  include blocks planning when its file is active. Leaving a stale
+  `conf.d/legacy.conf` outside the active include patterns allows installation.
+- When a Debian nginx package install is pending, preflight accepts a preseeded
+  main config that includes the missing package `mime.types`. Apply reads the
+  file again under the transaction lock. Package fixtures cover both successful
+  installation and a missing MIME file that stops apply before the bundle swap.
+- Bundle-reuse fixtures set directories to `0755` and files to `0644`. Each
+  writable-entry case first verifies that the complete tree qualifies for
+  reuse, then changes one entry and checks that replacement requires consent.
+
+### Local verification after the fourth review
+
+The native format check, Clippy on all targets with warnings denied and the
+offline release build passed. All 57 Rust tests passed under both `umask 0022`
+and `umask 0002`.
+
+| Suite | Release binary selected | Binary unset |
+|---|---:|---:|
+| Five selected pytest files (installer, bridge, config, environment and flash registry) | 165 passed | 134 passed, 31 skipped |
+| Bash web UI | 25 passed | 25 passed |
+| Module integrity | 8 passed | 8 passed |
+| Interaction sweep | 151 passed | 147 passed |
+
+Both module runs passed 173 NEXUS cases in normal Bash and 173 under
+`bash -u`. Both reported the existing guarded `run_can_setup` warning and
+skipped their optional full pytest invocation. The Python connectivity probe
+was blocked locally. The interaction sweeps skipped answered PTY cases because
+the local `script` lacks the util-linux interface.

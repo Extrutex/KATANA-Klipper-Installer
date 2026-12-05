@@ -129,6 +129,11 @@ impl Admin for FakeHost {
                 );
                 let dir = self.nginx_package_dir();
                 fs::create_dir_all(&dir)?;
+                if self.failure.get() != Some("missing package mime")
+                    && !dir.join("mime.types").exists()
+                {
+                    fs::write(dir.join("mime.types"), "types { text/css css; }")?;
+                }
                 if !dir.join("nginx.conf").exists() {
                     fs::write(
                         dir.join("nginx.conf"),
@@ -170,6 +175,16 @@ fn archive(name: &str, link: bool) -> Vec<u8> {
         zip.write_all(b"new").unwrap();
     }
     zip.finish().unwrap().into_inner()
+}
+
+fn reusable_dir(path: &Path) {
+    fs::create_dir(path).unwrap();
+    fs::set_permissions(path, Permissions::from_mode(0o755)).unwrap();
+}
+
+fn reusable_file(path: &Path, content: &str) {
+    fs::write(path, content).unwrap();
+    fs::set_permissions(path, Permissions::from_mode(0o644)).unwrap();
 }
 
 struct Fixture {
@@ -257,8 +272,8 @@ impl Fixture {
         .unwrap();
     }
     fn old_web(&self) {
-        fs::create_dir(self.o.web()).unwrap();
-        fs::write(self.o.web().join("index.html"), "old").unwrap();
+        reusable_dir(&self.o.web());
+        reusable_file(&self.o.web().join("index.html"), "old");
     }
     fn clean(&self) {
         assert!(!self.o.nginx.join(".katana-install-ui").exists());
@@ -621,14 +636,14 @@ fn plan_checks_web_and_site_replacement_without_host_changes() {
     f.o.dry_run = true;
     f.o.yes = false;
     f.o.keep_installed = true;
-    fs::create_dir(f.o.web()).unwrap();
+    reusable_dir(&f.o.web());
     assert!(f
         .run(false)
         .unwrap_err()
         .to_string()
         .contains("replacing the web root"));
     assert!(f.run(true).is_ok());
-    fs::write(f.o.web().join("index.html"), "existing").unwrap();
+    reusable_file(&f.o.web().join("index.html"), "existing");
     fs::write(f.o.nginx.join("sites-available/mainsail"), "# custom").unwrap();
     assert!(f
         .run(false)
@@ -923,10 +938,15 @@ fn keep_installed_refuses_group_or_world_writable_entries() {
     ] {
         let mut f = Fixture::new("fluidd");
         f.old_web();
-        fs::create_dir(f.o.web().join("assets")).unwrap();
-        fs::write(f.o.web().join("assets/app"), "asset").unwrap();
-        fs::set_permissions(f.o.web().join(name), Permissions::from_mode(mode)).unwrap();
+        reusable_dir(&f.o.web().join("assets"));
+        reusable_file(&f.o.web().join("assets/app"), "asset");
         f.o.keep_installed = true;
+        f.o.dry_run = true;
+        assert!(f
+            .run(false)
+            .unwrap()
+            .contains("reuse existing fluidd bundle"));
+        fs::set_permissions(f.o.web().join(name), Permissions::from_mode(mode)).unwrap();
         for dry_run in [true, false] {
             f.o.dry_run = dry_run;
             assert!(f.run(false).unwrap_err().to_string().contains("overwrite"));
@@ -934,6 +954,118 @@ fn keep_installed_refuses_group_or_world_writable_entries() {
         }
         assert!(f.run(true).unwrap().contains("fluidd v1"));
         assert_eq!(fs::read(f.o.web().join("index.html")).unwrap(), b"new");
+    }
+}
+
+#[test]
+fn ordinary_nginx_arguments_preserve_listener_and_block_boundaries() {
+    let mut f = Fixture::new("fluidd");
+    fs::write(
+        f.o.nginx.join("sites-enabled/other"),
+        r#"server {
+            location ~ \.css$ {
+                add_header X-Asset ${uri}.css;
+                return 200 "escaped \"; listen 82; }";
+            }
+            location / { return 200 literal\;value; }
+            listen 81;
+        }
+        server { location /${host} { return 200; } }"#,
+    )
+    .unwrap();
+    f.o.dry_run = true;
+    f.run(false).unwrap();
+    assert!(f.host.calls.borrow().is_empty() && f.release.calls.borrow().is_empty());
+    f.o.dry_run = false;
+    assert!(f.run(false).unwrap().ends_with("port 82"));
+}
+
+#[test]
+fn unresolved_listener_or_include_argument_still_blocks_inspection() {
+    for (directive, reason) in [
+        ("listen ${port};", "unsupported nginx listener"),
+        ("include ${dir}/other.conf;", "unresolved nginx include"),
+        (r"listen 8\0;", "unsupported nginx listener"),
+    ] {
+        let mut f = Fixture::new("fluidd");
+        fs::write(
+            f.o.nginx.join("sites-enabled/other"),
+            format!("server {{ {directive} }}"),
+        )
+        .unwrap();
+        for dry_run in [true, false] {
+            f.o.dry_run = dry_run;
+            assert!(f.run(false).unwrap_err().to_string().contains(reason));
+            assert!(f.release.calls.borrow().is_empty() && f.host.calls.borrow().is_empty());
+        }
+    }
+}
+
+#[test]
+fn only_included_nginx_files_affect_port_selection() {
+    for (name, pattern) in [
+        ("conf.d/legacy.conf", "conf.d/*.conf"),
+        ("modules-enabled/legacy.conf", "modules-enabled/*.conf"),
+        ("mime.types", "mime.types"),
+        ("sites-enabled/legacy", "sites-enabled/*"),
+    ] {
+        let mut f = Fixture::new("fluidd");
+        let file = f.o.nginx.join(name);
+        fs::create_dir_all(file.parent().unwrap()).unwrap();
+        fs::write(file, "include custom/*.conf;").unwrap();
+        let main = f.o.nginx.join("nginx.conf");
+        fs::write(&main, format!("http {{ include {pattern}; }}")).unwrap();
+        f.o.dry_run = true;
+        assert!(f
+            .run(false)
+            .unwrap_err()
+            .to_string()
+            .contains("unresolved nginx include 'custom/*.conf'"));
+        let active = if pattern == "sites-enabled/*" {
+            "conf.d/*.conf"
+        } else {
+            "sites-enabled/*"
+        };
+        fs::write(main, format!("http {{ include {active}; }}")).unwrap();
+        f.run(false).unwrap();
+        if pattern != "sites-enabled/*" {
+            f.o.dry_run = false;
+            assert!(f.run(false).unwrap().ends_with("port 80"));
+        }
+    }
+}
+
+#[test]
+fn provisioning_rechecks_preseeded_mime_include_after_package_install() {
+    for supplied in [false, true] {
+        let mut f = Fixture::new("fluidd");
+        let mime = f.o.nginx.join("mime.types");
+        fs::write(
+            f.o.nginx.join("nginx.conf"),
+            format!(
+                r#"http {{ include "{}"; include sites-enabled/*; }}"#,
+                mime.display()
+            ),
+        )
+        .unwrap();
+        f.o.dry_run = true;
+        assert!(f.run(false).unwrap_err().to_string().contains("mime.types"));
+        f.o.provision = true;
+        f.run(false).unwrap();
+        assert!(!mime.exists());
+        assert!(f.host.calls.borrow().is_empty() && f.release.calls.borrow().is_empty());
+
+        f.o.dry_run = false;
+        if supplied {
+            assert!(f.run(false).unwrap().ends_with("port 80"));
+            assert!(mime.is_file());
+        } else {
+            f.host.failure.set(Some("missing package mime"));
+            assert!(f.run(false).unwrap_err().to_string().contains("mime.types"));
+            assert!(!f.o.web().exists());
+            f.clean();
+        }
+        assert_eq!(f.host.calls.borrow()[0], "apt-get");
     }
 }
 

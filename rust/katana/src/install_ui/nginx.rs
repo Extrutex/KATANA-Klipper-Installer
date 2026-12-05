@@ -40,7 +40,7 @@ fn listener_port(addr: &str) -> Result<u16> {
         return Ok(80);
     } else if let Some((_, port)) = addr.rsplit_once(':') {
         port
-    } else if addr.bytes().all(|b| b.is_ascii_digit() || b == b'-') {
+    } else if addr.contains(['$', '\\']) || addr.bytes().all(|b| b.is_ascii_digit() || b == b'-') {
         addr
     } else {
         return Ok(80);
@@ -49,43 +49,61 @@ fn listener_port(addr: &str) -> Result<u16> {
         .map_err(|_| format!("cannot select a port: unsupported nginx listener {addr}").into())
 }
 
+fn unresolved_include<T>(pattern: &str) -> Result<T> {
+    fail(format!(
+        "cannot select a port: unresolved nginx include '{pattern}'; inspect its listeners before retrying"
+    ))
+}
+
 // Track each server separately: an explicit listener in one block says
-// nothing about the default port of its neighbour. Only the listed include
-// patterns are covered by the directory scans below.
+// nothing about the default port of its neighbour.
 fn used_ports(
     text: &str,
     used: &mut BTreeSet<u16>,
-    scanned_includes: &[PathBuf],
-    nginx: &Path,
+    mut include: impl FnMut(&str) -> Result<()>,
 ) -> Result<()> {
     let mut blocks = Vec::new();
     let mut words = Vec::new();
     let mut word = String::new();
     let mut quote = None;
-    let mut chars = text.chars();
+    let mut chars = text.chars().peekable();
     while let Some(c) = chars.next() {
         if c == '\\' {
-            // Escapes can alter token boundaries or spell directive names.
-            return fail("cannot select a port: escaped nginx syntax prevents listener inspection");
+            let escaped = chars
+                .next()
+                .ok_or("cannot select a port: trailing nginx escape")?;
+            // nginx consumes an escaped delimiter as part of this word. It
+            // retains the backslash for escapes such as a regex's literal dot.
+            match escaped {
+                '"' | '\'' | '\\' => word.push(escaped),
+                't' => word.push('\t'),
+                'r' => word.push('\r'),
+                'n' => word.push('\n'),
+                _ => {
+                    word.push('\\');
+                    word.push(escaped);
+                }
+            }
+            continue;
         }
         if let Some(q) = quote {
             if c == q {
                 quote = None;
+                words.push(std::mem::take(&mut word));
             } else {
                 word.push(c);
             }
             continue;
         }
         match c {
-            '"' | '\'' => quote = Some(c),
+            '"' | '\'' if word.is_empty() => quote = Some(c),
             '#' if word.is_empty() => {
                 chars.by_ref().take_while(|&c| c != '\n').for_each(drop);
             }
-            c if c.is_ascii_whitespace() || matches!(c, ';' | '{' | '}') => {
-                if c == '{' && word.ends_with('$') {
-                    // Braced variable expansion is outside this block grammar.
-                    return fail("cannot select a port: unsupported braced nginx variable");
-                }
+            // In an unquoted word, ${ opens a variable and } is literal.
+            '$' if chars.next_if_eq(&'{').is_some() => word.push_str("${"),
+            '}' if !word.is_empty() => word.push(c),
+            ' ' | '\t' | '\r' | '\n' | ';' | '{' | '}' => {
                 if !word.is_empty() {
                     words.push(std::mem::take(&mut word));
                 }
@@ -115,14 +133,10 @@ fn used_ports(
                             used.insert(listener_port(addr)?);
                         }
                     }
-                    ';' if directive == Some("include") => {
-                        if words.len() != 2 || !scanned_includes.contains(&nginx.join(&words[1])) {
-                            return fail(format!(
-                                "cannot select a port: unresolved nginx include '{}'; inspect its listeners before retrying",
-                                words[1..].join(" ")
-                            ));
-                        }
-                    }
+                    ';' if directive == Some("include") => match &words[..] {
+                        [_, pattern] => include(pattern)?,
+                        _ => return unresolved_include(&words[1..].join(" ")),
+                    },
                     ';' => {}
                     _ => continue,
                 }
@@ -209,39 +223,53 @@ impl Plan {
                         .is_ok_and(|bytes| format!("{:x}", Md5::digest(bytes)) == want)
                 }));
         let mut used = BTreeSet::new();
+        let pending_package = provisioning && o.nginx == admin.nginx_package_dir();
+        let package_config = |name| -> Result<String> {
+            let path = o.nginx.join(name);
+            match read_site(&path) {
+                Ok(text) => Ok(text),
+                Err(e)
+                    if e.kind() == std::io::ErrorKind::NotFound
+                        && pending_package
+                        && kind(&path)?.is_none() =>
+                {
+                    Ok(String::new())
+                }
+                Err(e) => fail(format!(
+                    "cannot select a port: cannot read nginx configuration {}: {e}",
+                    path.display()
+                )),
+            }
+        };
+        let mut includes = BTreeSet::new();
+        used_ports(&package_config("nginx.conf")?, &mut used, |pattern| {
+            includes.insert(pattern.to_owned());
+            Ok(())
+        })?;
         let conf = o.nginx.join("conf.d");
         let modules = o.nginx.join("modules-enabled");
-        let mime = o.nginx.join("mime.types");
-        let mut scanned_includes = vec![
-            enabled.join("*"),
-            conf.join("*.conf"),
-            modules.join("*.conf"),
-        ];
-        if let Ok(text) = read_site(&mime) {
-            used_ports(&text, &mut used, &[], &o.nginx)?;
-            scanned_includes.push(mime);
-        }
-        // nginx expands globs on the full include pathname. If the prefix
-        // itself is a pattern, enumerating its literal directories is insufficient.
-        if o.nginx.to_string_lossy().contains(['*', '?', '[']) {
-            scanned_includes.clear();
-        }
-        let main = o.nginx.join("nginx.conf");
-        match read_site(&main) {
-            Ok(text) => used_ports(&text, &mut used, &scanned_includes, &o.nginx)?,
-            Err(e)
-                if e.kind() == std::io::ErrorKind::NotFound
-                    && provisioning
-                    && o.nginx == admin.nginx_package_dir()
-                    && kind(&main)?.is_none() => {}
-            Err(e) => {
-                return fail(format!(
-                    "cannot select a port: cannot read nginx configuration {}: {e}",
-                    main.display()
-                ))
+        let include_dirs = [(&enabled, "*"), (&conf, "*.conf"), (&modules, "*.conf")];
+        for pattern in includes {
+            let path = o.nginx.join(&pattern);
+            // nginx applies globbing to the full path, including the prefix.
+            if o.nginx.to_string_lossy().contains(['*', '?', '[']) {
+                return unresolved_include(&pattern);
             }
-        }
-        for (dir, sites) in [(&enabled, true), (&conf, false), (&modules, false)] {
+            if path == o.nginx.join("mime.types") {
+                used_ports(
+                    &package_config("mime.types")?,
+                    &mut used,
+                    unresolved_include,
+                )?;
+                continue;
+            }
+            let Some((dir, _)) = include_dirs
+                .iter()
+                .find(|(dir, glob)| path == dir.join(glob))
+            else {
+                return unresolved_include(&pattern);
+            };
+            let sites = *dir == &enabled;
             if kind(dir)?.is_none() {
                 continue;
             }
@@ -262,7 +290,7 @@ impl Plan {
                         path.display()
                     )
                 })?;
-                used_ports(&text, &mut used, &[], &o.nginx)?;
+                used_ports(&text, &mut used, unresolved_include)?;
             }
         }
         let managed_port = if old_cfg.is_some() {
