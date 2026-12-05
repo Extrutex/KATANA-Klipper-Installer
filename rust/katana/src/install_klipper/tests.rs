@@ -305,7 +305,7 @@ fn klipper_sequence() -> Vec<&'static str> {
         "systemctl is-enabled klipper",
         "systemctl is-active klipper",
         "sudo tee -- @/systemd/klipper.service",
-        "sudo chmod 0644 -- @/systemd/klipper.service",
+        "sudo chmod -- 0644 @/systemd/klipper.service",
         "sudo systemctl daemon-reload",
         "sudo systemctl enable klipper",
         "sudo systemctl restart klipper",
@@ -711,11 +711,11 @@ fn moonraker_tail() -> Vec<&'static str> {
         "systemctl is-active moonraker",
         "sudo mkdir -p -- @/polkit/rules.d @/polkit/localauthority/50-local.d",
         "sudo tee -- @/systemd/moonraker.service",
-        "sudo chmod 0644 -- @/systemd/moonraker.service",
+        "sudo chmod -- 0644 @/systemd/moonraker.service",
         "sudo tee -- @/polkit/rules.d/moonraker.rules",
-        "sudo chmod 0644 -- @/polkit/rules.d/moonraker.rules",
+        "sudo chmod -- 0644 @/polkit/rules.d/moonraker.rules",
         "sudo tee -- @/polkit/localauthority/50-local.d/moonraker.pkla",
-        "sudo chmod 0644 -- @/polkit/localauthority/50-local.d/moonraker.pkla",
+        "sudo chmod -- 0644 @/polkit/localauthority/50-local.d/moonraker.pkla",
         "sudo systemctl daemon-reload",
         "sudo systemctl enable moonraker",
         "sudo systemctl restart moonraker",
@@ -1060,4 +1060,69 @@ fn unit_rendering_matches_service_manager_substitutions() {
         "WorkingDirectory={}/home/moonraker\n",
         env.root.display()
     )));
+}
+
+// The real adapter, exercised with local POSIX utilities only.
+fn host() -> system::Host {
+    system::Host {
+        noninteractive: true,
+        log: RefCell::new(None),
+    }
+}
+
+#[test]
+fn host_adapter_kills_commands_at_their_deadline() {
+    let started = std::time::Instant::now();
+    let e = host()
+        .exec(&Cmd::new("sleep", SECOND).arg("30"), false)
+        .err()
+        .unwrap()
+        .to_string();
+    assert_eq!(e, "sleep 30 timed out after 1 s");
+    assert!(started.elapsed() < Duration::from_secs(12));
+}
+
+#[test]
+fn host_adapter_reports_exit_status_input_and_output() {
+    let h = host();
+    let out = h
+        .exec(&Cmd::new("sh", 10 * SECOND).args(["-c", "exit 3"]), false)
+        .unwrap();
+    assert!(!out.success && out.status.contains('3'));
+    assert!(
+        system::run(&h, Cmd::new("sh", 10 * SECOND).args(["-c", "exit 3"]))
+            .unwrap_err()
+            .to_string()
+            .contains("failed")
+    );
+    let out = h
+        .exec(&Cmd::new("cat", 10 * SECOND).input(b"unit text\n"), true)
+        .unwrap();
+    assert!(out.success);
+    assert_eq!(out.stdout, "unit text\n");
+    assert!(h
+        .exec(&Cmd::new("/nonexistent/katana-tool", SECOND), false)
+        .is_err());
+}
+
+#[test]
+fn host_adapter_appends_command_output_to_the_log() {
+    let dir = TempDir::new().unwrap();
+    let path = dir.path().join("install.log");
+    let h = system::Host {
+        noninteractive: true,
+        log: RefCell::new(Some(open_log(&path).unwrap())),
+    };
+    system::run(
+        &h,
+        Cmd::new("sh", 10 * SECOND).args(["-c", "echo out; echo err >&2"]),
+    )
+    .unwrap();
+    h.progress("step");
+    let log = fs::read_to_string(&path).unwrap();
+    assert!(log.contains("out\n") && log.contains("err\n") && log.contains("katana: step\n"));
+    assert_eq!(
+        fs::metadata(&path).unwrap().permissions().mode() & 0o777,
+        0o600
+    );
 }

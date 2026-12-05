@@ -738,7 +738,7 @@ fn put(sys: &dyn System, path: &Path, content: &[u8]) -> Result<()> {
     )?;
     run(
         sys,
-        Cmd::sudo("chmod", FILE_OP).args(["0644", "--"]).arg(path),
+        Cmd::sudo("chmod", FILE_OP).args(["--", "0644"]).arg(path),
     )
 }
 
