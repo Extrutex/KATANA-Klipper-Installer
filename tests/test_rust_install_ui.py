@@ -1,0 +1,245 @@
+"""Release CLI contracts. All install destinations and tools are fixtures."""
+import hashlib
+import json
+import os
+import re
+from pathlib import Path
+import subprocess
+import sys
+import zipfile
+
+import pytest
+
+ROOT = Path(__file__).resolve().parents[1]
+PINS = ROOT / "configs" / "ui_versions.conf"
+
+
+@pytest.fixture
+def binary():
+    selected = os.environ.get("KATANA_RUST_BIN")
+    if not selected:
+        pytest.skip("set KATANA_RUST_BIN to run the installer contract")
+    assert Path(selected).is_absolute() and os.access(selected, os.X_OK)
+    return selected
+
+
+def script(path, body):
+    path.write_text(body)
+    path.chmod(0o755)
+    return str(path)
+
+
+@pytest.fixture
+def env(tmp_path):
+    tools = tmp_path / "bin"
+    tools.mkdir()
+    # Any unexpected external operation in a plan or refusal leaves a record.
+    for name in ("curl", "sudo", "dpkg-query", "nginx", "systemctl"):
+        script(tools / name, '#!/bin/sh\necho unexpected >> "$CALLS"\nexit 98\n')
+    return dict(os.environ, HOME=str(tmp_path), KATANA_ROOT=str(ROOT),
+                KATANA_NONINTERACTIVE="1", KATANA_ALLOW_DESTRUCTIVE="",
+                KATANA_NGINX_DIR=str(tmp_path / "nginx"), CALLS=str(tmp_path / "calls"),
+                PATH=str(tools) + os.pathsep + os.environ["PATH"])
+
+
+def paths(env, ui="mainsail", pins=PINS):
+    return ["--ui", ui, "--home", env["HOME"], "--nginx-dir", env["KATANA_NGINX_DIR"],
+            "--nginx-log-dir", str(Path(env["HOME"]) / "logs"), "--versions-file", str(pins)]
+
+
+def invoke(binary, env, *args):
+    return subprocess.run([binary, "install-ui", "--json", *args], env=env,
+                          stdin=subprocess.DEVNULL, capture_output=True, text=True, timeout=15)
+
+
+def result(proc, code, name):
+    assert proc.returncode == code, (proc.stderr, proc.stdout)
+    report = json.loads(proc.stdout)
+    assert report["ready"] is (code == 0)
+    assert report["fatal_checks"] == ([] if code == 0 else [name])
+    check, = report["checks"]
+    assert check["name"] == name and check["ok"] == report["ready"]
+    assert check["fatal"] == (code == 1)
+    return check["detail"]
+
+
+@pytest.mark.parametrize("ui,code", [("mainsail", 0), ("fluidd", 0), ("horizon", 1)])
+def test_plan_leaves_destinations_untouched(binary, env, tmp_path, ui, code):
+    detail = result(invoke(binary, env, *paths(env, ui), "--dry-run"), code, "plan_" + ui)
+    assert ("BLOCKED" in detail) == (code == 1)
+    assert list(tmp_path.iterdir()) == [tmp_path / "bin"]
+
+
+@pytest.mark.parametrize("args", [[], ["--ui", "other"], ["--home", "relative"],
+                                  ["--ui", "fluidd", "--ui", "mainsail"], ["--network"]])
+def test_invocation_error(binary, env, args):
+    proc = invoke(binary, env, *args)
+    assert proc.returncode == 2 and not proc.stdout and "usage:" in proc.stderr
+
+
+def test_noninteractive_consent(binary, env, tmp_path):
+    assert "--yes" in result(invoke(binary, env, *paths(env)), 1, "install_mainsail")
+    (tmp_path / "mainsail").mkdir()
+    (tmp_path / "mainsail/local").write_text("keep")
+    for allow in ("all", "flash,overwrites"):
+        detail = result(invoke(binary, dict(env, KATANA_ALLOW_DESTRUCTIVE=allow),
+                               *paths(env), "--yes"), 1, "install_mainsail")
+        assert "KATANA_ALLOW_DESTRUCTIVE=overwrite" in detail
+    assert (tmp_path / "mainsail/local").read_text() == "keep"
+    assert not (tmp_path / "calls").exists()
+
+
+@pytest.mark.parametrize("failure", ["", "curl", "nginx", "stale", "redirect", "old-worker", "stale-generation"])
+def test_real_cli_with_recording_commands(binary, env, tmp_path, failure):
+    release = tmp_path / "fixture.zip"
+    with zipfile.ZipFile(release, "w", zipfile.ZIP_DEFLATED) as archive:
+        archive.writestr("index.html", "fixture")
+    pins = tmp_path / "ui_versions.conf"
+    pins.write_text("fluidd fixture/repo ui.zip v1 " + hashlib.sha256(release.read_bytes()).hexdigest())
+    nginx = tmp_path / "nginx"
+    for d in ("sites-available", "sites-enabled"):
+        (nginx / d).mkdir(parents=True)
+    (nginx / "nginx.conf").write_text("events {} http { include sites-enabled/*; }")
+    env.update(FIXTURE=str(release), FAIL=failure)
+    script(tmp_path / "bin/systemctl", """#!/bin/sh
+[ "$1" = show ] || exit 98
+if [ -n "${OLD_NONCE:-}" ]; then
+    printf 'ActiveState=active\nUnitFileState=enabled\n'
+else
+    printf 'ActiveState=inactive\nUnitFileState=disabled\n'
+fi
+""")
+    script(tmp_path / "bin/curl", r'''#!/bin/sh
+case "$*" in
+    *--noproxy*)
+        [ "$1" = --disable ] && [ "$2" = --noproxy ] && [ "$3" = '*' ] || exit 98
+        last=""
+        for arg do last="$arg"; done
+        case " $* " in *' --write-out %{stderr}%{http_code} '*) ;; *) exit 98 ;; esac
+        case "$last" in
+            "http://127.0.0.1:80/index.html")
+                echo probe >> "$CALLS"
+                if [ "$FAIL" = stale ]; then printf oldsite; else cat "$HOME/fluidd/index.html"; fi ;;
+            "http://127.0.0.1:80/.katana-install")
+                echo probe-config >> "$CALLS"
+                nonce=$(awk -F'"' '/location = \/[.]katana-install / {print $2}' "$HOME/nginx/sites-enabled/fluidd")
+                if [ "$FAIL" = stale-generation ] || { [ "$FAIL" = old-worker ] && [ "$(grep -c '^probe-config$' "$CALLS")" = 1 ]; }; then
+                    [ "$nonce" != "$OLD_NONCE" ] || exit 98
+                    nonce="$OLD_NONCE"
+                fi
+                printf '%s' "$nonce" ;;
+            *) exit 98 ;;
+        esac
+        if [ "$FAIL" = redirect ]; then printf 301 >&2; else printf 200 >&2; fi
+        exit 0 ;;
+esac
+echo curl >> "$CALLS"
+cat "$FIXTURE" || exit 1
+[ "$FAIL" != curl ]
+''')
+    script(tmp_path / "bin/sudo", f"#!{sys.executable}\n" + '''
+import os, sys
+from pathlib import Path
+a = sys.argv[1:]
+assert a[:2] == ["-n", "--"]
+cmd, args = a[2], a[3:]
+root = Path(os.environ["HOME"])
+assert all(root in Path(p).parents for p in args if p.startswith("/"))
+calls = Path(os.environ["CALLS"])
+with calls.open("a") as out:
+    print(cmd, *args, file=out)
+if cmd == "mkdir":
+    Path(args[-1]).mkdir()
+elif cmd == "tee":
+    Path(args[0]).write_bytes(sys.stdin.buffer.read())
+elif cmd == "chmod":
+    os.chmod(args[1], int(args[0], 8))
+elif cmd == "cp":
+    import shutil
+    shutil.copy2(*args[-2:])
+elif cmd == "mv":
+    os.rename(*args[-2:])
+elif cmd == "ln":
+    os.symlink(*args[-2:])
+elif cmd == "rm" and args[0] == "-rf":
+    import shutil
+    shutil.rmtree(args[-1])
+elif cmd == "rm":
+    Path(args[-1]).unlink()
+elif cmd == "nginx":
+    assert args == ["-t", "-c", str(root / "nginx/nginx.conf")]
+    sys.exit(os.environ["FAIL"] == "nginx" and (root / "nginx/sites-enabled/fluidd").exists())
+else:
+    assert cmd == "systemctl" and args[1] == "nginx"
+''')
+    args = [*paths(env, "fluidd", pins), "--yes"]
+    reinstall = failure in ("old-worker", "stale-generation")
+    if reinstall:
+        result(invoke(binary, dict(env, FAIL=""), *args), 0, "install_fluidd")
+        previous = (nginx / "sites-available/fluidd").read_text()
+        env["OLD_NONCE"] = re.search(r'location = /\.katana-install \{ return 200 "([0-9a-f]{32})"; \}', previous)[1]
+        (tmp_path / "calls").unlink()
+        if failure == "stale-generation":
+            with zipfile.ZipFile(release, "w") as archive:
+                archive.writestr("index.html", "second release")
+            pins.write_text("fluidd fixture/repo ui.zip v2 " + hashlib.sha256(release.read_bytes()).hexdigest())
+            env["KATANA_ALLOW_DESTRUCTIVE"] = "overwrite"
+        else:
+            args.append("--keep-installed")
+    succeeds = failure in ("", "old-worker")
+    detail = result(invoke(binary, env, *args), int(not succeeds), "install_fluidd")
+    calls = (tmp_path / "calls").read_text().splitlines()
+    if succeeds:
+        assert "port 80" in detail and (tmp_path / "fluidd/index.html").read_text() == "fixture"
+        assert calls.index("systemctl reload nginx") < calls.index("probe")
+        assert calls.count("probe") == (2 if failure == "old-worker" else 1)
+    elif failure == "stale-generation":
+        assert "expected index.html" in detail and "restored" in detail
+        assert calls.count("probe") == calls.count("probe-config") == 5
+        assert calls.count("curl") == 1 and calls.count("systemctl reload nginx") == 2
+        assert (nginx / "sites-enabled/fluidd").read_text() == previous
+        assert (tmp_path / "fluidd/index.html").read_bytes() == b"fixture"
+    else:
+        assert not (tmp_path / "fluidd").exists()
+        assert list((nginx / "sites-enabled").iterdir()) == []
+        assert list((nginx / "sites-available").iterdir()) == []
+        if failure == "curl":
+            assert calls == ["curl"] and "download failed" in detail
+        elif failure in ("stale", "redirect"):
+            assert "expected index.html on port 80" in detail and "restored" in detail
+            assert calls.index("systemctl reload nginx") < calls.index("probe") < calls.index("systemctl stop nginx")
+        else:
+            assert "restored" in detail and all("systemctl" not in line for line in calls)
+
+
+@pytest.mark.parametrize("pin", ["v1 -", "- release", "v1 release"])
+def test_mirror_cannot_supply_a_missing_pin(tmp_path, env, binary, pin):
+    pins = tmp_path / "ui_versions.conf"
+    pins.write_text(f"mainsail fixture/repo ui.zip {pin}\n")
+    proc = invoke(binary, env, *paths(env, pins=pins), "--mirror-url", "file:///unused", "--dry-run")
+    result(proc, 1, "plan_mainsail")
+    assert not (tmp_path / "calls").exists()
+
+
+@pytest.mark.parametrize("stalled", ["archive", "checksum"])
+def test_stalled_release_transfers_are_bounded_and_cleaned_up(binary, env, tmp_path, stalled):
+    pins = tmp_path / "pins"
+    pins.write_text("fluidd fixture/repo ui.zip v1 release\n")
+    env["STALLED"] = stalled
+    script(tmp_path / "bin/curl", f"#!{sys.executable}\n" + """
+import json, os, sys
+args = sys.argv[1:]
+asset = "checksum" if args[-1].endswith(".sha256") else "archive"
+with open(os.environ["CALLS"], "a") as out:
+    print(json.dumps([asset, args]), file=out)
+sys.stdout.buffer.write(b"partial transfer")
+sys.exit(28 if asset == os.environ["STALLED"] else 0)
+""")
+    detail = result(invoke(binary, env, *paths(env, "fluidd", pins), "--yes"), 1, "install_fluidd")
+    calls = [json.loads(line) for line in (tmp_path / "calls").read_text().splitlines()]
+    assert [asset for asset, _ in calls] == (["archive", "checksum"] if stalled == "checksum" else ["archive"])
+    for _, args in calls:
+        for option in ("--connect-timeout", "--max-time", "--speed-limit", "--speed-time"):
+            assert int(args[args.index(option) + 1]) > 0
+    assert "download failed" in detail and "28" in detail
+    assert not list(tmp_path.glob(".katana-web-*")) and not (tmp_path / "fluidd").exists()

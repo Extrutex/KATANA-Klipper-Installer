@@ -1,0 +1,869 @@
+use super::*;
+use bundle::{BundleFs, LocalFs};
+use md5::Md5;
+use sha2::{Digest, Sha256};
+use std::cell::{Cell, RefCell};
+use std::io::{Cursor, Write};
+use std::os::unix::fs::symlink;
+use tempfile::TempDir;
+use zip::write::SimpleFileOptions;
+
+// The adapters record operations. Every filesystem operand must be below the
+// fixture prefix; nginx, systemctl, sudo, curl and dpkg are never executed.
+struct FakeHost {
+    root: PathBuf,
+    calls: RefCell<Vec<String>>,
+    failure: Cell<Option<&'static str>>,
+    stock: Option<String>,
+    mountinfo: Vec<u8>,
+    other_device: Option<PathBuf>,
+    active: bool,
+    unit_file_state: &'static str,
+}
+impl Admin for FakeHost {
+    fn service_state(&self) -> Result<host::ServiceState> {
+        Ok(host::ServiceState {
+            active: self.active,
+            enablement: host::Enablement::parse(self.unit_file_state)?,
+        })
+    }
+
+    fn nginx_installed(&self) -> bool {
+        host::nginx_available(
+            &self.root.join("usr/sbin/nginx"),
+            self.root.join("bin").to_str().unwrap(),
+        )
+    }
+    fn check_mount_table(&self, root: &Path) -> Result<()> {
+        if self.failure.get() == Some("late mount") && root.ends_with("payload") {
+            return fail("mount point appeared during activation");
+        }
+        host::check_mountinfo(&self.mountinfo, root)
+    }
+    fn crosses_mount(&self, path: &Path, meta: &fs::Metadata, device: u64) -> Result<bool> {
+        Ok(meta.dev() != device || self.other_device.as_deref() == Some(path))
+    }
+    fn verify_site(&self, port: u16, index: &Path, nonce: &str) -> Result<()> {
+        assert_eq!(self.calls.borrow().last().unwrap(), "systemctl reload");
+        assert!(index.starts_with(self.root.join("home")) && index.is_file());
+        let site = self
+            .root
+            .join("nginx/sites-enabled")
+            .join(index.parent().unwrap().file_name().unwrap());
+        assert!(fs::read_to_string(site)?.contains(&format!(
+            "location = /.katana-install {{ return 200 \"{nonce}\"; }}"
+        )));
+        self.calls.borrow_mut().push(format!("probe {port}"));
+        if self.failure.get() == Some("probe") {
+            return fail("wrong site served");
+        }
+        Ok(())
+    }
+    fn default_digest(&self) -> Option<String> {
+        self.stock.clone()
+    }
+    fn run(&self, program: &str, a: &[&Path], input: Option<&[u8]>) -> Result<()> {
+        for p in a.iter().filter(|p| p.is_absolute()) {
+            assert!(p.starts_with(&self.root));
+        }
+        let call = match program {
+            "systemctl" if a[0] == Path::new("--runtime") => "systemctl --runtime enable".into(),
+            "systemctl" => format!("systemctl {}", a[0].display()),
+            _ => program.to_owned(),
+        };
+        self.calls.borrow_mut().push(call.clone());
+        if self.failure.get() == Some("transaction race") && program == "mkdir" {
+            fs::create_dir(a[3])?;
+            fs::write(a[3].join("old-site"), "competing transaction")?;
+        }
+        if self.failure.get() == Some(&call) {
+            self.failure.set(None);
+            return fail(format!("failed {call}"));
+        }
+        match program {
+            "mkdir" => fs::create_dir(a[3])?,
+            "rmdir" => fs::remove_dir(a[1])?,
+            "tee" => fs::write(a[0], input.unwrap())?,
+            "chmod" => fs::set_permissions(a[1], Permissions::from_mode(0o644))?,
+            "ln" => symlink(a[2], a[3])?,
+            "mv" => fs::rename(a[2], a[3])?,
+            "cp" if a[2].is_symlink() => symlink(fs::read_link(a[2])?, a[3])?,
+            "cp" => {
+                fs::copy(a[2], a[3])?;
+            }
+            "rm" if a[0] == Path::new("-rf") => fs::remove_dir_all(a[2])?,
+            "rm" => fs::remove_file(a[2])?,
+            "nginx" => assert_eq!(
+                a,
+                [
+                    Path::new("-t"),
+                    Path::new("-c"),
+                    self.root.join("nginx/nginx.conf").as_path()
+                ]
+            ),
+            "systemctl" if a[0] == Path::new("--runtime") => {
+                assert_eq!(
+                    a,
+                    [
+                        Path::new("--runtime"),
+                        Path::new("enable"),
+                        Path::new("nginx")
+                    ]
+                );
+            }
+            "apt-get" => assert_eq!(
+                a,
+                [Path::new("install"), Path::new("-y"), Path::new("nginx")]
+            ),
+            "systemctl" => assert_eq!(a[1], Path::new("nginx")),
+            _ => panic!("unexpected privileged command {program}"),
+        }
+        Ok(())
+    }
+}
+
+struct Release {
+    bytes: Vec<u8>,
+    sum: Option<String>,
+    calls: RefCell<Vec<String>>,
+}
+impl Download for Release {
+    fn fetch(&self, url: &str, dest: &Path, _: u64) -> Result<()> {
+        self.calls.borrow_mut().push(url.to_owned());
+        if url.ends_with(".sha256") {
+            fs::write(dest, self.sum.as_ref().ok_or("missing checksum asset")?)?;
+        } else {
+            fs::write(dest, &self.bytes)?;
+        }
+        Ok(())
+    }
+}
+
+fn archive(name: &str, link: bool) -> Vec<u8> {
+    let mut zip = zip::ZipWriter::new(Cursor::new(Vec::new()));
+    let options = SimpleFileOptions::default().compression_method(zip::CompressionMethod::Deflated);
+    if link {
+        zip.add_symlink(name, "../outside", options).unwrap();
+    } else {
+        zip.start_file(name, options).unwrap();
+        zip.write_all(b"new").unwrap();
+    }
+    zip.finish().unwrap().into_inner()
+}
+
+struct Fixture {
+    _root: TempDir,
+    o: Options,
+    host: FakeHost,
+    release: Release,
+}
+impl Fixture {
+    fn new(ui: &str) -> Self {
+        let root = tempfile::tempdir().unwrap();
+        let base = root.path().to_owned();
+        let o = Options {
+            ui: ui.into(),
+            home: base.join("home"),
+            pins: base.join("ui_versions.conf"),
+            nginx: base.join("nginx"),
+            logs: base.join("logs"),
+            yes: true,
+            dry_run: false,
+            json: false,
+            mirror: None,
+            keep_installed: false,
+            provision: false,
+        };
+        for p in [
+            &o.home,
+            &o.nginx.join("sites-enabled"),
+            &o.nginx.join("sites-available"),
+        ] {
+            fs::create_dir_all(p).unwrap();
+        }
+        fs::write(
+            o.nginx.join("nginx.conf"),
+            "events {} http { include conf.d/*.conf; include sites-enabled/*; }",
+        )
+        .unwrap();
+        let release = Release {
+            bytes: archive("index.html", false),
+            sum: None,
+            calls: RefCell::default(),
+        };
+        let f = Self {
+            _root: root,
+            o,
+            host: FakeHost {
+                root: base,
+                calls: RefCell::default(),
+                failure: Cell::new(None),
+                stock: None,
+                mountinfo: b"1 0 0:1 / / rw - rootfs rootfs rw\n".to_vec(),
+                other_device: None,
+                active: false,
+                unit_file_state: "disabled",
+            },
+            release,
+        };
+        f.pin_digest();
+        f
+    }
+    fn pin(&self, version: &str, sum: &str) {
+        fs::write(
+            &self.o.pins,
+            format!("{} owner/project bundle.zip {version} {sum}\n", self.o.ui),
+        )
+        .unwrap();
+    }
+    fn pin_digest(&self) {
+        self.pin("v1", &format!("{:x}", Sha256::digest(&self.release.bytes)));
+    }
+    fn run(&self, allow: bool) -> Result<String> {
+        install(&self.o, &self.release, &LocalFs, &self.host, allow)
+    }
+    fn default(&mut self, modified: bool) {
+        let mut content = "server { listen [::]:80 default_server; }\n".to_owned();
+        self.host.stock = Some(format!("{:x}", Md5::digest(&content)));
+        if modified {
+            content.push_str("# local\n");
+        }
+        fs::write(self.o.nginx.join("sites-available/default"), content).unwrap();
+        symlink(
+            "../sites-available/default",
+            self.o.nginx.join("sites-enabled/default"),
+        )
+        .unwrap();
+    }
+    fn old_web(&self) {
+        fs::create_dir(self.o.web()).unwrap();
+        fs::write(self.o.web().join("index.html"), "old").unwrap();
+    }
+    fn clean(&self) {
+        assert!(!self.o.nginx.join(".katana-install-ui").exists());
+        assert!(!fs::read_dir(&self.o.home).unwrap().any(|e| e
+            .unwrap()
+            .file_name()
+            .to_string_lossy()
+            .starts_with(".katana-")));
+    }
+}
+
+#[test]
+fn fresh_reinstall_second_ui_and_skipped_download() {
+    let mut f = Fixture::new("mainsail");
+    f.default(false);
+    assert!(f.run(false).unwrap().ends_with("port 80"));
+    assert!(!f.o.nginx.join("sites-enabled/default").is_symlink());
+    assert!(f.o.nginx.join("sites-available/default").is_file());
+    f.o.keep_installed = true;
+    f.release.calls.borrow_mut().clear();
+    assert!(f.run(false).unwrap().ends_with("port 80"));
+    assert!(f.release.calls.borrow().is_empty());
+    f.o.ui = "fluidd".into();
+    f.pin_digest();
+    assert!(f.run(false).unwrap().ends_with("port 81"));
+    assert!(
+        fs::read_to_string(f.o.nginx.join("sites-available/mainsail"))
+            .unwrap()
+            .contains("listen 80 default_server;")
+    );
+    f.clean();
+}
+
+#[test]
+fn modified_default_unknown_digest_and_conf_d() {
+    for (record, allow, port) in [(true, false, 81), (true, true, 80), (false, false, 81)] {
+        let mut f = Fixture::new("fluidd");
+        f.default(record);
+        if !record {
+            f.host.stock = None;
+        }
+        assert!(f.run(allow).unwrap().ends_with(&format!("port {port}")));
+        assert_eq!(f.o.nginx.join("sites-enabled/default").is_symlink(), !allow);
+    }
+    let f = Fixture::new("fluidd");
+    fs::create_dir(f.o.nginx.join("conf.d")).unwrap();
+    fs::write(
+        f.o.nginx.join("conf.d/custom.conf"),
+        "# listen 82;\nserver { listen 80; listen [::]:81 ssl; }",
+    )
+    .unwrap();
+    assert!(f.run(false).unwrap().ends_with("port 82"));
+}
+
+#[test]
+fn horizon_release_sidecar_and_marker() {
+    let mut f = Fixture::new("horizon");
+    f.pin("v1", "release");
+    assert!(f
+        .run(false)
+        .unwrap_err()
+        .to_string()
+        .contains("cannot retrieve checksum"));
+    f.release.sum = Some(format!("{}  bundle.zip\n", "0".repeat(64)));
+    assert!(f
+        .run(false)
+        .unwrap_err()
+        .to_string()
+        .contains("SHA-256 mismatch"));
+    assert!(!f.o.web().exists());
+    f.release.sum = Some(format!(
+        "{:X}  bundle.zip\r\n",
+        Sha256::digest(&f.release.bytes)
+    ));
+    assert!(f.run(false).is_ok());
+    assert_eq!(
+        fs::read_to_string(f.o.web().join(".version")).unwrap(),
+        "v1\n"
+    );
+    assert!(f.o.web().join(".horizon-install").is_file());
+    assert!(f
+        .release
+        .calls
+        .borrow()
+        .last()
+        .unwrap()
+        .ends_with("/v1/bundle.zip.sha256"));
+}
+
+#[test]
+fn pin_and_horizon_checkout_refusals_precede_download() {
+    let f = Fixture::new("horizon");
+    f.pin("-", "release");
+    assert!(f.run(true).unwrap_err().to_string().contains("BLOCKED"));
+    f.pin("v1", "-");
+    assert!(f.run(true).unwrap_err().to_string().contains("checksum"));
+    f.pin_digest();
+    f.old_web();
+    fs::create_dir(f.o.web().join(".git")).unwrap();
+    assert!(f
+        .run(true)
+        .unwrap_err()
+        .to_string()
+        .contains("managed HORIZON"));
+    assert!(f.o.web().join(".git").is_dir());
+    assert!(f.release.calls.borrow().is_empty());
+}
+
+#[test]
+fn checksum_before_zip_reader_and_invalid_archives() {
+    let mut f = Fixture::new("mainsail");
+    f.release.bytes = b"bad ZIP".to_vec();
+    assert!(f
+        .run(false)
+        .unwrap_err()
+        .to_string()
+        .contains("SHA-256 mismatch"));
+    f.pin_digest();
+    assert!(f.run(false).is_err());
+    for (name, link, error) in [
+        ("../outside", false, "unsafe ZIP"),
+        ("/outside", false, "unsafe ZIP"),
+        ("index.html", true, "unsafe ZIP"),
+        ("other.html", false, "no index.html"),
+    ] {
+        f.release.bytes = archive(name, link);
+        f.pin_digest();
+        let e = f.run(false).unwrap_err().to_string();
+        assert!(e.contains(error), "{e}");
+        f.clean();
+    }
+    assert!(f.host.calls.borrow().is_empty());
+    assert!(!f.o.web().exists());
+}
+
+#[test]
+fn no_consent_and_no_blanket_overwrite() {
+    let mut f = Fixture::new("mainsail");
+    f.o.yes = false;
+    assert!(f.run(true).unwrap_err().to_string().contains("--yes"));
+    f.o.yes = true;
+    f.old_web();
+    for classes in ["", "all", "uninstall,flash", "overwrites"] {
+        assert!(f
+            .run(overwrite_allowed(classes))
+            .unwrap_err()
+            .to_string()
+            .contains("overwrite"));
+    }
+    assert!(f.release.calls.borrow().is_empty());
+    f.run(overwrite_allowed("restore, overwrite\tdelete"))
+        .unwrap();
+    assert_eq!(fs::read(f.o.web().join("index.html")).unwrap(), b"new");
+}
+
+#[test]
+fn nginx_validation_and_service_failure_restore_exact_state() {
+    for failure in [
+        "nginx",
+        "systemctl enable",
+        "systemctl start",
+        "systemctl reload",
+        "probe",
+    ] {
+        for reinstall in [true, false] {
+            let mut f = Fixture::new("mainsail");
+            f.default(false);
+            let cfg = f.o.nginx.join("sites-available/mainsail");
+            let link = f.o.nginx.join("sites-enabled/mainsail");
+            if reinstall {
+                f.old_web();
+                fs::write(&cfg, b"# previous\n").unwrap();
+                symlink("../sites-available/default", &link).unwrap();
+            }
+            f.host.active = failure == "probe";
+            f.host.failure.set(Some(failure));
+            let e = f.run(true).unwrap_err().to_string();
+            assert!(e.contains("restored to its previous state"), "{e}");
+            assert_eq!(
+                fs::read_link(f.o.nginx.join("sites-enabled/default")).unwrap(),
+                Path::new("../sites-available/default")
+            );
+            if reinstall {
+                assert_eq!(fs::read(&cfg).unwrap(), b"# previous\n");
+                assert_eq!(
+                    fs::read_link(&link).unwrap(),
+                    Path::new("../sites-available/default")
+                );
+                assert_eq!(fs::read(f.o.web().join("index.html")).unwrap(), b"old");
+            } else {
+                assert!(!cfg.exists() && !link.is_symlink() && !f.o.web().exists());
+            }
+            assert_eq!(
+                f.host
+                    .calls
+                    .borrow()
+                    .iter()
+                    .filter(|s| *s == "nginx")
+                    .count(),
+                2
+            );
+            f.clean();
+        }
+    }
+}
+
+struct BrokenFs(&'static str);
+impl BundleFs for BrokenFs {
+    fn stage(&self, parent: &Path) -> Result<TempDir> {
+        if self.0 == "stage" {
+            return fail("stage failed");
+        }
+        LocalFs.stage(parent)
+    }
+    fn switch(&self, _: &Path, _: &Path, replace: bool) -> Result<()> {
+        assert!(replace);
+        fail("atomic exchange failed")
+    }
+}
+
+#[test]
+fn staging_and_atomic_swap_failures_preserve_live_tree() {
+    for failure in ["stage", "switch"] {
+        let f = Fixture::new("fluidd");
+        f.old_web();
+        assert!(install(&f.o, &f.release, &BrokenFs(failure), &f.host, true).is_err());
+        assert_eq!(fs::read(f.o.web().join("index.html")).unwrap(), b"old");
+        assert!(!f.o.nginx.join("sites-enabled/fluidd").exists());
+        f.clean();
+    }
+}
+
+#[test]
+fn metadata_limits_abort_before_creating_the_payload() {
+    let f = Fixture::new("fluidd");
+    let archive = f.o.home.join("bundle.zip");
+    fs::write(&archive, &f.release.bytes).unwrap();
+    let payload = f.o.home.join("payload");
+    for (count, bytes) in [(0, 3), (1, 2)] {
+        assert!(bundle::extract(File::open(&archive).unwrap(), &payload, count, bytes).is_err());
+        assert!(!payload.exists());
+    }
+    bundle::extract(File::open(archive).unwrap(), &payload, 1, 3).unwrap();
+    assert_eq!(fs::read(payload.join("index.html")).unwrap(), b"new");
+}
+
+#[test]
+fn missing_site_directories_created_and_rolled_back() {
+    let f = Fixture::new("mainsail");
+    let dirs = ["sites-available", "sites-enabled"].map(|s| f.o.nginx.join(s));
+    for dir in &dirs {
+        fs::remove_dir(dir).unwrap();
+    }
+    f.host.failure.set(Some("nginx"));
+    assert!(f.run(false).unwrap_err().to_string().contains("restored"));
+    assert!(dirs.iter().all(|p| !p.exists()));
+    f.run(false).unwrap();
+    assert!(dirs.iter().all(|p| p.is_dir()));
+}
+
+#[test]
+fn existing_link_and_private_bundle_are_not_followed_or_served() {
+    let mut f = Fixture::new("mainsail");
+    f.o.keep_installed = true;
+    f.old_web();
+    symlink(f.o.pins.clone(), f.o.web().join("unrelated")).unwrap();
+    assert!(f.run(false).unwrap_err().to_string().contains("overwrite"));
+    assert!(f.release.calls.borrow().is_empty());
+    let cfg = f.o.nginx.join("sites-available/mainsail");
+    symlink(&f.o.pins, &cfg).unwrap();
+    assert!(f
+        .run(true)
+        .unwrap_err()
+        .to_string()
+        .contains("regular available site"));
+    assert!(cfg.is_symlink() && f.o.pins.is_file());
+    f.clean();
+}
+
+#[test]
+fn active_transaction_is_never_reused_or_removed() {
+    let mut f = Fixture::new("mainsail");
+    let tx = f.o.nginx.join(".katana-install-ui");
+    fs::create_dir(&tx).unwrap();
+    fs::write(tx.join("old-site"), "previous").unwrap();
+    for dry_run in [true, false] {
+        f.o.dry_run = dry_run;
+        let err = f.run(true).unwrap_err().to_string();
+        assert!(err.contains("recovery") && err.contains(tx.to_str().unwrap()));
+        assert!(f.host.calls.borrow().is_empty() && f.release.calls.borrow().is_empty());
+        assert_eq!(fs::read(tx.join("old-site")).unwrap(), b"previous");
+    }
+    assert!(!f.o.web().exists());
+}
+
+#[test]
+fn restores_running_and_enabled_service_state_on_activation_failure() {
+    for active in [true, false] {
+        let mut f = Fixture::new("fluidd");
+        f.host.active = active;
+        f.host.unit_file_state = if active { "enabled" } else { "disabled" };
+        f.host.failure.set(Some("systemctl reload"));
+        assert!(f.run(false).unwrap_err().to_string().contains("restored"));
+        let calls = f.host.calls.borrow();
+        let service_calls: Vec<_> = calls
+            .iter()
+            .map(String::as_str)
+            .filter(|s| s.starts_with("systemctl"))
+            .collect();
+        if active {
+            assert_eq!(service_calls, ["systemctl reload", "systemctl reload"]);
+        } else {
+            assert_eq!(
+                service_calls,
+                [
+                    "systemctl enable",
+                    "systemctl start",
+                    "systemctl reload",
+                    "systemctl stop",
+                    "systemctl disable"
+                ]
+            );
+        }
+    }
+}
+
+#[test]
+fn runtime_enablement_is_made_persistent_and_restored_on_probe_failure() {
+    for succeeds in [true, false] {
+        let mut f = Fixture::new("mainsail");
+        f.host.active = true;
+        f.host.unit_file_state = "enabled-runtime";
+        f.default(true); // port 80 stays occupied
+        if !succeeds {
+            f.host.failure.set(Some("probe"));
+        }
+        assert_eq!(f.run(false).is_ok(), succeeds);
+        let calls = f.host.calls.borrow();
+        let actual: Vec<_> = calls
+            .iter()
+            .map(String::as_str)
+            .filter(|s| s.starts_with("systemctl") || s.starts_with("probe"))
+            .collect();
+        let mut expected = vec!["systemctl enable", "systemctl reload", "probe 81"];
+        if !succeeds {
+            expected.extend([
+                "systemctl reload",
+                "systemctl disable",
+                "systemctl --runtime enable",
+            ]);
+        }
+        assert_eq!(actual, expected);
+        f.clean();
+    }
+}
+
+#[test]
+fn plan_checks_web_and_site_replacement_without_host_changes() {
+    let mut f = Fixture::new("mainsail");
+    f.o.dry_run = true;
+    f.o.yes = false;
+    f.o.keep_installed = true;
+    fs::create_dir(f.o.web()).unwrap();
+    assert!(f
+        .run(false)
+        .unwrap_err()
+        .to_string()
+        .contains("replacing the web root"));
+    assert!(f.run(true).is_ok());
+    fs::write(f.o.web().join("index.html"), "existing").unwrap();
+    fs::write(f.o.nginx.join("sites-available/mainsail"), "# custom").unwrap();
+    assert!(f
+        .run(false)
+        .unwrap_err()
+        .to_string()
+        .contains("existing nginx site"));
+    assert!(f.run(true).is_ok());
+    assert!(f.host.calls.borrow().is_empty() && f.release.calls.borrow().is_empty());
+    f.clean();
+}
+
+#[test]
+fn log_symlink_into_retained_web_root_is_refused_before_activation() {
+    let mut f = Fixture::new("mainsail");
+    f.o.keep_installed = true;
+    f.old_web();
+    symlink(f.o.web(), &f.o.logs).unwrap();
+    for missing_child in [false, true] {
+        if missing_child {
+            f.o.logs.push("missing");
+        }
+        for plan in [true, false] {
+            f.o.dry_run = plan;
+            assert!(f
+                .run(true)
+                .unwrap_err()
+                .to_string()
+                .contains("log directory"));
+        }
+    }
+    assert!(f.host.calls.borrow().is_empty() && f.release.calls.borrow().is_empty());
+    f.clean();
+}
+
+#[test]
+fn provision_detects_executable_outside_login_path() {
+    for executable in [true, false] {
+        let mut f = Fixture::new("mainsail");
+        f.o.provision = true;
+        let sbin = f.host.root.join("usr/sbin");
+        fs::create_dir_all(&sbin).unwrap();
+        let nginx = sbin.join("nginx");
+        fs::write(&nginx, "").unwrap();
+        fs::set_permissions(
+            &nginx,
+            Permissions::from_mode(if executable { 0o755 } else { 0o644 }),
+        )
+        .unwrap();
+        f.run(false).unwrap();
+        assert_eq!(
+            f.host.calls.borrow().iter().any(|c| c == "apt-get"),
+            !executable
+        );
+    }
+}
+
+#[test]
+fn oversized_entry_count_is_refused_before_reading_any_central_header() {
+    let mut f = Fixture::new("fluidd");
+    let bytes = &mut f.release.bytes;
+    let end = bytes.len() - 22;
+    bytes[end + 8..end + 10].copy_from_slice(&20_000u16.to_le_bytes());
+    bytes[end + 10..end + 12].copy_from_slice(&20_000u16.to_le_bytes());
+    // An index-first implementation would report an invalid header instead.
+    let central = u32::from_le_bytes(bytes[end + 16..end + 20].try_into().unwrap()) as usize;
+    bytes[central] = 0;
+    f.pin_digest();
+    assert!(f
+        .run(false)
+        .unwrap_err()
+        .to_string()
+        .contains("too many ZIP entries"));
+    assert!(f.host.calls.borrow().is_empty());
+    f.clean();
+}
+
+#[test]
+fn central_directory_count_includes_duplicate_names() {
+    // The full index coalesces duplicate names. A limit applied to archive.len()
+    // would accept both directory entries when only one is permitted.
+    let mut writer = zip::ZipWriter::new(Cursor::new(Vec::new()));
+    for name in ["file1", "file2"] {
+        writer
+            .start_file(name, SimpleFileOptions::default())
+            .unwrap();
+    }
+    let mut bytes = writer.finish().unwrap().into_inner();
+    while let Some(pos) = bytes.windows(5).position(|name| name == b"file2") {
+        bytes[pos + 4] = b'1';
+    }
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("archive");
+    fs::write(&path, bytes).unwrap();
+    let payload = dir.path().join("payload");
+    let err = bundle::extract(File::open(path).unwrap(), &payload, 1, 100).unwrap_err();
+    assert!(err.to_string().contains("too many ZIP entries"));
+    assert!(!payload.exists());
+}
+
+#[test]
+fn zip64_directory_count_is_checked_before_indexing() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("archive");
+    let mut bytes = archive("index.html", false);
+    let pos = bytes.len() - 22;
+    let mut end = bytes.split_off(pos);
+    let size = u32::from_le_bytes(end[12..16].try_into().unwrap());
+    let offset = u32::from_le_bytes(end[16..20].try_into().unwrap());
+    // Standard ZIP64 end record and locator, with sentinel values in the ZIP32 footer.
+    bytes.extend_from_slice(b"PK\x06\x06");
+    bytes.extend_from_slice(&44u64.to_le_bytes());
+    bytes.extend_from_slice(&[45, 0, 45, 0]);
+    bytes.extend_from_slice(&[0; 8]);
+    for value in [1, 1, u64::from(size), u64::from(offset)] {
+        bytes.extend_from_slice(&value.to_le_bytes());
+    }
+    bytes.extend_from_slice(b"PK\x06\x07\0\0\0\0");
+    bytes.extend_from_slice(&(pos as u64).to_le_bytes());
+    bytes.extend_from_slice(&1u32.to_le_bytes());
+    end[8..20].fill(0xff);
+    bytes.extend_from_slice(&end);
+    fs::write(&path, &bytes).unwrap();
+    let payload = dir.path().join("payload");
+    let err = bundle::extract(File::open(&path).unwrap(), &payload, 0, 3).unwrap_err();
+    assert!(err.to_string().contains("too many ZIP entries"));
+    bundle::extract(File::open(path).unwrap(), &payload, 1, 3).unwrap();
+    assert_eq!(fs::read(payload.join("index.html")).unwrap(), b"new");
+}
+
+#[test]
+fn replacing_a_tree_refuses_mounted_files_and_directories() {
+    for bind in [false, true] {
+        let mut f = Fixture::new("fluidd");
+        f.old_web();
+        let data = fs::canonicalize(f.o.web()).unwrap().join("user data");
+        fs::create_dir(&data).unwrap();
+        fs::write(data.join("keep"), "original").unwrap();
+        if bind {
+            // Same st_dev as all the other fixture files. Mountinfo escapes spaces.
+            let name = data.to_str().unwrap().replace(' ', r"\040");
+            f.host.mountinfo = format!("2 1 0:1 /source {name} rw - ext4 /dev/root rw\n").into();
+        } else {
+            f.host.other_device = Some(data.join("keep"));
+        }
+        for dry_run in [true, false] {
+            f.o.dry_run = dry_run;
+            assert!(f.run(true).unwrap_err().to_string().contains("mount point"));
+            assert_eq!(fs::read(data.join("keep")).unwrap(), b"original");
+            assert_eq!(fs::read(f.o.web().join("index.html")).unwrap(), b"old");
+            assert!(f.host.calls.borrow().is_empty() && f.release.calls.borrow().is_empty());
+            f.clean();
+        }
+    }
+}
+
+#[test]
+fn unsafe_final_log_files_are_refused_in_plan_and_apply() {
+    for suffix in ["access", "error"] {
+        let mut f = Fixture::new("fluidd");
+        f.old_web();
+        fs::create_dir(&f.o.logs).unwrap();
+        let log = f.o.logs.join(format!("fluidd_{suffix}.log"));
+        symlink(f.o.web().join("index.html"), &log).unwrap();
+        for symlink in [true, false] {
+            if !symlink {
+                fs::remove_file(&log).unwrap();
+                fs::create_dir(&log).unwrap();
+            }
+            for dry_run in [true, false] {
+                f.o.dry_run = dry_run;
+                let err = f.run(true).unwrap_err().to_string();
+                assert!(
+                    err.contains("unsafe nginx log file") && err.contains(log.to_str().unwrap())
+                );
+                assert!(f.host.calls.borrow().is_empty() && f.release.calls.borrow().is_empty());
+                assert_eq!(fs::read(f.o.web().join("index.html")).unwrap(), b"old");
+            }
+        }
+    }
+}
+
+#[test]
+fn implicit_or_uncertain_listeners_leave_port_80_to_existing_sites() {
+    for (name, site, port) in [
+        (
+            "sites-enabled/other",
+            "server { listen 443; } server { location / { return 200; } }",
+            81,
+        ),
+        ("sites-enabled/other", "server { listen localhost; }", 81),
+        ("sites-enabled/other", "include another/site.conf;", 81),
+        (
+            "nginx.conf",
+            "http { include custom/*.conf; include sites-enabled/*; }",
+            81,
+        ),
+        (
+            "nginx.conf",
+            "http { server { server_name local; } include sites-enabled/*; }",
+            81,
+        ),
+        (
+            "sites-enabled/other",
+            "server { # listen 80;\n listen\n443; }",
+            80,
+        ),
+    ] {
+        let f = Fixture::new("fluidd");
+        fs::write(f.o.nginx.join(name), site).unwrap();
+        assert!(
+            f.run(false).unwrap().ends_with(&format!("port {port}")),
+            "{site}"
+        );
+        let cfg = fs::read_to_string(f.o.nginx.join("sites-enabled/fluidd")).unwrap();
+        assert_eq!(cfg.contains("default_server"), port == 80);
+    }
+}
+
+#[test]
+fn keep_installed_plan_reports_the_bundle_that_apply_will_serve() {
+    let mut f = Fixture::new("fluidd");
+    f.o.dry_run = true;
+    f.o.keep_installed = true;
+    assert!(f.run(false).unwrap().contains("deploy fluidd v1"));
+    f.old_web();
+    let plan = f.run(false).unwrap();
+    assert!(plan.contains("reuse existing fluidd bundle") && !plan.contains("v1"));
+    assert!(f.host.calls.borrow().is_empty() && f.release.calls.borrow().is_empty());
+}
+
+#[test]
+fn mount_appearing_during_activation_preserves_staged_old_tree() {
+    let f = Fixture::new("fluidd");
+    f.old_web();
+    f.host.failure.set(Some("late mount"));
+    let err = f.run(true).unwrap_err().to_string();
+    let old = fs::read_dir(&f.o.home)
+        .unwrap()
+        .map(|e| e.unwrap().path())
+        .find(|path| path.join("payload/index.html").is_file())
+        .unwrap();
+    assert!(err.contains("UI is active") && err.contains(old.to_str().unwrap()));
+    assert_eq!(fs::read(old.join("payload/index.html")).unwrap(), b"old");
+    assert_eq!(fs::read(f.o.web().join("index.html")).unwrap(), b"new");
+}
+
+#[test]
+fn competing_transaction_after_preflight_keeps_its_recovery_files() {
+    let f = Fixture::new("fluidd");
+    f.host.failure.set(Some("transaction race"));
+    let err = f.run(false).unwrap_err().to_string();
+    let tx = f.o.nginx.join(".katana-install-ui");
+    assert!(err.contains("cannot reserve") && err.contains(tx.to_str().unwrap()));
+    assert_eq!(
+        fs::read(tx.join("old-site")).unwrap(),
+        b"competing transaction"
+    );
+    assert!(!f.o.web().exists());
+}

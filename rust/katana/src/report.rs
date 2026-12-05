@@ -1,4 +1,4 @@
-//! Shared finding and JSON report contract for read-only checks.
+//! Shared finding and JSON report contract for CLI subcommands.
 
 use crate::json::Json;
 

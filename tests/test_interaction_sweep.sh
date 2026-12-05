@@ -93,6 +93,7 @@ probe() {
     local harness_rc=0
     env -i PATH="$PATH" TERM=dumb \
         HOME="$dir/home" \
+        KATANA_RUST_BIN="${PROBE_UI_BINARY:-}" KATANA_NGINX_DIR="$dir/nginx" \
         KATANA_NONINTERACTIVE=1 \
         KATANA_ALLOW_DESTRUCTIVE="${ALLOW:-}" \
         PROBE_CALLLOG="$P_CALLS" \
@@ -228,6 +229,18 @@ if grep -q "has no published release" "$P_OUT"; then
     pass "do_install_horizon: the missing release is named"
 else
     fail "do_install_horizon: refusal does not name the missing release"
+fi
+if [[ -n "${KATANA_RUST_BIN:-}" ]]; then
+    ui_home="$WORKROOT/ui-overwrite"
+    mkdir -p "$ui_home/mainsail"
+    printf 'keep\n' > "$ui_home/mainsail/local"
+    PROBE_HOME_DIR="$ui_home" PROBE_UI_BINARY="$KATANA_RUST_BIN" assert_refuses \
+        "Rust UI install over an existing directory" do_install_mainsail --yes
+    if grep -q 'KATANA_ALLOW_DESTRUCTIVE=overwrite' "$P_OUT" && [[ "$(cat "$ui_home/mainsail/local")" == keep ]]; then
+        pass "Rust UI install requires overwrite consent and preserves existing files"
+    else
+        fail "Rust UI installer did not preserve the existing directory with a named refusal"
+    fi
 fi
 assert_refuses "do_remove_crowsnest"  do_remove_crowsnest
 

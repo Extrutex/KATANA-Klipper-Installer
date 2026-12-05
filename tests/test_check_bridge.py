@@ -1,4 +1,4 @@
-"""Read-only backend bridge and dependency-install policy, all external actions faked."""
+"""Validator and installer bridge contracts, with external actions replaced by fixtures."""
 import copy
 import json
 import os
@@ -344,3 +344,117 @@ def test_incomplete_rust_success_report_falls_back_to_full_python_check(sandbox)
     assert result.returncode == 0
     assert "falling back to Python" in result.stderr
     assert "server_port" in {check["name"] for check in json.loads(result.stdout)["checks"]}
+
+
+def ui_shell(home, code, selected):
+    return shell(home, r'''
+export KATANA_NGINX_DIR="$HOME/nginx" KATANA_NGINX_LOG_DIR="$HOME/logs" KATANA_NONINTERACTIVE=1
+source "$KATANA_ROOT/core/integrity.sh"
+source "$KATANA_ROOT/modules/ui/install_ui.sh"
+source "$KATANA_ROOT/core/headless.sh"
+install_web_ui_bundle() { echo fallback >> "$HOME/calls"; }
+setup_nginx() { echo fallback-nginx >> "$HOME/calls"; }
+''' + code, selected)
+
+
+@pytest.mark.parametrize("status,name", [(0, "install_horizon"), (1, "install_horizon"),
+                                         (0, "plan_horizon"), (0, "install_fluidd"), (2, None),
+                                         (0, None), (1, None)])
+def test_selected_ui_bridge_never_retries_mutation(sandbox, status, name):
+    report = {"ready": status == 0, "fatal_checks": [] if status == 0 else [name],
+              "checks": [dict(name=name, ok=status == 0, fatal=status != 0, detail="fixture")]}
+    selected = binary(sandbox, report, status, raw=None if name else "bad report")
+    proc = ui_shell(sandbox, "do_install_horizon --yes", selected)
+    assert proc.returncode == (0 if (status, name) == (0, "install_horizon") else 1)
+    assert (sandbox / "rust-args").read_text().splitlines() == [
+        "install-ui", "--ui", "horizon", "--versions-file", str(ROOT / "configs/ui_versions.conf"),
+        "--home", str(sandbox), "--nginx-dir", str(sandbox / "nginx"),
+        "--nginx-log-dir", str(sandbox / "logs"), "--keep-installed", "--provision-nginx", "--json", "--yes"]
+    assert not (sandbox / "calls").exists()
+
+
+def test_real_ui_bridge_blocked_plan_and_bash_fallback(sandbox, monkeypatch):
+    selected = os.environ.get("KATANA_RUST_BIN")
+    if not selected:
+        pytest.skip("set KATANA_RUST_BIN for the real installer bridge")
+    tools = sandbox / "bin"
+    tools.mkdir()
+    for name in ("sudo", "apt-get", "nginx", "systemctl", "curl", "dpkg-query"):
+        stub = tools / name
+        stub.write_text('#!/bin/sh\nprintf "%s\\n" "$0 $*" >> "$HOME/host-calls"\nexit 98\n')
+        stub.chmod(0o755)
+    monkeypatch.setenv("PATH", str(tools) + os.pathsep + os.environ["PATH"])
+    horizon = sandbox / "horizon"
+    horizon.mkdir()
+    (horizon / "index.html").touch()
+    (horizon / ".version").touch()
+    proc = ui_shell(sandbox, "headless_ui_blocked_reason horizon", selected)
+    assert proc.returncode == 0 and proc.stdout.strip() == "no pinned release"
+    plan = ui_shell(sandbox, "headless_print_plan standard horizon", selected)
+    assert plan.returncode == 1 and "    3. horizon   BLOCKED: no pinned release" in plan.stdout.splitlines()
+    proc = ui_shell(sandbox, "do_install_horizon --yes", selected)
+    assert proc.returncode == 1 and "BLOCKED" in proc.stdout
+    assert not (sandbox / "calls").exists()
+    assert not (sandbox / "host-calls").exists() and not (sandbox / "sudo").exists()
+    proc = ui_shell(sandbox, "katana_install_ui_site mainsail", None)
+    assert proc.returncode == 0 and (sandbox / "calls").read_text().splitlines() == ["fallback", "fallback-nginx"]
+
+
+def test_ui_bridge_rejects_mirror_digest_override_before_running_binary(sandbox):
+    selected = binary(sandbox)
+    proc = ui_shell(sandbox, 'export KATANA_MAINSAIL_URL=file:///fixture.zip '
+                    'KATANA_MAINSAIL_SHA256=' + '0' * 64 + '\nkatana_rust_web_ui mainsail --dry-run', selected)
+    assert proc.returncode == 1 and "exact SHA-256" in proc.stderr
+    assert not (sandbox / "rust-args").exists()
+
+
+@pytest.mark.parametrize("unusable", ["private", "symlink"])
+@pytest.mark.parametrize("approve", [False, True])
+def test_menu_uses_rust_reuse_decision_for_overwrite(sandbox, unusable, approve):
+    selected = os.environ.get("KATANA_RUST_BIN")
+    if not selected:
+        pytest.skip("set KATANA_RUST_BIN for the real installer plan")
+    web = sandbox / "mainsail"
+    web.mkdir(mode=0o755)
+    index = web / "index.html"
+    index.write_text("existing UI")
+    extra = web / "local"
+    if unusable == "private":
+        extra.write_text("private")
+        extra.chmod(0o600)
+    else:
+        extra.symlink_to(index)
+
+    # Real binary for inspection, recording stand-in for the approved mutation.
+    wrapper = sandbox / "record-apply"
+    wrapper.write_text("#!/bin/sh\n" + 'for arg do if [ "$arg" = --dry-run ]; then exec '
+                       + shlex.quote(selected) + ' "$@"; fi; done\n'
+                       + 'echo "$KATANA_ALLOW_DESTRUCTIVE" > "$HOME/applied"\n'
+                       + """echo '{"ready":true,"fatal_checks":[],"checks":[{"name":"install_mainsail","ok":true,"fatal":false,"detail":"fixture"}]}'\n""")
+    wrapper.chmod(0o755)
+    prompt = 'katana_confirm_destructive() { echo "$2" >> "$HOME/prompts"; return %d; }' % (0 if approve else 1)
+    proc = ui_shell(sandbox, 'katana_is_interactive() { return 0; }\n' + prompt
+                    + '\nkatana_install_ui_site mainsail', wrapper)
+    assert proc.returncode == (0 if approve else 1), proc.stderr
+    assert (sandbox / "prompts").read_text().splitlines() == ["overwrite"]
+    if approve:
+        assert (sandbox / "applied").read_text().strip() == "overwrite"
+    else:
+        assert not (sandbox / "applied").exists()
+    assert index.read_text() == "existing UI" and extra.exists()
+
+
+def test_headless_preflight_refuses_before_starting_core_install(sandbox):
+    selected = os.environ.get("KATANA_RUST_BIN")
+    if not selected:
+        pytest.skip("set KATANA_RUST_BIN for the real installer plan")
+    web = sandbox / "mainsail"
+    web.mkdir()
+    original = web / "local"
+    original.write_text("keep")
+    proc = ui_shell(sandbox, """
+check_environment() { echo preflight >> "$HOME/calls"; return 1; }
+run_headless_install standard mainsail 1 0
+""", selected)
+    assert proc.returncode == 1 and "KATANA_ALLOW_DESTRUCTIVE=overwrite" in proc.stderr
+    assert original.read_text() == "keep" and not (sandbox / "calls").exists()

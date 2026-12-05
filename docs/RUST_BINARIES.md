@@ -1,8 +1,9 @@
 # KATANA Rust ARM binaries
 
-These artifacts contain the read-only Rust CLI, currently `version`, `env-check`
-and `config-check`. They do not replace the complete Bash installer. They are
-build artifacts; real Raspberry Pi acceptance is still pending.
+The previously validated ARM artifacts contain `version`, `env-check` and
+`config-check`. The current source also builds `install-ui`, the first command
+that changes a host. ARM artifact validation of this revision and real Raspberry
+Pi acceptance are pending.
 
 | Target | Linux userspace | Binary ABI |
 |---|---|---|
@@ -31,6 +32,68 @@ complete Klipper configuration. `env-check` reports on the host and probes the
 network; use `config-check` for offline file checks. Static linkage removes the
 need for installed shared libraries. It does not remove external tools used by
 the host preflight, or the Python decoder currently used by the Bash bridge.
+
+## Web UI installation
+
+Run the binary as the account that owns the web files. A read-only plan needs
+the repository's version file and absolute web, nginx and log directory paths.
+
+```bash
+./katana install-ui --ui mainsail --versions-file "$KATANA_ROOT/configs/ui_versions.conf" \
+  --home "$HOME" --nginx-dir /etc/nginx --nginx-log-dir /var/log/nginx --dry-run --json
+```
+
+- `--ui` accepts `mainsail`, `fluidd` or `horizon`. The web root is the named
+  UI directly below `--home`. Supply the nginx directory actually used by the
+  service and its existing log directory. The bridge passes the Debian log path
+  `/var/log/nginx` or the explicit `KATANA_NGINX_LOG_DIR` override. The installer
+  grants home-directory traversal for the nginx worker. Validation uses `nginx -t -c <nginx-dir>/nginx.conf`.
+  After reload, bounded loopback requests on the selected port must return
+  HTTP 200, the expected `index.html` digest and the activation nonce served
+  by the new nginx configuration.
+  A failed probe triggers rollback while the backups are still available.
+- `--dry-run` checks the pin, inspects the destinations and checks overwrite
+  consent for both the bundle and the nginx site. It requires no network,
+  sudo or running service. To apply, replace `--dry-run` with `--yes`. Replacing
+  an existing bundle or changed site additionally requires the exact
+  `overwrite` token in `KATANA_ALLOW_DESTRUCTIVE` (comma or whitespace separated).
+  An existing transaction blocks the plan and reports its recovery path.
+  An implicit or uncertain listener reserves port 80. A modified or
+  unverifiable default site keeps its port unless overwrite is
+  granted. A package-identical Debian default can be disabled by removing its
+  enabled link. The available file stays in place.
+- `--keep-installed` reuses a readable, plain installed bundle. The menu and
+  unattended bridge pass this flag and `--provision-nginx`, which permits apt
+  to install a missing nginx package. Direct invocation expects nginx to be
+  provisioned unless this option is supplied. Optional Moonraker registration
+  for Mainsail and Fluidd runs in the calling Bash module.
+- Pins use the five columns documented in `configs/ui_versions.conf`. A
+  `release` digest comes from the same pinned release's `<asset>.sha256`.
+  `--mirror-url` accepts HTTPS or file URLs only with a literal hash in the
+  pin file. The bridge checks that the accompanying mirror environment digest
+  matches this hash. A missing pin blocks installation, including reuse of a
+  previous HORIZON bundle.
+- Curl is the sole external download tool. SHA-256, CRC verification and ZIP
+  extraction run in the binary. Each transfer has a 600-second deadline and
+  aborts after 30 seconds below 1 KiB/s. The installer caps the download at 128 MiB,
+  the checksum file at 4 KiB, the central directory at 8 MiB and the archive
+  at 16,384 entries and 512 MiB of expanded data. ZIP directory counts and
+  record boundaries are checked before the in-memory index is built. Staging and live web files share a filesystem supporting
+  atomic directory exchange. A mounted file or directory in the old tree
+  blocks replacement. The privileged adapter uses sudo, Debian file
+  utilities, nginx and systemctl. It uses noninteractive sudo in unattended runs.
+- Exit 0 means the plan or install succeeded. Exit 1 carries a fatal finding,
+  including consent refusals and blocked pins. Exit 2 reports invalid arguments
+  on stderr. JSON on exits 0 and 1 uses the shared `ready`, `fatal_checks` and
+  `checks` fields, with a single `plan_<ui>` or `install_<ui>` result.
+
+The nginx transaction directory `.katana-install-ui` reserves port selection
+across installers. A failed rollback or interruption can leave recovery files
+there or in a reported staging directory beside the web root. Inspect them and
+the live configuration before retrying. Package provisioning is a separate
+host change and survives a later activation failure.
+
+## Artifact contents
 
 The archive contains:
 

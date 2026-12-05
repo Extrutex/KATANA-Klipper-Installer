@@ -212,3 +212,109 @@ https://github.com/Extrutex/KATANA-Klipper-Installer/actions/runs/46757077597
 
 This proves the isolated Rust validators under Linux and QEMU. The complete Bash
 integration CI and real Pi acceptance remain separate; no physical printer was accessed.
+
+## Step 3 milestone — web UI installer (2026-12-05)
+
+The native binary now installs a pinned UI, atomically exchanges an existing
+web directory and validates the nginx site before activation. It keeps the old
+bundle and vhost through service activation. A failed validation or service
+operation restores the web root, previous configuration and link targets.
+Rollback failures report the recovery location. The checked-in HORIZON pin
+still reports BLOCKED. See [the command contract](RUST_BINARIES.md#web-ui-installation)
+for arguments, consent, runtime requirements and exit codes.
+
+The menu and unattended planner select Rust through an absolute
+`KATANA_RUST_BIN`. Bash validates the UI, operation, JSON verdict and exit status
+before reporting success. Selecting an unusable binary or receiving a failed
+result aborts that attempt. Leaving the variable unset selects the existing
+Bash installer. Removal and Moonraker registration continue to use Bash.
+
+Local tests use generated ZIP files, temporary filesystems and recording host
+adapters. They cover pinned and release-sidecar digests, a blocked or missing
+pin, archive limits, traversal and symlink rejection, checkout protection,
+overwrite consent, staging and exchange failure, port allocation, Debian
+default-site handling, and nginx/service rollback on fresh and existing sites.
+The legacy installer has no numeric ZIP size limit. The Bash removal cases
+still run in `tests/test_web_ui.sh`.
+
+### Review findings and corrections
+
+The first implementation accepted a successful reload as proof of activation.
+The installer now keeps the old bundle and nginx backups until an unprivileged
+loopback request to the selected port returns HTTP 200 and the response matches
+the SHA-256 of the live `index.html`. The probe bypasses proxies and retries
+during worker handoff. A failed probe enters the same rollback as a failed
+reload. Recording fixtures cover stale content, a redirect with the correct
+body, and a new worker that starts serving on the second request.
+
+The read-only plan now inspects the existing bundle and nginx site for
+overwrite requirements before headless installation can start Klipper or
+Moonraker. The interactive bridge uses that plan to offer overwrite consent
+for a tree containing private files or symlinks. The headless HORIZON plan
+prints `BLOCKED: no pinned release` once for the UI step.
+
+Both plan and apply resolve the log destination before checking overlap with
+the web root. Provisioning checks the Debian nginx executable even when the
+account's PATH omits its directory. Activation upgrades runtime-only systemd
+enablement to persistent enablement and restores runtime-only enablement on
+rollback. ZIP entry counts and central-directory metadata are bounded before
+the archive index is allocated. The native CI job now requires the overwrite
+refusal and file-preservation case to pass after building the binary.
+
+### Second review round
+
+- Each activation writes a fresh 128-bit nonce into an exact nginx location.
+  After reload, loopback requests must return HTTP 200 for both the expected
+  index bytes and the new nonce. A release-binary regression exchanges the
+  bundle, serves the new index with the previous worker's nonce, and checks
+  that rollback restores the old files and site. A second case accepts a
+  worker handoff on retry.
+- Replacement checks the existing tree at preflight and again immediately
+  before exchange. It checks device IDs without following symlinks. On Linux
+  it also decodes mount points from `/proc/self/mountinfo`, including file
+  and directory bind mounts on the same filesystem. An unreadable mount
+  table blocks replacement. macOS uses the mounted-on paths from `statfs`.
+  If a mount appears during activation, cleanup retains the old tree and
+  reports its location. Tests use synthetic mount records and device IDs.
+- Plan and apply check the final access and error log paths. A symlink or
+  non-regular file at either destination blocks the operation before
+  provisioning or nginx validation. Both paths also check for an existing
+  transaction and report where to inspect its recovery files. Exclusive
+  directory creation still protects competing installs after preflight.
+- Port selection accounts for each server block's implicit listener.
+  An unresolved include, unknown listener address or unreadable main config
+  reserves port 80. The generated site claims `default_server` only when
+  port 80 is available.
+- Both the release ZIP and its checksum transfer have a 600-second deadline
+  and a low-speed cutoff of 1 KiB/s for 30 seconds. Recording curl tests check
+  the arguments, simulate a timeout on each transfer and verify staging cleanup.
+- The blocked-pin bridge test puts recording host executables on `PATH`
+  and checks that the real backend reaches none of them. Dry-run output
+  names the pinned release for deployment and explicitly reports reuse
+  when `--keep-installed` will serve the existing files.
+
+### Local verification after the second review
+
+Native formatting, Clippy on all targets with warnings denied, all 47 Rust
+tests and the release build passed offline. Shellcheck at error severity
+passed for `core/headless.sh`, `modules/ui/install_ui.sh` and
+`tests/test_interaction_sweep.sh`.
+
+| Suite | Release binary selected | Binary unset |
+|---|---:|---:|
+| Five selected pytest files (installer, bridge, config, environment and flash registry) | 165 passed | 134 passed, 31 binary-dependent cases skipped |
+| Bash web UI | 25 passed | 25 passed |
+| Module integrity | 8 passed | 8 passed |
+| Interaction sweep | 151 passed | 147 passed |
+
+Each module run also passed 173 NEXUS cases in normal Bash and 173 under
+`bash -u`. The existing guarded `run_can_setup` wiring warning remains.
+Python connectivity was blocked locally. The module harness skipped its
+optional full pytest invocation. The interaction sweep skipped answered PTY
+cases because the local `script` lacks the util-linux interface.
+
+Live release downloads, real Linux bind mounts, Debian provisioning,
+nginx/systemd activation and Pi acceptance remain unverified. Hosted CI and
+ARM emulation for this installer revision are pending. The earlier hosted ARM
+results apply to the validators. The Bash installer remains available pending
+independent re-review and real-host acceptance.

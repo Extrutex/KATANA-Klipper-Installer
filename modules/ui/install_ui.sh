@@ -389,22 +389,87 @@ function katana_web_ui_installed() {
     return 0
 }
 
+# The caller selects the binary explicitly. Once a mutating backend starts,
+# every failure is final for this invocation, including a malformed report.
+function katana_rust_web_ui() {
+    local ui="$1" mode="$2" bin="${KATANA_RUST_BIN:-}" decoder="$KATANA_ROOT/katana_core/bridge_report.py"
+    local dir pins command=install-ui report detail rc=0 allow="${KATANA_ALLOW_DESTRUCTIVE:-}"
+    local upper url_var sha_var mirror expected
+    if [[ "$bin" != /* || ! -f "$bin" || ! -x "$bin" || ! -f "$decoder" ]] || ! command -v python3 >/dev/null; then
+        echo "Rust UI install requires an absolute executable KATANA_RUST_BIN and the Python report decoder." >&2
+        return 1
+    fi
+    dir="$(katana_nginx_dir)" && pins="$(katana_ui_versions_file)" || return 1
+    local args=(install-ui --ui "$ui" --versions-file "$pins" --home "$HOME" --nginx-dir "$dir" --nginx-log-dir "${KATANA_NGINX_LOG_DIR:-/var/log/nginx}" --keep-installed --provision-nginx --json)
+    upper="$(printf '%s' "$ui" | tr '[:lower:]' '[:upper:]')"
+    url_var="KATANA_${upper}_URL"
+    sha_var="KATANA_${upper}_SHA256"
+    mirror="${!url_var:-}"
+    expected="${!sha_var:-}"
+    if [[ -n "$mirror" || -n "$expected" ]]; then
+        katana_ui_pin "$ui" || return 1
+        expected="$(printf '%s' "$expected" | tr 'A-F' 'a-f')"
+        if [[ -z "$mirror" || "$expected" != "$KATANA_UI_SHA256" ]] || ! katana_sha256_valid "$expected"; then
+            echo "Rust UI mirrors require a URL and the exact SHA-256 from the version file." >&2
+            return 1
+        fi
+        args+=(--mirror-url "$mirror")
+    fi
+    if [[ "$mode" == "--dry-run" ]]; then
+        command=plan-ui
+        args+=(--dry-run)
+    elif katana_is_interactive; then
+        args+=(--yes)  # The operator selected Install in the menu.
+        allow=""
+        local reason required=0 prompt=0
+        if ! reason="$(KATANA_ALLOW_DESTRUCTIVE="" katana_rust_web_ui "$ui" --dry-run)"; then
+            # Only offer overwrite if that consent makes the backend's plan viable.
+            if ! KATANA_ALLOW_DESTRUCTIVE=overwrite katana_rust_web_ui "$ui" --dry-run >/dev/null; then
+                printf '%s\n' "$reason" >&2
+                return 1
+            fi
+            required=1
+            prompt=1
+        elif [[ -L "$dir/sites-enabled/default" ]] && ! katana_nginx_default_unmodified "$dir/sites-enabled/default"; then
+            prompt=1
+        fi
+        if [[ "$prompt" == 1 ]]; then
+            if katana_confirm_destructive "  Allow replacement of existing $ui files and disabling a modified nginx default? [y/N]: " overwrite; then
+                allow=overwrite
+            elif [[ "$required" == 1 ]]; then
+                printf '%s\n' "$reason" >&2
+                return 1
+            fi
+        fi
+    elif [[ "$mode" == "--yes" ]]; then
+        args+=(--yes)
+    fi
+    report=$(KATANA_ALLOW_DESTRUCTIVE="$allow" "$bin" "${args[@]}") || rc=$?
+    if [[ "$rc" -gt 1 ]] || ! detail=$(printf '%s' "$report" | python3 "$decoder" --command "$command" --scope "$ui" --status "$rc"); then
+        echo "Invalid Rust UI installer result (exit $rc)." >&2
+        return 1
+    fi
+    printf '%s\n' "$detail"
+    return "$rc"
+}
+
+function katana_install_ui_site() {
+    local ui="$1"
+    if [[ -n "${KATANA_RUST_BIN:-}" ]]; then
+        katana_rust_web_ui "$ui" "${2:-}"
+        return $?
+    fi
+    if katana_web_ui_installed "$ui"; then
+        log_warn "$ui already exists at $HOME/$ui — skipping download."
+    else
+        install_web_ui_bundle "$ui" "$HOME/$ui" || return 1
+    fi
+    setup_nginx "$ui"
+}
+
 function do_install_mainsail() {
     log_info "Installing Mainsail..."
-
-    local install_dir="$HOME/mainsail"
-    if katana_web_ui_installed mainsail; then
-        log_warn "Mainsail already exists at $install_dir — skipping download."
-    elif ! install_web_ui_bundle "mainsail" "$install_dir"; then
-        log_error "Mainsail installation aborted."
-        return 1
-    fi
-
-    # Configure Nginx
-    if ! setup_nginx "mainsail"; then
-        log_error "Mainsail: nginx configuration failed."
-        return 1
-    fi
+    katana_install_ui_site mainsail "${1:-}" || return 1
 
     # Add to Moonraker Update Manager. Optional: a missing update manager is a
     # degraded install, not a failed one — the UI itself is already serving.
@@ -420,19 +485,7 @@ function do_install_mainsail() {
 function do_install_fluidd() {
     log_info "Installing Fluidd..."
 
-    local install_dir="$HOME/fluidd"
-    if katana_web_ui_installed fluidd; then
-        log_warn "Fluidd already exists at $install_dir — skipping download."
-    elif ! install_web_ui_bundle "fluidd" "$install_dir"; then
-        log_error "Fluidd installation aborted."
-        return 1
-    fi
-
-    # Configure Nginx
-    if ! setup_nginx "fluidd"; then
-        log_error "Fluidd: nginx configuration failed."
-        return 1
-    fi
+    katana_install_ui_site fluidd "${1:-}" || return 1
 
     # Add to Moonraker Update Manager (see do_install_mainsail).
     if source "$KATANA_ROOT/modules/system/moonraker_update_manager.sh" 2>/dev/null; then
@@ -452,18 +505,7 @@ function do_install_fluidd() {
 function do_install_horizon() {
     log_info "Installing HORIZON..."
 
-    local install_dir="$HOME/horizon"
-    if katana_web_ui_installed horizon; then
-        log_warn "HORIZON already exists at $install_dir — skipping download."
-    elif ! install_web_ui_bundle "horizon" "$install_dir"; then
-        log_error "HORIZON installation aborted."
-        return 1
-    fi
-
-    if ! setup_nginx "horizon"; then
-        log_error "HORIZON: nginx configuration failed."
-        return 1
-    fi
+    katana_install_ui_site horizon "${1:-}" || return 1
 
     log_success "HORIZON Installed. Updates: ./katanaos.sh update-api upgrade -- horizon"
     katana_pause

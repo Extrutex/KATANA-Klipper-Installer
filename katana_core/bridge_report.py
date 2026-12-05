@@ -1,7 +1,7 @@
 """Validate the report/exit-code boundary before Bash acts on a check backend.
 
 This transitional JSON decoder is shared by the explicitly selected Rust binary
-and the Python fallback. It reads stdin and writes a validated report only.
+and the Python fallback. It emits validated JSON for checks and a single escaped message for UI installs.
 """
 from __future__ import annotations
 
@@ -67,6 +67,13 @@ def validate(report, command, status, targets=()):
     names = {check["name"] for check in checks}
     if command == "env-check" and (names != ENV_CHECKS or len(checks) != len(ENV_CHECKS)):
         raise ValueError("incomplete environment report")
+    if command in ("install-ui", "plan-ui"):
+        if len(targets) != 1 or targets[0] not in ("mainsail", "fluidd", "horizon"):
+            raise ValueError("installer report requires one requested UI")
+        prefix = "install" if command == "install-ui" else "plan"
+        check = _one(checks, f"{prefix}_{targets[0]}")
+        if len(checks) != 1 or check["ok"] == check["fatal"]:
+            raise ValueError("incomplete installer result")
     if command == "config-check":
         if not targets or set(targets) - {"moonraker", "printer"}:
             raise ValueError("config report requires an explicit requested scope")
@@ -107,9 +114,9 @@ def validate(report, command, status, targets=()):
 
 def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__.splitlines()[0])
-    parser.add_argument("--command", choices=("env-check", "config-check"), required=True)
+    parser.add_argument("--command", choices=("env-check", "config-check", "install-ui", "plan-ui"), required=True)
     parser.add_argument("--status", type=int, choices=(0, 1), required=True)
-    parser.add_argument("--scope", choices=("moonraker", "printer"), action="append", default=[])
+    parser.add_argument("--scope", choices=("moonraker", "printer", "mainsail", "fluidd", "horizon"), action="append", default=[])
     args = parser.parse_args(argv)
     try:
         report = json.load(sys.stdin, object_pairs_hook=_unique_object)
@@ -117,6 +124,9 @@ def main(argv=None):
     except (ValueError, TypeError, OSError) as exc:
         print(f"invalid check report: {exc}", file=sys.stderr)
         return 2
+    if args.command in ("install-ui", "plan-ui"):
+        print(report["checks"][0]["detail"])
+        return 0
     json.dump(report, sys.stdout)
     sys.stdout.write("\n")
     return 0

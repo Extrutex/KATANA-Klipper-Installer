@@ -66,6 +66,16 @@ headless_ui_blocked_reason() {
         printf '%s\n' "web UI module not loaded"
         return 0
     fi
+    if [[ -n "${KATANA_RUST_BIN:-}" ]]; then
+        local detail
+        if ! detail="$(katana_rust_web_ui "$ui" --dry-run 2>&1)"; then
+            if [[ "$detail" == "BLOCKED: no released version pinned" ]]; then
+                detail="no pinned release"
+            fi
+            printf '%s\n' "${detail:-Rust UI plan failed}"
+        fi
+        return 0
+    fi
     # Already installed (for HORIZON: a managed bundle): the step skips the
     # download, so a missing pin cannot make it fail.
     if declare -f katana_web_ui_installed > /dev/null && katana_web_ui_installed "$ui"; then
@@ -87,7 +97,7 @@ headless_ui_blocked_reason() {
     )
 }
 
-# Prints the plan a run would execute. Reads only the version pin file, writes
+# Prints the plan a run would execute. Reads the pin and installation destinations, writes
 # nothing, needs no root — which is what makes the CLI testable off the target
 # hardware. Returns 1 when a step is BLOCKED, i.e. the run would fail.
 headless_print_plan() {
@@ -354,6 +364,7 @@ run_headless_install() {
                 step_label="moonraker"
                 step_function="do_install_moonraker" ;;
             ui)
+                step_arguments=(--yes)
                 case "$ui" in
                     none)     continue ;;
                     fluidd)   step_label="fluidd";   step_function="do_install_fluidd" ;;
