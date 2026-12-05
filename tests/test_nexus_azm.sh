@@ -34,7 +34,8 @@ fail() { echo "  [FAIL] $1"; FAIL=$((FAIL + 1)); }
 check() { if eval "$2"; then pass "$1"; else fail "$1"; fi; }
 
 ROOT=$(mktemp -d "${TMPDIR:-/tmp}/katana_nexus_test.XXXXXX") || exit 1
-trap 'rm -rf "$ROOT"' EXIT
+# NEXUS restores EXIT traps inside the piped installer. Only the parent owns ROOT.
+trap 'if (( BASH_SUBSHELL == 0 )); then rm -rf "$ROOT"; fi' EXIT
 
 # shellcheck source=../core/logging.sh
 source "$KATANA_ROOT/core/logging.sh" || exit 1
