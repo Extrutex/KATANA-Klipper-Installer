@@ -25,6 +25,7 @@ struct Fake {
     incomplete_clone: Cell<bool>,
     /// Successful is-active polls before the service crashes.
     crash_after: Cell<Option<u32>>,
+    clock: Cell<std::time::Instant>,
     active_state: RefCell<Option<&'static str>>,
 }
 
@@ -44,6 +45,7 @@ impl Fake {
             incomplete_clone: Cell::new(false),
             crash_after: Cell::new(None),
             active_state: RefCell::new(None),
+            clock: Cell::new(std::time::Instant::now()),
         }
     }
     fn fail(&self, prefix: &'static str) {
@@ -84,6 +86,12 @@ impl Fake {
             };
             call = format!("{action} {}", call.rsplit_once(' ').unwrap().1);
         }
+        if cmd.program == "sh" && cmd.args[1] == UNIT_LINKS {
+            call = "unit-links".into();
+        }
+        if cmd.program == "sh" && cmd.args[1] == REMOVE_UNIT_LINK {
+            call = "remove-unit-link".into();
+        }
         if cmd.privileged {
             call = format!("sudo {call}");
         }
@@ -105,7 +113,12 @@ impl System for Fake {
     fn euid(&self) -> u32 {
         self.euid
     }
-    fn pause(&self, _: Duration) {}
+    fn now(&self) -> std::time::Instant {
+        self.clock.get()
+    }
+    fn pause(&self, duration: Duration) {
+        self.clock.set(self.now() + duration);
+    }
     fn progress(&self, _: &str) {}
     fn exec(&self, cmd: &Cmd, _capture: bool) -> Result<Output> {
         for a in &cmd.args {
@@ -183,6 +196,18 @@ impl System for Fake {
                 file.write_all(cmd.input.as_ref().unwrap())?;
                 file.set_permissions(fs::Permissions::from_mode(0o644))?;
             }
+            "sh" if cmd.args[1] == UNIT_LINKS => {
+                let link = self
+                    .root
+                    .join("systemd/multi-user.target.wants")
+                    .join(a[3].file_name().unwrap());
+                return ok(if link.is_symlink() {
+                    format!("{}\0END", link.display())
+                } else {
+                    "END".into()
+                });
+            }
+            "sh" if cmd.args[1] == REMOVE_UNIT_LINK => fs::remove_file(a[3])?,
             "sh" | "sha256sum" => {
                 let path = a.last().unwrap();
                 let parent = path.parent().unwrap();
@@ -229,7 +254,7 @@ impl System for Fake {
                         "inactive"
                     });
                     return ok(format!(
-                        "LoadState={load}\nUnitFileState={enabled}\nActiveState={active}\n"
+                        "LoadState={load}\nUnitFileState={enabled}\nActiveState={active}\nFragmentPath={}\n", unit.display()
                     ));
                 }
                 "--runtime" => {
@@ -249,7 +274,18 @@ impl System for Fake {
                         stdout: String::new(),
                     });
                 }
-                "enable" => *self.enabled.borrow_mut() = "enabled".into(),
+                "enable" => {
+                    let unit = self
+                        .root
+                        .join("systemd")
+                        .join(format!("{}.service", a[1].display()));
+                    let wants = self.root.join("systemd/multi-user.target.wants");
+                    fs::create_dir_all(&wants)?;
+                    let link = wants.join(unit.file_name().unwrap());
+                    if !link.is_symlink() {
+                        symlink(unit, link)?;
+                    }
+                }
                 "disable" => *self.enabled.borrow_mut() = "disabled".into(),
                 "restart" => self.active.set(self.starts.get()),
                 "stop" => self.active.set(false),
@@ -375,19 +411,23 @@ fn err(r: Result<String>) -> String {
 fn klipper_sequence() -> Vec<&'static str> {
     vec![
         "id -u -- pi",
-        "systemctl show --all --property=LoadState,UnitFileState,ActiveState klipper",
+        "systemctl show --all --property=LoadState,UnitFileState,ActiveState,FragmentPath klipper",
         "id -u -- pi",
-        "systemctl show --all --property=LoadState,UnitFileState,ActiveState klipper",
+        "systemctl show --all --property=LoadState,UnitFileState,ActiveState,FragmentPath klipper",
         "sudo apt-get -o DPkg::Lock::Timeout=60 update -qq",
         "sudo apt-get -o DPkg::Lock::Timeout=60 install -y virtualenv python3-dev libffi-dev build-essential libncurses-dev libusb-dev avrdude gcc-avr binutils-avr avr-libc stm32flash libnewlib-arm-none-eabi gcc-arm-none-eabi binutils-arm-none-eabi libusb-1.0-0-dev",
         "git -c http.lowSpeedLimit=1000 -c http.lowSpeedTime=60 clone -- https://github.com/Klipper3d/klipper.git @/home/.katana-clone-*/klipper",
         "virtualenv -p python3 -- @/home/klippy-env",
         "@/home/klippy-env/bin/python -m pip install --disable-pip-version-check --no-input --timeout 60 -r @/home/klipper/scripts/klippy-requirements.txt",
-        "systemctl show --all --property=LoadState,UnitFileState,ActiveState klipper",
-        "systemctl show --all --property=LoadState,UnitFileState,ActiveState klipper",
+        "systemctl show --all --property=LoadState,UnitFileState,ActiveState,FragmentPath klipper",
+        "systemctl show --all --property=LoadState,UnitFileState,ActiveState,FragmentPath klipper",
         "sudo publish @/systemd/klipper.service",
         "sudo systemctl daemon-reload",
+        "systemctl show --all --property=LoadState,UnitFileState,ActiveState,FragmentPath klipper",
+        "sudo unit-links",
         "sudo systemctl enable klipper",
+        "sudo unit-links",
+        "systemctl show --all --property=LoadState,UnitFileState,ActiveState,FragmentPath klipper",
         "sudo systemctl restart klipper",
     ]
 }
@@ -461,7 +501,7 @@ fn plan_reads_account_and_service_state_and_writes_nothing() {
             [
                 "id -u -- pi".to_owned(),
                 format!(
-                    "systemctl show --all --property=LoadState,UnitFileState,ActiveState {}",
+                    "systemctl show --all --property=LoadState,UnitFileState,ActiveState,FragmentPath {}",
                     c.name()
                 )
             ]
@@ -736,7 +776,7 @@ fn enable_failure_rolls_back_a_new_unit() {
     assert_eq!(
         tail,
         [
-            "sudo systemctl disable klipper",
+            "sudo unit-links",
             "sudo rm -f -- @/systemd/klipper.service",
             "sudo systemctl daemon-reload"
         ]
@@ -802,17 +842,21 @@ fn existing_printer_cfg_and_dangling_symlink_are_never_written() {
 
 fn moonraker_tail() -> Vec<&'static str> {
     vec![
-        "systemctl show --all --property=LoadState,UnitFileState,ActiveState moonraker",
+        "systemctl show --all --property=LoadState,UnitFileState,ActiveState,FragmentPath moonraker",
         "sudo mkdir -- @/polkit",
         "sudo mkdir -- @/polkit/rules.d",
         "sudo mkdir -- @/polkit/localauthority",
         "sudo mkdir -- @/polkit/localauthority/50-local.d",
-        "systemctl show --all --property=LoadState,UnitFileState,ActiveState moonraker",
+        "systemctl show --all --property=LoadState,UnitFileState,ActiveState,FragmentPath moonraker",
         "sudo publish @/systemd/moonraker.service",
         "sudo publish @/polkit/rules.d/moonraker.rules",
         "sudo publish @/polkit/localauthority/50-local.d/moonraker.pkla",
         "sudo systemctl daemon-reload",
+        "systemctl show --all --property=LoadState,UnitFileState,ActiveState,FragmentPath moonraker",
+        "sudo unit-links",
         "sudo systemctl enable moonraker",
+        "sudo unit-links",
+        "systemctl show --all --property=LoadState,UnitFileState,ActiveState,FragmentPath moonraker",
         "sudo systemctl restart moonraker",
         "systemctl is-active --quiet moonraker",
         "systemctl is-active --quiet moonraker",
@@ -930,7 +974,7 @@ fn moonraker_health_failure_reports_journal_and_rolls_back() {
             .iter()
             .filter(|c| *c == "systemctl is-active --quiet moonraker")
             .count(),
-        15
+        14
     );
     assert!(!env.p("systemd/moonraker.service").exists());
     assert!(!env.p("polkit/rules.d/moonraker.rules").exists());
@@ -945,7 +989,7 @@ fn moonraker_health_failure_reports_journal_and_rolls_back() {
         tail,
         [
             "sudo systemctl stop moonraker",
-            "sudo systemctl disable moonraker",
+            "sudo remove-unit-link",
             "sudo rm -f -- @/polkit/localauthority/50-local.d/moonraker.pkla",
             "sudo rm -f -- @/polkit/rules.d/moonraker.rules",
             "sudo rm -f -- @/systemd/moonraker.service",
@@ -1286,19 +1330,16 @@ fn an_auto_restarting_service_counts_as_previously_running() {
 }
 
 #[test]
-fn enable_failure_after_runtime_enablement_still_disables() {
-    for (prior, disables) in [("bad", true), ("enabled-runtime", true), ("static", false)] {
+fn enable_failure_does_not_disable_preexisting_links() {
+    for prior in ["bad", "enabled-runtime", "static"] {
         let env = Env::new();
         *env.fake.enabled.borrow_mut() = prior.into();
         env.fake.fail("sudo systemctl enable");
         err(env.apply(Component::Klipper, false));
-        assert_eq!(
-            env.fake
-                .calls()
-                .contains(&"sudo systemctl disable klipper".to_owned()),
-            disables,
-            "{prior}"
-        );
+        assert!(!env
+            .fake
+            .calls()
+            .contains(&"sudo systemctl disable klipper".to_owned()));
     }
 }
 
@@ -1344,10 +1385,16 @@ fn unreadable_polkit_rules_directory_is_inspected_through_sudo() {
 fn runtime_enablement_is_restored_after_failed_activation() {
     let env = Env::new();
     fs::write(env.p("systemd/moonraker.service"), "previous").unwrap();
+    let runtime = env.p("run/systemd/system/multi-user.target.wants/moonraker.service");
+    fs::create_dir_all(runtime.parent().unwrap()).unwrap();
+    symlink(env.p("systemd/moonraker.service"), &runtime).unwrap();
     *env.fake.enabled.borrow_mut() = "enabled-runtime".into();
     env.fake.starts.set(false);
     err(env.apply(Component::Moonraker, true));
-    assert_eq!(env.fake.enabled.borrow().as_str(), "enabled-runtime");
+    assert!(runtime.is_symlink() && runtime.is_file());
+    assert!(!env
+        .p("systemd/multi-user.target.wants/moonraker.service")
+        .is_symlink());
 }
 
 #[test]

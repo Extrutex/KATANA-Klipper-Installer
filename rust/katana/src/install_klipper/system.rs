@@ -5,10 +5,38 @@ use std::cell::RefCell;
 use std::ffi::OsString;
 use std::fs::File;
 use std::io::{Read, Write};
-use std::os::unix::process::CommandExt;
+use std::os::unix::process::{CommandExt, ExitStatusExt};
 use std::path::Path;
 use std::process::{Child, Command, ExitStatus, Stdio};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
+
+// The CLI runs a single installer. The handler only records the request so
+// the normal command loop can reap the child and unwind the transaction.
+static CANCELLED: AtomicBool = AtomicBool::new(false);
+
+extern "C" fn cancel(_: libc::c_int) {
+    CANCELLED.store(true, Ordering::Relaxed);
+}
+
+pub fn handle_cancellation() -> Result<()> {
+    for signal in [libc::SIGINT, libc::SIGTERM, libc::SIGHUP] {
+        // SAFETY: cancel is a process-lifetime C signal handler and only sets an atomic.
+        if unsafe { libc::signal(signal, cancel as extern "C" fn(_) as libc::sighandler_t) }
+            == libc::SIG_ERR
+        {
+            return Err(std::io::Error::last_os_error().into());
+        }
+    }
+    Ok(())
+}
+
+fn check_cancelled() -> Result<()> {
+    if CANCELLED.swap(false, Ordering::Relaxed) {
+        return fail("installation cancelled");
+    }
+    Ok(())
+}
 
 pub struct Cmd {
     pub program: OsString,
@@ -16,6 +44,7 @@ pub struct Cmd {
     /// Run through `sudo -- timeout`; noninteractive runs add `-n`.
     pub privileged: bool,
     pub timeout: Duration,
+    term_grace: Duration,
     pub input: Option<Vec<u8>>,
     pub env: Vec<(&'static str, &'static str)>,
 }
@@ -27,6 +56,7 @@ impl Cmd {
             args: Vec::new(),
             privileged: false,
             timeout,
+            term_grace: Duration::from_secs(10),
             input: None,
             env: Vec::new(),
         }
@@ -36,6 +66,11 @@ impl Cmd {
             privileged: true,
             ..Self::new(program, timeout)
         }
+    }
+    /// Read-only queries can be killed immediately when their budget expires.
+    pub fn hard_deadline(mut self) -> Self {
+        self.term_grace = Duration::ZERO;
+        self
     }
     pub fn arg(mut self, arg: impl Into<OsString>) -> Self {
         self.args.push(arg.into());
@@ -78,16 +113,28 @@ pub trait System {
     fn euid(&self) -> u32;
     /// Spawn errors and deadline expiry are `Err`; the exit status is in `Output`.
     fn exec(&self, cmd: &Cmd, capture: bool) -> Result<Output>;
+    fn now(&self) -> Instant {
+        Instant::now()
+    }
     fn pause(&self, duration: Duration);
     /// Progress line for the operator; never part of the JSON report.
     fn progress(&self, message: &str);
 }
 
+#[derive(Debug)]
+pub struct CommandFailed(String);
+impl std::fmt::Display for CommandFailed {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+impl std::error::Error for CommandFailed {}
+
 /// Run a command and turn a non-zero exit into an error.
 pub fn run(system: &dyn System, cmd: Cmd) -> Result<()> {
     let out = system.exec(&cmd, false)?;
     if !out.status.success() {
-        return fail(format!("{} failed ({})", cmd.label(), out.status));
+        return Err(CommandFailed(format!("{} failed ({})", cmd.label(), out.status)).into());
     }
     Ok(())
 }
@@ -109,7 +156,7 @@ impl Host {
 
 // sudo relays TERM to its privileged command. Unprivileged jobs have a
 // dedicated process group, so compilers and other helpers receive it too.
-fn stop(child: &mut Child, group: bool) {
+fn stop(child: &mut Child, group: bool, term_grace: Duration) {
     use rustix::process::{kill_process, kill_process_group, Pid, Signal};
     if let Some(pid) = i32::try_from(child.id()).ok().and_then(Pid::from_raw) {
         let signal = if group {
@@ -118,7 +165,7 @@ fn stop(child: &mut Child, group: bool) {
             kill_process
         };
         let _ = signal(pid, Signal::TERM);
-        let grace = Instant::now() + Duration::from_secs(10);
+        let grace = Instant::now() + term_grace;
         while Instant::now() < grace {
             if matches!(child.try_wait(), Ok(Some(_))) {
                 // The leader exiting does not imply its children exited.
@@ -145,6 +192,9 @@ impl System for Host {
     }
 
     fn exec(&self, cmd: &Cmd, capture: bool) -> Result<Output> {
+        check_cancelled()?;
+        let grace = if cmd.privileged { 30 } else { 0 };
+        let deadline = Instant::now() + cmd.timeout + Duration::from_secs(grace);
         let mut command = if cmd.privileged {
             let mut c = Command::new("sudo");
             if self.noninteractive {
@@ -190,23 +240,27 @@ impl System for Host {
             // A failed write shows up as the command's own failure status.
             let _ = stdin.write_all(data);
         }
-        let grace = if cmd.privileged { 30 } else { 0 };
-        let deadline = Instant::now() + cmd.timeout + Duration::from_secs(grace);
         let status = loop {
+            if let Err(e) = check_cancelled() {
+                stop(&mut child, !cmd.privileged, cmd.term_grace);
+                return Err(e);
+            }
             if let Some(status) = child.try_wait()? {
                 if reader.as_ref().is_none_or(|r| r.is_finished()) {
                     break status;
                 }
             }
             if Instant::now() >= deadline {
-                stop(&mut child, !cmd.privileged);
+                stop(&mut child, !cmd.privileged, cmd.term_grace);
                 return fail(format!(
                     "{} timed out after {} s",
                     cmd.label(),
                     cmd.timeout.as_secs()
                 ));
             }
-            std::thread::sleep(Duration::from_millis(100));
+            std::thread::sleep(
+                Duration::from_millis(100).min(deadline.saturating_duration_since(Instant::now())),
+            );
         };
         // timeout(1) reports an expired deadline as 124 (137 after KILL).
         if cmd.privileged && matches!(status.code(), Some(124 | 137)) {
@@ -215,6 +269,9 @@ impl System for Host {
                 cmd.label(),
                 cmd.timeout.as_secs()
             ));
+        }
+        if let Some(signal) = status.signal() {
+            return fail(format!("{} was killed by signal {signal}", cmd.label()));
         }
         let stdout = reader
             .map(|r| r.join().unwrap_or_default())

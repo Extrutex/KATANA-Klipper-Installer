@@ -13,6 +13,7 @@ from pathlib import Path
 import shutil
 import shlex
 import subprocess
+import time
 
 import pytest
 
@@ -49,8 +50,18 @@ def host(tmp_path):
            '[ "$1 $2 $3" = "timeout -k 10" ] || exit 97\nshift 4\nexec "$@"\n')
     script(tools / "apt-get", RECORD + 'exit "${APT_RC:-0}"\n')
     script(tools / "journalctl", RECORD + 'echo "moonraker[42]: fixture failure"\n')
+    (root / "etc/systemd").mkdir(parents=True)
+    (root / "etc/systemd/system").symlink_to(root / "systemd")
+    script(tools / "systemd-path", '[ "$1" = system-configuration ] && echo "$HOME/../etc"\n')
     script(tools / "systemctl", RECORD + """case "$1 $2" in
-  show*) printf 'LoadState=not-found\\nActiveState=inactive\\nUnitFileState=\\n'; exit 4 ;;
+  show*) for service do :; done
+         unit="${HOME%/*}/systemd/$service.service"
+         if [ -f "$unit" ] || { [ ! -x "${unit%/*}" ] && [ -f "$HOME/reloaded" ]; }; then
+             printf 'LoadState=loaded\\nActiveState=inactive\\nUnitFileState=disabled\\nFragmentPath=%s\\n' "$unit"
+             exit 0
+         fi
+         printf 'LoadState=not-found\\nActiveState=inactive\\nUnitFileState=\\n'; exit 4 ;;
+  daemon-reload*) touch "$HOME/reloaded" ;;
   "is-active --quiet") exit "${ACTIVE_RC:-0}" ;;
   is-active*) echo inactive; exit 3 ;;
   is-enabled*) echo not-found; exit 1 ;;
@@ -116,7 +127,7 @@ def test_plan_only_reads_service_state(binary, host, component):
                     "plan_" + component)
     assert detail.startswith("Plan: clone ") and f"{component}.service" in detail
     assert tree(root) == sorted(before + [Path("calls")])
-    assert calls(root) == [f"systemctl show --all --property=LoadState,UnitFileState,ActiveState {component}"]
+    assert calls(root) == [f"systemctl show --all --property=LoadState,UnitFileState,ActiveState,FragmentPath {component}"]
 
 
 @pytest.mark.parametrize("argv", [[], ["--home", "relative"], ["--port", "7125"], ["--network"],
@@ -559,6 +570,7 @@ def test_unknown_service_state_precedes_config_swap_and_provisioning(binary, hos
     enabled = "unfamiliar" if failure == "enablement" else "enabled"
     active = "unfamiliar" if failure == "activity" else "active"
     reply = f"echo LoadState=loaded; echo UnitFileState={enabled}; echo ActiveState={active}\n"
+    reply += 'echo "FragmentPath=${HOME%/*}/systemd/moonraker.service"\n'
     state_stub(root, "exit 1\n" if failure == "bus" else reply + ("exit 1\n" if failure == "failed-query" else "exit 0\n"))
     result(invoke(binary, env, "moonraker", *args(root, "moonraker", "--yes")), 1, "install_moonraker")
     assert conf.read_text() == "broken original\n" and list(conf.parent.iterdir()) == [conf]
@@ -572,7 +584,7 @@ def test_failed_restart_of_active_moonraker_is_fatal(binary, host):
     unit.write_text("previous unit\n")
     env["KATANA_ALLOW_DESTRUCTIVE"] = "overwrite"
     state_stub(root, """case "$1" in
-  show) printf 'LoadState=loaded\\nActiveState=active\\nUnitFileState=enabled\\n' ;;
+  show) printf 'LoadState=loaded\\nActiveState=active\\nUnitFileState=enabled\\n'; echo "FragmentPath=${HOME%/*}/systemd/moonraker.service" ;;
   is-enabled) echo enabled ;;
   is-active) echo active ;;
   restart) exit 1 ;;
@@ -581,3 +593,163 @@ esac
     detail = result(invoke(binary, env, "moonraker", *args(root, "moonraker", "--yes")), 1, "install_moonraker")
     assert "restart" in detail and unit.read_text() == "previous unit\n"
     assert "systemctl is-active --quiet moonraker" not in calls(root)
+
+
+def ctl_hook(root, body):
+    ctl = root / "bin/systemctl"
+    ctl.write_text(ctl.read_text().replace('case "$1 $2"', body + '\ncase "$1 $2"'))
+
+
+@pytest.mark.parametrize("sig", [signal.SIGINT, signal.SIGTERM])
+def test_cancel_reaps_provisioning_group(binary, host, sig):
+    root, env = host
+    # The descendant ignores TERM. Its delayed write must be impossible by
+    # the time another install can acquire the home lock.
+    script(root / "bin/virtualenv", RECORD + """
+(trap '' TERM; echo ready > "$HOME/ready"; sleep 2; touch "$HOME/survived") &
+wait
+""")
+    with subprocess.Popen([binary, "install-klipper", "--json", *args(root, "klipper", "--yes")],
+                          env=env, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
+                          stderr=subprocess.PIPE, text=True) as proc:
+        deadline = time.monotonic() + 10
+        while not (root / "home/ready").exists():
+            assert time.monotonic() < deadline and proc.poll() is None
+            time.sleep(.02)
+        proc.send_signal(sig)
+        stdout, stderr = proc.communicate(timeout=15)
+    time.sleep(2.1)
+    assert not (root / "home/survived").exists()
+    assert proc.returncode == 1 and "cancelled" in stdout, (stdout, stderr)
+    assert not (root / "home/klippy-env").exists()
+
+
+def test_env_reservation_preserves_competing_directory(binary, host):
+    root, env = host
+    script(root / "bin/apt-get", 'mkdir -p "$HOME/klippy-env"; echo operator > "$HOME/klippy-env/keep"')
+    env["PIP_RC"] = "1"
+    result(invoke(binary, env, "klipper", *args(root, "klipper", "--yes")), 1, "install_klipper")
+    assert (root / "home/klippy-env/keep").read_text() == "operator\n"
+    assert not any(c.startswith("virtualenv ") for c in calls(root))
+
+
+def test_config_repaired_during_provisioning(binary, host):
+    root, env = host
+    conf = root / "home/printer_data/config/moonraker.conf"
+    conf.parent.mkdir(parents=True)
+    conf.write_text("invalid original\n")
+    fixed = "[server]\nport = 8132\n[authorization]\ntrusted_clients = 127.0.0.1\n"
+    script(root / "bin/apt-get", f"printf %s {shlex.quote(fixed)} > {shlex.quote(str(conf))}")
+    proc = invoke(binary, env, "moonraker", *args(root, "moonraker", "--yes"))
+    assert conf.read_text() == fixed and list(conf.parent.iterdir()) == [conf]
+    assert proc.returncode == 1 and "changed during installation" in proc.stdout
+
+
+@pytest.mark.parametrize("phase", ["preflight", "reload", "enable"])
+def test_foreign_fragment_blocks_activation(binary, host, phase):
+    root, env = host
+    unit = root / "systemd/klipper.service"
+    unit.write_text("previous unit\n")
+    env["KATANA_ALLOW_DESTRUCTIVE"] = "overwrite"
+    when = {"preflight": "true", "reload": '[ -f "$HOME/reloaded" ]',
+            "enable": '[ -f "$HOME/enabled" ]'}[phase]
+    ctl_hook(root, f'''[ "$1" != enable ] || touch "$HOME/enabled"
+if [ "$1" = show ] && {when}; then
+    printf '%s\\n' LoadState=loaded UnitFileState=static ActiveState=inactive FragmentPath=/vendor/klipper.service
+    exit 0
+fi''')
+    result(invoke(binary, env, "klipper", *args(root, "klipper", "--yes")), 1, "install_klipper")
+    assert unit.read_text() == "previous unit\n"
+    recorded = calls(root)
+    assert not any(c in recorded for c in ("systemctl restart klipper", "systemctl stop klipper"))
+    assert ("systemctl enable klipper" in recorded) == (phase == "enable")
+    if phase == "preflight":
+        assert not any("apt-get" in c for c in recorded)
+
+
+@pytest.mark.parametrize("action", ["update", "install"])
+def test_signal_killed_package_is_fatal(binary, host, action):
+    root, env = host
+    script(root / "bin/apt-get", RECORD + f'[ "$3" != "{action}" ] || kill -KILL $$\n')
+    proc = invoke(binary, env, "moonraker", *args(root, "moonraker", "--yes"))
+    result(proc, 1, "install_moonraker")
+    assert "signal" in proc.stdout and not (root / "home/moonraker").exists()
+
+
+@pytest.mark.parametrize("prior", ["static", "enabled"])
+def test_enable_rollback_preserves_only_prior_links(binary, host, prior):
+    root, env = host
+    unit = root / "systemd/moonraker.service"
+    unit.write_text("[Install]\n" + ("WantedBy=old.target\n" if prior == "enabled" else ""))
+    before = unit.parent / "old.target.wants" / unit.name
+    if prior == "enabled":
+        before.parent.mkdir()
+        before.symlink_to("../moonraker.service")
+    env["KATANA_ALLOW_DESTRUCTIVE"] = "overwrite"
+    link = unit.parent / "multi-user.target.wants" / unit.name
+    ctl_hook(root, f'''case "$1" in
+      show) printf '%s\\n' LoadState=loaded ActiveState=inactive UnitFileState={prior} "FragmentPath={unit}"; exit 0 ;;
+      enable) mkdir -p "{link.parent}"; ln -s "{unit}" "{link}"; exit 1 ;;
+    esac''')
+    detail = result(invoke(binary, env, "moonraker", *args(root, "moonraker", "--yes")), 1, "install_moonraker")
+    assert "could not enable" in detail and "rollback incomplete" not in detail
+    assert not link.is_symlink()
+    assert before.is_symlink() == (prior == "enabled")
+
+
+@pytest.mark.parametrize("component", ["klipper", "moonraker"])
+def test_new_config_short_write_never_publishes(binary, host, component):
+    root, env = host
+    argv = args(root, component, "--yes")
+    argv[argv.index("--log-file") + 1] = os.devnull
+    env["CALLS"] = os.devnull
+
+    def limit_file_size():
+        signal.signal(signal.SIGXFSZ, signal.SIG_IGN)
+        resource.setrlimit(resource.RLIMIT_FSIZE, (256, 256))
+
+    proc = subprocess.run([binary, "install-" + component, "--json", *argv], env=env,
+                          stdin=subprocess.DEVNULL, capture_output=True, text=True,
+                          preexec_fn=limit_file_size, timeout=30)
+    assert "File too large" in result(proc, 1, "install_" + component)
+    assert list((root / "home/printer_data/config").iterdir()) == []
+
+
+@pytest.mark.parametrize("edited", [False, True])
+def test_new_config_rollback_respects_edits(binary, host, edited):
+    root, env = host
+    conf = root / "home/printer_data/config/moonraker.conf"
+    edit = f'echo operator > "{conf}"; ' if edited else ""
+    ctl_hook(root, f'if [ "$1" = enable ]; then {edit}exit 1; fi')
+    detail = result(invoke(binary, env, "moonraker", *args(root, "moonraker", "--yes")), 1, "install_moonraker")
+    if edited:
+        assert conf.read_text() == "operator\n" and "rollback incomplete" in detail
+    else:
+        assert not conf.exists() and "restored" in detail
+
+
+@pytest.mark.parametrize("directory", ["", "config", "logs", "comms", "gcodes", "systemd"])
+def test_log_at_required_directory_refused_before_provisioning(binary, host, directory):
+    root, env = host
+    data = root / "home/printer_data"
+    path = data / directory
+    if directory:
+        data.mkdir()
+    argv = args(root, "moonraker")
+    argv[argv.index("--log-file") + 1] = str(path)
+    for mode in ("--dry-run", "--yes"):
+        proc = invoke(binary, env, "moonraker", *argv, mode)
+        assert proc.returncode == 1 and "log-file" in proc.stdout
+    assert not path.exists() and calls(root) == []
+
+
+def test_slow_active_queries_cannot_pass_after_deadline(binary, host):
+    root, env = host
+    ctl_hook(root, 'if [ "$1" = is-active ]; then [ -f "$HOME/first-poll" ] || touch "$HOME/first-poll"; trap "" TERM; sleep 5; exit 0; fi')
+    script(root / "bin/journalctl", RECORD + 'touch "$HOME/health-expired"')
+    proc = invoke(binary, env, "moonraker", *args(root, "moonraker", "--yes"), timeout=40)
+    detail = result(proc, 1, "install_moonraker")
+    assert "did not stay active" in detail and not (root / "systemd/moonraker.service").exists()
+    # The first poll starts after one second. Allow scheduling slack while
+    # distinguishing the deadline from waiting for the full third query.
+    assert (root / "home/health-expired").stat().st_mtime - (root / "home/first-poll").stat().st_mtime < 16.5

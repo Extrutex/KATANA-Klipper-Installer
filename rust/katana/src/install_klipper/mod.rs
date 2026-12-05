@@ -8,7 +8,7 @@ use crate::install_path::{kind, resolved_destination};
 use crate::report::{Check, Report};
 use rustix::fs::{renameat_with, RenameFlags, CWD};
 use sha2::{Digest, Sha256};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fs::{self, File, OpenOptions};
 use std::io::{ErrorKind, IsTerminal, Write};
 use std::os::unix::fs::{FileTypeExt, MetadataExt, OpenOptionsExt, PermissionsExt};
@@ -373,7 +373,7 @@ struct SystemFile {
 enum Conf {
     Keep,
     Create,
-    Regenerate(String),
+    Regenerate { findings: String, original: Vec<u8> },
 }
 
 struct Plan {
@@ -581,7 +581,7 @@ fn inspect(o: &Options, sys: &dyn System, overwrite: bool) -> Result<Plan> {
             if !fs::metadata(&config).is_ok_and(|m| m.is_file()) {
                 return fail(format!("{} is not a regular file", config.display()));
             }
-            fs::read(&config).map_err(|e| {
+            let original = fs::read(&config).map_err(|e| {
                 format!(
                     "cannot read {}: {e}; leaving it unchanged",
                     config.display()
@@ -594,7 +594,10 @@ fn inspect(o: &Options, sys: &dyn System, overwrite: bool) -> Result<Plan> {
             if report.ready() {
                 Conf::Keep
             } else {
-                Conf::Regenerate(report.fatal_checks().join(", "))
+                Conf::Regenerate {
+                    findings: report.fatal_checks().join(", "),
+                    original,
+                }
             }
         }
     };
@@ -645,7 +648,7 @@ fn inspect(o: &Options, sys: &dyn System, overwrite: bool) -> Result<Plan> {
             replaced.join(", ")
         ));
     }
-    service_state(sys, &o.service, creating_unit)?;
+    service_state(sys, o, unit_check(creating_unit))?;
     polkit_dirs.sort_by_key(|dir| dir.components().count());
     Ok(Plan {
         clone,
@@ -680,6 +683,16 @@ fn check_log_destination(o: &Options) -> Result<PathBuf> {
     {
         if log.starts_with(resolved_destination(&dir)?) {
             return fail("--log-file is inside a managed directory");
+        }
+    }
+    for dir in std::iter::once(o.data_dir.clone()).chain(
+        o.component
+            .data_subdirs()
+            .iter()
+            .map(|d| o.data_dir.join(d)),
+    ) {
+        if log == resolved_destination(&dir)? {
+            return fail("--log-file resolves to a required instance directory");
         }
     }
     let dir = resolved_destination(&o.data_dir.join("config"))?;
@@ -743,7 +756,7 @@ fn describe(o: &Options, plan: &Plan) -> String {
     parts.push(match &plan.conf {
         Conf::Keep => format!("keep {}", config.display()),
         Conf::Create => format!("create {}", config.display()),
-        Conf::Regenerate(findings) => format!(
+        Conf::Regenerate { findings, .. } => format!(
             "regenerate {} (invalid: {findings}; kept as .broken.<time>)",
             config.display()
         ),
@@ -768,35 +781,56 @@ struct Transaction<'a> {
     // Replaced files retain their cp -p backups; created files have none.
     written: Vec<(PathBuf, Option<PathBuf>)>,
     prior: ServiceState,
-    enabled_by_us: bool,
+    added_links: Vec<PathBuf>,
+    links_unknown: bool,
     restarted: bool,
     /// Directories created exclusively by this transaction.
     created_dirs: Vec<PathBuf>,
-    /// Original Moonraker config to restore on rollback.
-    conf_restore: Option<ConfigSwap>,
+    config: Option<ConfigChange>,
 }
 
-struct ConfigSwap {
-    backup: PathBuf,
+struct ConfigChange {
     path: PathBuf,
-    published: bool,
+    backup: Option<PathBuf>,
+    // Keep the published inode open so a replacement cannot reuse its identity.
+    published: Option<File>,
+    content: Vec<u8>,
 }
 
-impl ConfigSwap {
+impl ConfigChange {
     fn restore(&self) -> Result<()> {
-        let flags = if self.published {
-            RenameFlags::empty()
-        } else {
-            RenameFlags::NOREPLACE
-        };
-        renameat_with(CWD, &self.backup, CWD, &self.path, flags).map_err(|e| {
-            format!(
-                "cannot restore {} from {}: {e}",
-                self.path.display(),
-                self.backup.display()
-            )
-            .into()
-        })
+        let mut flags = RenameFlags::NOREPLACE;
+        if let Some(file) = &self.published {
+            match self.path.symlink_metadata() {
+                Ok(live) => {
+                    let owned = file.metadata()?;
+                    if (live.dev(), live.ino()) != (owned.dev(), owned.ino())
+                        || fs::read(&self.path)? != self.content
+                    {
+                        return fail(format!(
+                            "{} changed during installation; preserved",
+                            self.path.display()
+                        ));
+                    }
+                    if self.backup.is_none() {
+                        return Ok(fs::remove_file(&self.path)?);
+                    }
+                    flags = RenameFlags::empty();
+                }
+                Err(e) if e.kind() == ErrorKind::NotFound => {}
+                Err(e) => return Err(e.into()),
+            }
+        }
+        if let Some(backup) = &self.backup {
+            renameat_with(CWD, backup, CWD, &self.path, flags).map_err(|e| {
+                format!(
+                    "cannot restore {} from {}: {e}",
+                    self.path.display(),
+                    backup.display()
+                )
+            })?;
+        }
+        Ok(())
     }
 }
 
@@ -808,6 +842,52 @@ trap 'rm -f -- "$tmp"' EXIT
 cat > "$tmp"
 chmod 0644 "$tmp"
 link "$tmp" "$1""#;
+
+// Persistent enable operates in the manager's configuration tree even when
+// the selected fragment lives elsewhere. Compare links to the live inode,
+// including relative links, aliases and links under different targets.
+const UNIT_LINKS: &str = r#"set -eu
+etc=$(systemd-path system-configuration)
+find -H "$etc/systemd/system" -type l -exec sh -c '
+    unit=$1; shift
+    for link do
+        if [ "$link" -ef "$unit" ]; then printf "%s\0" "$link"; fi
+    done
+' sh "$1" {} +
+printf END"#;
+
+fn unit_links(sys: &dyn System, unit: &Path) -> Result<BTreeSet<PathBuf>> {
+    let out = sys.exec(
+        &Cmd::sudo("sh", FILE_OP)
+            .args(["-c", UNIT_LINKS, "sh"])
+            .arg(unit),
+        true,
+    )?;
+    // The sentinel also detects truncation by the bounded command reader.
+    let mut fields = out.stdout.split('\0');
+    if !out.status.success() || fields.next_back() != Some("END") {
+        return fail(format!(
+            "cannot inspect enablement links for {}",
+            unit.display()
+        ));
+    }
+    fields
+        .map(|s| {
+            let path = PathBuf::from(s);
+            if path.is_absolute() && !s.contains(char::REPLACEMENT_CHARACTER) {
+                Ok(path)
+            } else {
+                fail("unexpected systemd enablement link path")
+            }
+        })
+        .collect()
+}
+
+const REMOVE_UNIT_LINK: &str = r#"if [ -L "$1" ] && [ "$1" -ef "$2" ]; then
+    rm -- "$1"
+elif [ -e "$1" ] || [ -L "$1" ]; then
+    exit 1
+fi"#;
 
 fn copy_preserved(sys: &dyn System, from: &Path, to: &Path) -> Result<()> {
     run(
@@ -830,10 +910,31 @@ impl Transaction<'_> {
         )
     }
 
+    fn enable(&mut self) -> Result<()> {
+        let unit = self.o.unit_path();
+        let before = unit_links(self.sys, &unit)?;
+        let result = self.systemctl("enable");
+        // Even a failed enable can have created some of its links.
+        match unit_links(self.sys, &unit) {
+            Ok(after) => self.added_links.extend(after.difference(&before).cloned()),
+            Err(e) => {
+                self.links_unknown = true;
+                return fail(format!(
+                    "{}cannot record enablement links: {e}",
+                    result
+                        .err()
+                        .map(|cause| format!("{cause}; "))
+                        .unwrap_or_default()
+                ));
+            }
+        }
+        result
+    }
+
     fn write(&mut self, file: &SystemFile) -> Result<()> {
         let path = &file.path;
         if file.action == Action::Create && *path == self.o.unit_path() {
-            service_state(self.sys, &self.o.service, true)?;
+            service_state(self.sys, self.o, UnitCheck::Creating)?;
         }
         if existing_digest(self.sys, path)? != file.prior {
             return fail(format!("{} changed during installation", path.display()));
@@ -869,55 +970,66 @@ impl Transaction<'_> {
     fn configure(&mut self, conf: &Conf, now: u64, warnings: &mut Vec<String>) -> Result<String> {
         let o = self.o;
         let config = o.config_path();
-        match (conf, o.component) {
-            (Conf::Keep, _) => Ok(format!("kept {}", config.display())),
-            (Conf::Create, Component::Klipper) => {
-                let action = if create_new(&config, PRINTER_CFG)? {
-                    "created"
-                } else {
-                    "kept"
-                };
-                Ok(format!("{action} {}", config.display()))
-            }
-            (Conf::Create, Component::Moonraker) => {
-                if !create_new(&config, &o.moonraker_conf())? {
-                    return fail(format!("{} appeared during installation", config.display()));
-                }
-                Ok(format!("created {}", config.display()))
-            }
-            (Conf::Regenerate(findings), _) => {
-                // Finish writing before moving the original. After that rename,
-                // every exit passes through rollback with the backup path known.
-                let mut staged = tempfile::Builder::new()
-                    .permissions(fs::Permissions::from_mode(0o644))
-                    .tempfile_in(config.parent().ok_or("missing config parent")?)?;
-                staged.write_all(o.moonraker_conf().as_bytes())?;
-                let broken = config.with_extension(format!("conf.broken.{now}"));
-                renameat_with(CWD, &config, CWD, &broken, RenameFlags::NOREPLACE)
-                    .map_err(|e| format!("cannot preserve the broken Moonraker config: {e}"))?;
-                let swap = self.conf_restore.insert(ConfigSwap {
-                    backup: broken,
-                    path: config,
-                    published: false,
-                });
-                staged.persist_noclobber(&swap.path)?;
-                swap.published = true;
-                warnings.push(format!(
-                    "existing moonraker.conf was invalid ({findings}); kept as {}",
-                    swap.backup.display()
-                ));
-                Ok(format!("regenerated {}", swap.path.display()))
-            }
+        if matches!(conf, Conf::Keep) {
+            return Ok(format!("kept {}", config.display()));
         }
+        let content = match o.component {
+            Component::Klipper => PRINTER_CFG.to_owned(),
+            Component::Moonraker => o.moonraker_conf(),
+        }
+        .into_bytes();
+        let mut staged = tempfile::Builder::new()
+            .permissions(fs::Permissions::from_mode(0o644))
+            .tempfile_in(config.parent().ok_or("missing config parent")?)?;
+        staged.write_all(&content)?;
+        let backup = if let Conf::Regenerate { findings, original } = conf {
+            let broken = config.with_extension(format!("conf.broken.{now}"));
+            if fs::read(&config)? != *original {
+                return fail(format!("{} changed during installation", config.display()));
+            }
+            renameat_with(CWD, &config, CWD, &broken, RenameFlags::NOREPLACE)
+                .map_err(|e| format!("cannot preserve the broken Moonraker config: {e}"))?;
+            warnings.push(format!(
+                "existing moonraker.conf was invalid ({findings}); kept as {}",
+                broken.display()
+            ));
+            Some(broken)
+        } else {
+            None
+        };
+        let change = self.config.insert(ConfigChange {
+            path: config,
+            backup,
+            published: None,
+            content,
+        });
+        match staged.persist_noclobber(&change.path) {
+            Ok(file) => change.published = Some(file),
+            Err(e)
+                if e.error.kind() == ErrorKind::AlreadyExists && matches!(conf, Conf::Create) =>
+            {
+                if o.component == Component::Klipper {
+                    return Ok(format!("kept {}", change.path.display()));
+                }
+                return fail(format!(
+                    "{} appeared during installation",
+                    change.path.display()
+                ));
+            }
+            Err(e) => return Err(e.into()),
+        }
+        let action = if change.backup.is_some() {
+            "regenerated"
+        } else {
+            "created"
+        };
+        Ok(format!("{action} {}", change.path.display()))
     }
 
     // Undo in reverse: leave the service as it was, then restore files.
     fn rollback(self, cause: Box<dyn std::error::Error>) -> Box<dyn std::error::Error> {
         let unit = self.o.unit_path();
-        let unit_new = self
-            .written
-            .iter()
-            .any(|(p, prior)| *p == unit && prior.is_none());
+
         let unit_changed = self.written.iter().any(|(p, _)| *p == unit);
         let mut errors = Vec::new();
         let mut note = |r: Result<()>| {
@@ -925,11 +1037,20 @@ impl Transaction<'_> {
                 errors.push(e.to_string());
             }
         };
-        if (self.restarted || unit_new) && !self.prior.active {
+        if self.restarted && !self.prior.active {
             note(self.systemctl("stop"));
         }
-        if self.enabled_by_us {
-            note(self.systemctl("disable"));
+        for link in &self.added_links {
+            note(run(
+                self.sys,
+                Cmd::sudo("sh", FILE_OP)
+                    .args(["-c", REMOVE_UNIT_LINK, "sh"])
+                    .arg(link)
+                    .arg(&unit),
+            ));
+        }
+        if self.links_unknown {
+            note(fail("could not determine which enablement links to remove"));
         }
         for (path, prior) in self.written.iter().rev() {
             note(match prior {
@@ -946,23 +1067,20 @@ impl Transaction<'_> {
                 Cmd::sudo("rmdir", FILE_OP).arg("--").arg(dir),
             ));
         }
-        if let Some(swap) = &self.conf_restore {
+        if let Some(swap) = &self.config {
             note(swap.restore());
         }
-        if !self.written.is_empty() {
+        if !self.written.is_empty() || !self.added_links.is_empty() {
             note(run(
                 self.sys,
                 Cmd::sudo("systemctl", SYSTEMCTL).arg("daemon-reload"),
             ));
         }
-        if self.enabled_by_us && self.prior.enablement == Enablement::Runtime {
-            note(run(
-                self.sys,
-                Cmd::sudo("systemctl", SYSTEMCTL).args(["--runtime", "enable", &self.o.service]),
-            ));
-        }
         if self.prior.active && (unit_changed || self.restarted) {
-            note(self.systemctl("restart"));
+            note(
+                service_state(self.sys, self.o, UnitCheck::Loaded)
+                    .and_then(|_| self.systemctl("restart")),
+            );
         }
         if errors.is_empty() {
             format!("{cause}; previous service state, units, rules and config restored").into()
@@ -997,25 +1115,34 @@ fn put(sys: &dyn System, path: &Path, content: &[u8]) -> Result<()> {
     )
 }
 
-#[derive(Clone, Copy, PartialEq, Eq)]
-enum Enablement {
-    Disabled,
-    Runtime,
-    PersistentOrImplicit,
-}
 struct ServiceState {
     active: bool,
-    enablement: Enablement,
 }
 
 // Unlike is-enabled, show supplies an explicit LoadState even for an absent
 // unit. An empty reply or an unrecognised state cannot authorise rollback.
-fn service_state(sys: &dyn System, service: &str, creating: bool) -> Result<ServiceState> {
+#[derive(PartialEq)]
+enum UnitCheck {
+    Creating,
+    Existing,
+    Loaded,
+}
+
+fn unit_check(creating: bool) -> UnitCheck {
+    if creating {
+        UnitCheck::Creating
+    } else {
+        UnitCheck::Existing
+    }
+}
+
+fn service_state(sys: &dyn System, o: &Options, check: UnitCheck) -> Result<ServiceState> {
+    let service = o.service.as_str();
     let out = sys.exec(
         &Cmd::new("systemctl", 30 * SECOND).args([
             "show",
             "--all",
-            "--property=LoadState,UnitFileState,ActiveState",
+            "--property=LoadState,UnitFileState,ActiveState,FragmentPath",
             service,
         ]),
         true,
@@ -1025,7 +1152,7 @@ fn service_state(sys: &dyn System, service: &str, creating: bool) -> Result<Serv
     if !out.status.success() && !(missing && out.status.code() == Some(4)) {
         return fail(format!("cannot inspect service {service} ({})", out.status));
     }
-    if creating && value("LoadState=") == Some("loaded") {
+    if check == UnitCheck::Creating && value("LoadState=") == Some("loaded") {
         return fail(format!(
             "refusing to shadow the existing systemd unit {service}"
         ));
@@ -1035,13 +1162,31 @@ fn service_state(sys: &dyn System, service: &str, creating: bool) -> Result<Serv
             "unknown or unusable load state for service {service}"
         ));
     }
-    let enablement = match value("UnitFileState=") {
-        Some("" | "not-found") if missing => Enablement::Disabled,
-        Some("disabled" | "bad") => Enablement::Disabled,
-        Some("enabled-runtime") => Enablement::Runtime,
-        Some("enabled" | "static" | "indirect" | "generated") => Enablement::PersistentOrImplicit,
+    if missing && check == UnitCheck::Loaded {
+        return fail(format!("systemd did not load the installed unit {service}"));
+    }
+    if !missing {
+        let expected = o.unit_path();
+        let fragment = Path::new(value("FragmentPath=").unwrap_or(""));
+        if !fragment.is_absolute()
+            || (fragment != expected
+                && resolved_destination(fragment)? != resolved_destination(&expected)?)
+        {
+            return fail(format!(
+                "systemd loaded {service} from {}, expected {}",
+                fragment.display(),
+                expected.display()
+            ));
+        }
+    }
+    match value("UnitFileState=") {
+        Some("" | "not-found") if missing => {}
+        Some(
+            "disabled" | "bad" | "enabled-runtime" | "enabled" | "static" | "indirect"
+            | "generated",
+        ) => {}
         _ => return fail(format!("unknown enablement for service {service}")),
-    };
+    }
     let active = match value("ActiveState=") {
         Some("active" | "activating" | "reloading") => true,
         Some("inactive" | "failed") => false,
@@ -1051,23 +1196,7 @@ fn service_state(sys: &dyn System, service: &str, creating: bool) -> Result<Serv
             ))
         }
     };
-    Ok(ServiceState { active, enablement })
-}
-
-fn create_new(path: &Path, content: &str) -> Result<bool> {
-    match OpenOptions::new()
-        .write(true)
-        .create_new(true)
-        .mode(0o644)
-        .open(path)
-    {
-        Ok(mut file) => {
-            file.write_all(content.as_bytes())?;
-            Ok(true)
-        }
-        Err(e) if e.kind() == ErrorKind::AlreadyExists => Ok(false),
-        Err(e) => Err(format!("cannot create {}: {e}", path.display()).into()),
-    }
+    Ok(ServiceState { active })
 }
 
 fn pip(env: &Path) -> Cmd {
@@ -1110,6 +1239,9 @@ fn install(o: &Options, sys: &dyn System, overwrite: bool, now: u64) -> Result<S
         Cmd::sudo("apt-get", Duration::from_secs(timeout)).args(["-o", APT_LOCK, action])
     };
     if let Err(e) = run(sys, apt("update", 600).arg("-qq")) {
+        if !e.is::<system::CommandFailed>() {
+            return Err(e);
+        }
         warnings.push(format!("package list update failed: {e}"));
     }
     if let Err(e) = run(sys, apt("install", 1800).arg("-y").args(c.packages())) {
@@ -1122,7 +1254,7 @@ fn install(o: &Options, sys: &dyn System, overwrite: bool, now: u64) -> Result<S
             // Package names differ between Debian releases; the pip step is
             // the real gate for missing headers.
             // A timed-out apt may still be running and holding the dpkg lock.
-            Component::Moonraker if e.to_string().contains("timed out") => {
+            Component::Moonraker if !e.is::<system::CommandFailed>() => {
                 return fail(format!("Moonraker system packages: {e}"))
             }
             Component::Moonraker => warnings.push(format!(
@@ -1173,6 +1305,12 @@ fn install(o: &Options, sys: &dyn System, overwrite: bool, now: u64) -> Result<S
 
     let env = o.env();
     let requirements = repo.join(c.checkout_files()[1]);
+    let owned_env = if plan.create_env {
+        fs::create_dir(&env).map_err(|e| format!("cannot reserve {}: {e}", env.display()))?;
+        Some(File::open(&env)?)
+    } else {
+        None
+    };
     let python_env = (|| -> Result<()> {
         if plan.create_env {
             sys.progress("creating virtualenv");
@@ -1208,7 +1346,16 @@ fn install(o: &Options, sys: &dyn System, overwrite: bool, now: u64) -> Result<S
     if let Err(cause) = python_env {
         // A virtualenv created by this run is removed rather than left half
         // provisioned; an existing one is left as it was found.
-        if plan.create_env && fs::symlink_metadata(&env).is_ok() {
+        if let Some(dir) = owned_env {
+            let owned = dir.metadata()?;
+            if !fs::symlink_metadata(&env)
+                .is_ok_and(|m| (m.dev(), m.ino()) == (owned.dev(), owned.ino()))
+            {
+                return fail(format!(
+                    "{cause}; {} changed during provisioning; preserved",
+                    env.display()
+                ));
+            }
             if let Err(e) = fs::remove_dir_all(&env) {
                 return fail(format!(
                     "{cause}; cannot remove the new virtualenv {}: {e}",
@@ -1221,7 +1368,7 @@ fn install(o: &Options, sys: &dyn System, overwrite: bool, now: u64) -> Result<S
 
     // Provisioning can take hours. Record the current rollback state before
     // touching instance data or publishing system files.
-    let prior = service_state(sys, &o.service, plan.files[0].action == Action::Create)?;
+    let prior = service_state(sys, o, unit_check(plan.files[0].action == Action::Create))?;
     for dir in std::iter::once(o.data_dir.clone())
         .chain(c.data_subdirs().iter().map(|d| o.data_dir.join(d)))
     {
@@ -1232,10 +1379,11 @@ fn install(o: &Options, sys: &dyn System, overwrite: bool, now: u64) -> Result<S
         sys,
         written: Vec::new(),
         prior,
-        enabled_by_us: false,
+        added_links: Vec::new(),
+        links_unknown: false,
         restarted: false,
         created_dirs: Vec::new(),
-        conf_restore: None,
+        config: None,
     };
     let activation = (|| -> Result<String> {
         let conf_note = tx.configure(&plan.conf, now, &mut warnings)?;
@@ -1250,38 +1398,43 @@ fn install(o: &Options, sys: &dyn System, overwrite: bool, now: u64) -> Result<S
             tx.write(f)?;
         }
         run(sys, Cmd::sudo("systemctl", SYSTEMCTL).arg("daemon-reload"))?;
-        // Set before the call: a failing enable may still have created links.
-        tx.enabled_by_us = tx.prior.enablement != Enablement::PersistentOrImplicit;
-        tx.systemctl("enable")
+        service_state(sys, o, UnitCheck::Loaded)?;
+        tx.enable()
             .map_err(|e| format!("could not enable {}: {e}", o.service))?;
+        // enable may implicitly reload systemd again.
+        service_state(sys, o, UnitCheck::Loaded)?;
         tx.restarted = true;
         if let Err(e) = tx.systemctl("restart") {
             match c {
                 // On a fresh host there is no MCU yet; Klipper is expected to
                 // fail its first start. The unit is installed and enabled.
-                Component::Klipper => warnings.push(format!(
+                Component::Klipper if e.is::<system::CommandFailed>() => warnings.push(format!(
                     "{} did not start yet (expected until printer.cfg and MCU are in place): {e}",
                     o.service
                 )),
-                Component::Moonraker => {
-                    return fail(format!("could not restart {}: {e}", o.service))
-                }
+                _ => return fail(format!("could not restart {}: {e}", o.service)),
             }
         }
         if c == Component::Moonraker {
             sys.progress("waiting for Moonraker");
             let mut streak = 0;
-            for _ in 0..HEALTH_WAIT_SECONDS {
-                sys.pause(SECOND);
+            let deadline = sys.now() + SECOND * HEALTH_WAIT_SECONDS;
+            while sys.now() < deadline {
+                sys.pause(SECOND.min(deadline.saturating_duration_since(sys.now())));
+                let remaining = deadline.saturating_duration_since(sys.now());
+                if remaining.is_zero() {
+                    break;
+                }
                 let active = sys.exec(
-                    &Cmd::new("systemctl", 10 * SECOND).args([
-                        "is-active",
-                        "--quiet",
-                        o.service.as_str(),
-                    ]),
+                    &Cmd::new("systemctl", remaining.min(10 * SECOND))
+                        .hard_deadline()
+                        .args(["is-active", "--quiet", o.service.as_str()]),
                     false,
-                )?;
-                streak = if active.status.success() {
+                );
+                if sys.now() >= deadline {
+                    break;
+                }
+                streak = if active?.status.success() {
                     streak + 1
                 } else {
                     0
@@ -1367,7 +1520,10 @@ pub fn run_command(o: &Options) -> Report {
     let now = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .map_or(0, |d| d.as_secs());
-    report(o, install(o, &host, overwrite, now))
+    report(
+        o,
+        system::handle_cancellation().and_then(|()| install(o, &host, overwrite, now)),
+    )
 }
 
 fn report(o: &Options, outcome: Result<String>) -> Report {

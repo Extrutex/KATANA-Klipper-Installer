@@ -602,3 +602,63 @@ This round used a native macOS build, temporary files, local subprocesses and
 recording host tools. Independent re-review, Linux/ARM verification of these
 changes, live Debian systemd and polkit behavior, and Raspberry Pi acceptance
 remain pending.
+
+### Second step-4 review, follow-up on `3af490c`
+
+- SIGINT, SIGTERM and SIGHUP request cancellation. The installer terminates
+  the active unprivileged process group and waits for its direct child before
+  unwinding and releasing the home lock. Release tests interrupt virtualenv
+  with SIGINT and SIGTERM while a descendant ignores TERM and attempts a
+  delayed write.
+- Apply reserves a missing virtualenv with exclusive directory creation
+  immediately before running virtualenv. Failure cleanup checks the reserved
+  directory's identity. A fixture creates a directory containing operator
+  data during apt and verifies virtualenv never runs there.
+- Both package commands distinguish ordinary exit failures from timeouts,
+  Unix signals and execution errors. A signal-killed apt update or install
+  aborts before cloning, including on Moonraker.
+- A loaded systemd unit must resolve to the requested fragment. Apply checks
+  on daemon reload and again after enable, which can reload the manager.
+  Fixtures switch to a foreign fragment at preflight, after reload and
+  during enable. Each case checks that the foreign service never restarts.
+- Apply snapshots persistent links to the unit before and after enable, even
+  when enable exits with an error. Rollback removes added links that still
+  point to the unit. Tests cover a previously static unit and one already
+  enabled under another target.
+- Both instance configs are staged in their destination directory and
+  published exclusively. Regeneration compares the live Moonraker config to
+  the inspected bytes immediately before moving it aside. Rollback checks a
+  published config's inode and contents before removing it or restoring its
+  predecessor. Fixtures cover short writes, a repair during apt, a fresh
+  config followed by failed activation and an operator edit during enable.
+- Plan and apply reject a log path that resolves to the data directory or a
+  required subdirectory. A separate log inside the data directory is valid.
+- Moonraker uses one monotonic 15-second deadline. Each sleep and activity
+  query uses the remaining budget. A slow systemctl fixture returns active
+  on every completed poll and still triggers rollback when time expires.
+
+#### Local verification of the follow-up
+
+All 22 new release-CLI regression cases failed against the original
+`3af490c` binary. Native formatting, Clippy on all targets with warnings
+denied, and the offline release build passed. Ten consecutive offline Rust
+test runs each passed all 104 tests with the test-only spawn guard in place.
+With the absolute release binary selected, the eight requested pytest files
+passed all 352 cases in 137.82 seconds, including all 22 new regressions.
+
+| Shell suite | Release binary selected | Binary unset |
+|---|---:|---:|
+| Module integrity | 8 passed | 8 passed |
+| Interaction sweep with stdin from `/dev/null` | 155 passed | 147 passed |
+
+Both module runs passed 173 NEXUS cases in normal Bash and 173 under
+`bash -u`. They reported the existing guarded `run_can_setup` warning and
+skipped their optional full pytest invocation. Both sweeps skipped answered
+PTY cases because the local `script` lacks the util-linux interface.
+ShellCheck at error severity passed for `core/headless.sh`,
+`modules/engine/install_klipper.sh` and `tests/test_interaction_sweep.sh`.
+
+Verification used native macOS processes, temporary files and recording host
+tools. Python connectivity probes were blocked locally. Live Debian
+provisioning, systemd and polkit behavior, ARM execution for these changes,
+independent re-review and Raspberry Pi acceptance remain pending.

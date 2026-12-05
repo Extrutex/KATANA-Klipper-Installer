@@ -128,15 +128,17 @@ will own the services; root is refused.
   `<home>/moonraker` + `<home>/moonraker-env`, as in the Bash module. The data
   directory and its managed subdirectories must remain outside both resolved
   trees. The log may be a separate file in the data directory. Both commands
-  reject a log that resolves to either instance config or inside a managed
-  checkout, virtualenv, systemd or polkit directory.
+  reject a log that resolves to a required instance directory, to either
+  instance config or inside a managed checkout, virtualenv, systemd or polkit
+  directory.
 - `--dry-run` reads the account with `id` and the effective service state with
   `systemctl show`. Where ordinary file inspection gets permission denied, a
   privileged probe classifies the entry and `sha256sum` reads private files.
   Unknown file or service state blocks the plan. Creating a local unit that
   would shadow a loaded service is refused, including with overwrite consent.
-  The plan reports whether the checkout is
-  cloned or reused, whether the virtualenv is created, what happens to
+  For a loaded service, its `FragmentPath` must resolve to the requested unit.
+  The plan reports whether the checkout is cloned or reused, whether the
+  virtualenv is created, what happens to
   `printer.cfg`/`moonraker.conf` and whether the unit and polkit files are
   created, kept or replaced. A directory that is not a complete checkout, a
   virtualenv without `bin/python`, a data subdirectory that is a file, or a
@@ -147,12 +149,12 @@ will own the services; root is refused.
   `<file>.katana-bak` before it is replaced. Apply rechecks each destination
   after provisioning. It keeps identical files and publishes new files with
   an exclusive hard link from a completed temporary file.
-- Steps: `apt-get update` (failure is a warning) and `apt-get install`, both
+- Steps: `apt-get update` (an ordinary nonzero exit is a warning) and `apt-get install`, both
   with apt's `DPkg::Lock::Timeout=60` (a failed Klipper toolchain install is
   fatal, missing Moonraker packages are a warning, as in Bash); `git clone`
   into a staging directory below `--home`, moved into place only when the
-  entry point and requirements file exist; `virtualenv -p python3` when the
-  virtualenv is missing; `pip install -r` (Klipper: only into a new
+  entry point and requirements file exist; `virtualenv -p python3` after
+  exclusive creation of a missing virtualenv directory; `pip install -r` (Klipper: only into a new
   virtualenv, as in Bash; Moonraker: on every run, after upgrading pip,
   setuptools and wheel); the data directories; a default
   `printer.cfg` only when no entry exists (never through a symlink) or a
@@ -160,15 +162,18 @@ will own the services; root is refused.
   `restart`. An existing `moonraker.conf` is checked with the built-in
   validator: a valid file is kept byte for byte, an invalid one is renamed to
   `moonraker.conf.broken.<unix time>` and regenerated, an unreadable one stops
-  the run unchanged.
+  the run unchanged. Immediately before renaming an invalid config, apply checks
+  that its bytes still match the inspected file. Systemd must report the
+  installed fragment after `daemon-reload` and again after `enable`.
 - Deadlines: apt update 600 s, apt install 1800 s, git clone 900 s (and
   aborts below 1000 B/s for 60 s, no credential prompt), virtualenv 300 s,
   pip 3600 s (60 s socket timeout, no input), systemctl 120 s. Privileged
   commands run as `sudo -- timeout -k 10 <deadline> <program>`, so the root
   process itself is terminated; the binary's own deadline is 30 s longer.
-  On timeout the installer sends SIGTERM to the unprivileged process group.
+  On cancellation or timeout the installer sends SIGTERM to the unprivileged process group.
   It sends SIGKILL to remaining group members when the leader exits or after
-  ten seconds. The step fails; a timed-out Moonraker package install is fatal.
+  ten seconds. Read-only health queries can be killed immediately at their deadline.
+  A timeout or signal during either package command is fatal.
 - Rollback: a failed clone leaves nothing at the final path. A virtualenv
   created by the run is removed when it or the requirements fail; an existing
   one is left as found. Before changing instance data, apply snapshots the
@@ -179,10 +184,13 @@ will own the services; root is refused.
   within 15 seconds after a successful restart. An expired health check includes
   the last 15 journal lines in the report.
   Rollback stops a newly started service, removes persistent links added by
-  enable, and restores runtime-only enablement where applicable. It restores
+  enable and preserves earlier persistent and runtime links. It locates the
+  persistent systemd configuration tree with `systemd-path system-configuration`. It restores
   replaced units and rules with `cp -p` from their backups, removes new
   system files and empty polkit directories it created, and restores the
-  original regenerated config. It reloads systemd after system file changes
+  original regenerated config. New instance configs are published from complete
+  temporary files. Rollback removes a new config only if its inode and bytes
+  still match the published file. It reloads systemd after system file changes
   and restarts a previously running service when needed. A complete clone
   and an installed virtualenv are kept.
   If rollback itself fails, the report says so and names the `.katana-bak`
