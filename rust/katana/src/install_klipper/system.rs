@@ -11,7 +11,7 @@ use std::time::{Duration, Instant};
 pub struct Cmd {
     pub program: OsString,
     pub args: Vec<OsString>,
-    /// Run through `sudo --`; noninteractive runs add `-n`.
+    /// Run through `sudo -- timeout`; noninteractive runs add `-n`.
     pub privileged: bool,
     pub timeout: Duration,
     pub input: Option<Vec<u8>>,
@@ -134,7 +134,11 @@ impl System for Host {
             if self.noninteractive {
                 c.arg("-n");
             }
-            c.arg("--").arg(&cmd.program);
+            // coreutils timeout runs as root and can kill the root command;
+            // a signal from this unprivileged process only reaches sudo.
+            c.args(["--", "timeout", "-k", "10"])
+                .arg(format!("{}s", cmd.timeout.as_secs()))
+                .arg(&cmd.program);
             c
         } else {
             Command::new(&cmd.program)
@@ -165,7 +169,8 @@ impl System for Host {
             // A failed write shows up as the command's own failure status.
             let _ = stdin.write_all(data);
         }
-        let deadline = Instant::now() + cmd.timeout;
+        let grace = if cmd.privileged { 30 } else { 0 };
+        let deadline = Instant::now() + cmd.timeout + Duration::from_secs(grace);
         let status = loop {
             if let Some(status) = child.try_wait()? {
                 break status;
@@ -180,6 +185,14 @@ impl System for Host {
             }
             std::thread::sleep(Duration::from_millis(100));
         };
+        // timeout(1) reports an expired deadline as 124 (137 after KILL).
+        if cmd.privileged && matches!(status.code(), Some(124 | 137)) {
+            return fail(format!(
+                "{} timed out after {} s",
+                cmd.label(),
+                cmd.timeout.as_secs()
+            ));
+        }
         let stdout = reader
             .map(|r| r.join().unwrap_or_default())
             .unwrap_or_default();

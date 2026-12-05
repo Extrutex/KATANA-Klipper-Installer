@@ -41,7 +41,9 @@ def host(tmp_path):
     (root / "home").mkdir()
     (root / "systemd").mkdir()
     # sudo runs the command unprivileged so file effects stay in the fixture.
-    script(tools / "sudo", RECORD + 'while [ "$1" = -n ] || [ "$1" = -- ]; do shift; done\nexec "$@"\n')
+    # The privileged deadline is enforced by timeout(1) under sudo.
+    script(tools / "sudo", RECORD + 'while [ "$1" = -n ] || [ "$1" = -- ]; do shift; done\n'
+           '[ "$1 $2 $3" = "timeout -k 10" ] || exit 97\nshift 4\nexec "$@"\n')
     script(tools / "apt-get", RECORD + 'exit "${APT_RC:-0}"\n')
     script(tools / "journalctl", RECORD + 'echo "moonraker[42]: fixture failure"\n')
     script(tools / "systemctl", RECORD + """case "$1 $2" in
@@ -159,7 +161,7 @@ def test_klipper_apply_through_real_processes(binary, host):
     assert (home / "printer_data/config/printer.cfg").read_text().startswith("[stepper_x]\n")
     assert (home / "klipper/klippy/klippy.py").is_file()
     recorded = calls(root)
-    assert recorded[0] == "sudo -n -- apt-get -o DPkg::Lock::Timeout=60 update -qq"
+    assert recorded[0] == "sudo -n -- timeout -k 10 600s apt-get -o DPkg::Lock::Timeout=60 update -qq"
     assert any(c.startswith("git -c http.lowSpeedLimit=1000") for c in recorded)
     assert any(c.startswith("python -m pip install") for c in recorded)
     assert recorded[-1] == "systemctl restart klipper"
@@ -204,7 +206,7 @@ def test_moonraker_health_failure_rolls_back_and_reports_journal(binary, host):
     env["ACTIVE_RC"] = "3"
     detail = result(invoke(binary, env, "moonraker", *args(root, "moonraker"), "--yes", timeout=90), 1,
                     "install_moonraker")
-    assert "did not come up within 15 s" in detail and "fixture failure" in detail
+    assert "did not stay active for 3 s within 15 s" in detail and "fixture failure" in detail
     assert "restored" in detail
     assert not (root / "systemd/moonraker.service").exists()
     assert not (root / "polkit/rules.d/moonraker.rules").exists()

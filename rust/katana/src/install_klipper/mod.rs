@@ -22,6 +22,9 @@ fn fail<T>(message: impl Into<String>) -> Result<T> {
 const SECOND: Duration = Duration::from_secs(1);
 const APT_LOCK: &str = "DPkg::Lock::Timeout=60";
 const HEALTH_WAIT_SECONDS: u32 = 15;
+/// Consecutive one-second polls Moonraker must stay active: `Type=simple`
+/// reports active as soon as the process starts, before it can crash.
+const HEALTH_STABLE_POLLS: u32 = 3;
 
 const KLIPPER_PACKAGES: &[&str] = &[
     "virtualenv",
@@ -384,6 +387,7 @@ struct Plan {
     create_env: bool,
     conf: Conf,
     polkit_dirs: Vec<PathBuf>,
+    polkit_created: Vec<PathBuf>,
     files: Vec<SystemFile>,
 }
 
@@ -393,15 +397,57 @@ fn backup_path(path: &Path) -> PathBuf {
     PathBuf::from(name)
 }
 
+enum Entry {
+    Missing,
+    File(Vec<u8>),
+    Other,
+}
+
+fn privileged_test(sys: &dyn System, flag: &str, path: &Path) -> Result<bool> {
+    Ok(sys
+        .exec(&Cmd::sudo("test", 30 * SECOND).arg(flag).arg(path), false)?
+        .success)
+}
+
+// Debian's polkitd keeps /etc/polkit-1/rules.d readable only by its own
+// account. Where the invoking user may not look, the read-only inspection
+// asks the privileged adapter (test, cat) instead of guessing.
+fn entry(sys: &dyn System, path: &Path) -> Result<Entry> {
+    let denied = match fs::symlink_metadata(path) {
+        Ok(m) if m.is_file() => match fs::read(path) {
+            Ok(bytes) => return Ok(Entry::File(bytes)),
+            Err(e) if e.kind() == ErrorKind::PermissionDenied => true,
+            Err(e) => return fail(format!("cannot read {}: {e}", path.display())),
+        },
+        Ok(_) => return Ok(Entry::Other),
+        Err(e) if e.kind() == ErrorKind::NotFound => return Ok(Entry::Missing),
+        Err(e) if e.kind() == ErrorKind::PermissionDenied => true,
+        Err(e) => return fail(format!("cannot inspect {}: {e}", path.display())),
+    };
+    debug_assert!(denied);
+    if privileged_test(sys, "-L", path)? {
+        return Ok(Entry::Other);
+    }
+    if !privileged_test(sys, "-e", path)? {
+        return Ok(Entry::Missing);
+    }
+    if !privileged_test(sys, "-f", path)? {
+        return Ok(Entry::Other);
+    }
+    let out = sys.exec(&Cmd::sudo("cat", 30 * SECOND).arg("--").arg(path), true)?;
+    if !out.success {
+        return fail(format!("cannot read {} ({})", path.display(), out.status));
+    }
+    Ok(Entry::File(out.stdout.into_bytes()))
+}
+
 // A unit or rule that is a symlink is masked or linked elsewhere; changing
 // its target is never part of an install.
-fn system_file(path: PathBuf, content: String) -> Result<SystemFile> {
+fn system_file(sys: &dyn System, path: PathBuf, content: String) -> Result<SystemFile> {
     let content = content.into_bytes();
-    let (action, prior) = match kind(&path)? {
-        None => (Action::Create, None),
-        Some(t) if t.is_file() => {
-            let prior =
-                fs::read(&path).map_err(|e| format!("cannot read {}: {e}", path.display()))?;
+    let (action, prior) = match entry(sys, &path)? {
+        Entry::Missing => (Action::Create, None),
+        Entry::File(prior) => {
             let action = if prior == content {
                 Action::Keep
             } else {
@@ -409,14 +455,14 @@ fn system_file(path: PathBuf, content: String) -> Result<SystemFile> {
             };
             (action, Some(prior))
         }
-        Some(_) => {
+        Entry::Other => {
             return fail(format!(
                 "{} is a symlink or special file (masked or linked?); refusing to change it",
                 path.display()
             ))
         }
     };
-    if action == Action::Replace && kind(&backup_path(&path))?.is_some_and(|t| !t.is_file()) {
+    if action == Action::Replace && matches!(entry(sys, &backup_path(&path))?, Entry::Other) {
         return fail(format!(
             "backup destination {} is not a regular file",
             backup_path(&path).display()
@@ -531,8 +577,9 @@ fn inspect(o: &Options, sys: &dyn System, overwrite: bool) -> Result<Plan> {
             o.systemd_dir.display()
         ));
     }
-    let mut files = vec![system_file(o.unit_path(), o.unit())?];
+    let mut files = vec![system_file(sys, o.unit_path(), o.unit())?];
     let mut polkit_dirs = Vec::new();
+    let mut polkit_created: Vec<PathBuf> = Vec::new();
     if let Some(dir) = &o.polkit_dir {
         if (kind(dir)?.is_some() && !is_dir(dir)) || !dir.parent().is_some_and(is_dir) {
             return fail(format!(
@@ -542,14 +589,24 @@ fn inspect(o: &Options, sys: &dyn System, overwrite: bool) -> Result<Plan> {
         }
         for (parent, path, template) in o.polkit_files() {
             for d in parent.ancestors().take_while(|d| d.starts_with(dir)) {
-                if kind(d)?.is_some() && !is_dir(d) {
-                    return fail(format!("{} exists and is not a directory", d.display()));
+                match kind(d)? {
+                    Some(_) if !is_dir(d) => {
+                        return fail(format!("{} exists and is not a directory", d.display()))
+                    }
+                    None if !polkit_created.iter().any(|c| c == d) => {
+                        polkit_created.push(d.to_owned())
+                    }
+                    _ => {}
                 }
             }
             if !is_dir(&parent) {
                 polkit_dirs.push(parent);
             }
-            files.push(system_file(path, template.replace("{{USER}}", &o.user))?);
+            files.push(system_file(
+                sys,
+                path,
+                template.replace("{{USER}}", &o.user),
+            )?);
         }
     }
     let replaced: Vec<String> = files
@@ -568,6 +625,7 @@ fn inspect(o: &Options, sys: &dyn System, overwrite: bool) -> Result<Plan> {
         create_env,
         conf,
         polkit_dirs,
+        polkit_created,
         files,
     })
 }
@@ -605,11 +663,13 @@ fn describe(o: &Options, plan: &Plan) -> String {
             if plan.clone { "clone" } else { "reuse" },
             o.repo().display()
         ),
-        format!(
-            "{} {} and install requirements",
-            if plan.create_env { "create" } else { "reuse" },
-            o.env().display()
-        ),
+        match (plan.create_env, c) {
+            (true, _) => format!("create {} and install requirements", o.env().display()),
+            (false, Component::Klipper) => format!("reuse {}", o.env().display()),
+            (false, Component::Moonraker) => {
+                format!("reuse {} and install requirements", o.env().display())
+            }
+        },
         format!("data directory {}", o.data_dir.display()),
     ];
     let config = o.config_path();
@@ -643,6 +703,10 @@ struct Transaction<'a> {
     prior_active: bool,
     enabled_by_us: bool,
     restarted: bool,
+    /// Directories created by `mkdir -p`, removed again (if empty) on rollback.
+    created_dirs: Vec<PathBuf>,
+    /// (preserved original, regenerated config) to swap back on rollback.
+    conf_restore: Option<(PathBuf, PathBuf)>,
 }
 
 const SYSTEMCTL: Duration = Duration::from_secs(120);
@@ -699,6 +763,21 @@ impl Transaction<'_> {
                 ),
             });
         }
+        let mut created = self.created_dirs.clone();
+        created.sort_by_key(|d| std::cmp::Reverse(d.as_os_str().len()));
+        for dir in created {
+            note(run(
+                self.sys,
+                Cmd::sudo("rmdir", FILE_OP).arg("--").arg(dir),
+            ));
+        }
+        if let Some((broken, config)) = &self.conf_restore {
+            note(
+                fs::remove_file(config)
+                    .and_then(|()| fs::rename(broken, config))
+                    .map_err(|e| format!("cannot restore {}: {e}", config.display()).into()),
+            );
+        }
         if !self.written.is_empty() {
             note(run(
                 self.sys,
@@ -709,7 +788,7 @@ impl Transaction<'_> {
             note(self.systemctl("restart"));
         }
         if errors.is_empty() {
-            format!("{cause}; previous service state, units and rules restored").into()
+            format!("{cause}; previous service state, units, rules and config restored").into()
         } else {
             let backups: Vec<String> = self
                 .written
@@ -816,6 +895,10 @@ fn install(o: &Options, sys: &dyn System, overwrite: bool, now: u64) -> Result<S
             }
             // Package names differ between Debian releases; the pip step is
             // the real gate for missing headers.
+            // A timed-out apt may still be running and holding the dpkg lock.
+            Component::Moonraker if e.to_string().contains("timed out") => {
+                return fail(format!("Moonraker system packages: {e}"))
+            }
             Component::Moonraker => warnings.push(format!(
                 "some Moonraker system packages were unavailable: {e}"
             )),
@@ -874,6 +957,11 @@ fn install(o: &Options, sys: &dyn System, overwrite: bool, now: u64) -> Result<S
                     .arg(&env),
             )?;
         }
+        // Bash parity: Klipper requirements are installed into a new
+        // virtualenv only; Moonraker's are installed on every run.
+        if c == Component::Klipper && !plan.create_env {
+            return Ok(());
+        }
         sys.progress(&format!("installing {} Python requirements", c.label()));
         if c == Component::Moonraker {
             run(
@@ -894,7 +982,7 @@ fn install(o: &Options, sys: &dyn System, overwrite: bool, now: u64) -> Result<S
     if let Err(cause) = python_env {
         // A virtualenv created by this run is removed rather than left half
         // provisioned; an existing one is left as it was found.
-        if plan.create_env && kind(&env)?.is_some() {
+        if plan.create_env && fs::symlink_metadata(&env).is_ok() {
             if let Err(e) = fs::remove_dir_all(&env) {
                 return fail(format!(
                     "{cause}; cannot remove the new virtualenv {}: {e}",
@@ -911,6 +999,7 @@ fn install(o: &Options, sys: &dyn System, overwrite: bool, now: u64) -> Result<S
         fs::create_dir_all(&dir).map_err(|e| format!("cannot create {}: {e}", dir.display()))?;
     }
     let config = o.config_path();
+    let mut conf_restore = None;
     let conf_note = match (&plan.conf, c) {
         (Conf::Keep, _) => format!("kept {}", config.display()),
         (Conf::Create, Component::Klipper) => {
@@ -940,6 +1029,7 @@ fn install(o: &Options, sys: &dyn System, overwrite: bool, now: u64) -> Result<S
             if !create_new(&config, &o.moonraker_conf())? {
                 return fail(format!("{} appeared during installation", config.display()));
             }
+            conf_restore = Some((PathBuf::from(&broken), config.clone()));
             warnings.push(format!(
                 "existing moonraker.conf was invalid ({findings}); kept as {}",
                 Path::new(&broken).display()
@@ -953,9 +1043,15 @@ fn install(o: &Options, sys: &dyn System, overwrite: bool, now: u64) -> Result<S
         sys,
         written: Vec::new(),
         prior_enabled: query(sys, "is-enabled", &o.service)?,
-        prior_active: query(sys, "is-active", &o.service)? == "active",
+        // An auto-restarting or reloading unit counts as running.
+        prior_active: matches!(
+            query(sys, "is-active", &o.service)?.as_str(),
+            "active" | "activating" | "reloading"
+        ),
         enabled_by_us: false,
         restarted: false,
+        created_dirs: Vec::new(),
+        conf_restore,
     };
     let activation = (|| -> Result<()> {
         if !plan.polkit_dirs.is_empty() {
@@ -965,15 +1061,20 @@ fn install(o: &Options, sys: &dyn System, overwrite: bool, now: u64) -> Result<S
                     .args(["-p", "--"])
                     .args(plan.polkit_dirs.iter().map(|d| d.as_os_str().to_owned())),
             )?;
+            tx.created_dirs = plan.polkit_created.clone();
         }
         sys.progress("installing systemd unit");
         for f in plan.files.iter().filter(|f| f.action != Action::Keep) {
             tx.write(&f.path, &f.content, f.prior.clone())?;
         }
         run(sys, Cmd::sudo("systemctl", SYSTEMCTL).arg("daemon-reload"))?;
+        // Set before the call: a failing enable may still have created links.
+        tx.enabled_by_us = matches!(
+            tx.prior_enabled.as_str(),
+            "disabled" | "not-found" | "bad" | ""
+        );
         tx.systemctl("enable")
             .map_err(|e| format!("could not enable {}: {e}", o.service))?;
-        tx.enabled_by_us = matches!(tx.prior_enabled.as_str(), "disabled" | "not-found" | "");
         tx.restarted = true;
         if let Err(e) = tx.systemctl("restart") {
             match c {
@@ -989,10 +1090,9 @@ fn install(o: &Options, sys: &dyn System, overwrite: bool, now: u64) -> Result<S
         }
         if c == Component::Moonraker {
             sys.progress("waiting for Moonraker");
-            for attempt in 0..HEALTH_WAIT_SECONDS {
-                if attempt > 0 {
-                    sys.pause(SECOND);
-                }
+            let mut streak = 0;
+            for _ in 0..HEALTH_WAIT_SECONDS {
+                sys.pause(SECOND);
                 let active = sys.exec(
                     &Cmd::new("systemctl", 10 * SECOND).args([
                         "is-active",
@@ -1001,7 +1101,8 @@ fn install(o: &Options, sys: &dyn System, overwrite: bool, now: u64) -> Result<S
                     ]),
                     false,
                 )?;
-                if active.success {
+                streak = if active.success { streak + 1 } else { 0 };
+                if streak >= HEALTH_STABLE_POLLS {
                     return Ok(());
                 }
             }
@@ -1019,7 +1120,7 @@ fn install(o: &Options, sys: &dyn System, overwrite: bool, now: u64) -> Result<S
                 .map(|out| out.stdout)
                 .unwrap_or_else(|e| e.to_string());
             return fail(format!(
-                "Moonraker did not come up within {HEALTH_WAIT_SECONDS} s. Last log lines:\n{}",
+                "Moonraker did not stay active for {HEALTH_STABLE_POLLS} s within {HEALTH_WAIT_SECONDS} s. Last log lines:\n{}",
                 journal.trim_end()
             ));
         }
@@ -1037,6 +1138,10 @@ fn install(o: &Options, sys: &dyn System, overwrite: bool, now: u64) -> Result<S
         .collect();
     let mut detail = match c {
         Component::Klipper => format!("Klipper instance '{}' ready", o.service),
+        Component::Moonraker if matches!(plan.conf, Conf::Keep) => format!(
+            "Moonraker '{}' is running (port from the existing moonraker.conf)",
+            o.service
+        ),
         Component::Moonraker => format!(
             "Moonraker '{}' is running on port {}",
             o.service,
