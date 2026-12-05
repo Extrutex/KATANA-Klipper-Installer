@@ -7,7 +7,10 @@ temporary directories. No network, systemd or real system path is used.
 import getpass
 import json
 import os
+import resource
+import signal
 from pathlib import Path
+import shutil
 import shlex
 import subprocess
 
@@ -47,6 +50,7 @@ def host(tmp_path):
     script(tools / "apt-get", RECORD + 'exit "${APT_RC:-0}"\n')
     script(tools / "journalctl", RECORD + 'echo "moonraker[42]: fixture failure"\n')
     script(tools / "systemctl", RECORD + """case "$1 $2" in
+  show*) printf 'LoadState=not-found\\nActiveState=inactive\\nUnitFileState=\\n'; exit 4 ;;
   "is-active --quiet") exit "${ACTIVE_RC:-0}" ;;
   is-active*) echo inactive; exit 3 ;;
   is-enabled*) echo not-found; exit 1 ;;
@@ -105,13 +109,14 @@ def calls(root):
 
 
 @pytest.mark.parametrize("component", ["klipper", "moonraker"])
-def test_plan_runs_no_host_tool_and_writes_nothing(binary, host, component):
+def test_plan_only_reads_service_state(binary, host, component):
     root, env = host
     before = tree(root)
     detail = result(invoke(binary, env, component, *args(root, component), "--dry-run"), 0,
                     "plan_" + component)
     assert detail.startswith("Plan: clone ") and f"{component}.service" in detail
-    assert tree(root) == before and calls(root) == []
+    assert tree(root) == sorted(before + [Path("calls")])
+    assert calls(root) == [f"systemctl show --all --property=LoadState,UnitFileState,ActiveState {component}"]
 
 
 @pytest.mark.parametrize("argv", [[], ["--home", "relative"], ["--port", "7125"], ["--network"],
@@ -161,7 +166,7 @@ def test_klipper_apply_through_real_processes(binary, host):
     assert (home / "printer_data/config/printer.cfg").read_text().startswith("[stepper_x]\n")
     assert (home / "klipper/klippy/klippy.py").is_file()
     recorded = calls(root)
-    assert recorded[0] == "sudo -n -- timeout -k 10 600s apt-get -o DPkg::Lock::Timeout=60 update -qq"
+    assert next(c for c in recorded if c.startswith("sudo ")) == "sudo -n -- timeout -k 10 600s apt-get -o DPkg::Lock::Timeout=60 update -qq"
     assert any(c.startswith("git -c http.lowSpeedLimit=1000") for c in recorded)
     assert any(c.startswith("python -m pip install") for c in recorded)
     assert recorded[-1] == "systemctl restart klipper"
@@ -175,7 +180,7 @@ def test_failed_clone_is_fatal_and_leaves_no_checkout(binary, host):
     detail = result(invoke(binary, env, "klipper", *args(root, "klipper"), "--yes"), 1, "install_klipper")
     assert "cloning https://github.com/Klipper3d/klipper.git failed" in detail
     assert sorted(p.name for p in (root / "home").iterdir()) == []
-    assert not any(c.startswith("virtualenv") or "systemctl" in c for c in calls(root))
+    assert not any(c.startswith("virtualenv") or c.startswith("sudo ") and "systemctl" in c for c in calls(root))
 
 
 def test_failed_requirements_remove_the_new_virtualenv(binary, host):
@@ -232,6 +237,7 @@ def bash(root, code, selected=None, extra_env=None):
     env = dict(os.environ, HOME=str(home), KATANA_ROOT=str(ROOT), LOG_FILE=str(root / "katana.log"),
                KATANA_SYSTEMD_DIR=str(root / "systemd"), KATANA_POLKIT_DIR=str(root / "polkit"),
                KATANA_NGINX_DIR=str(root / "nginx"), KATANA_NONINTERACTIVE="1")
+    env["PATH"] = str(root / "bin") + os.pathsep + env["PATH"]
     env.pop("KATANA_RUST_BIN", None)
     env.pop("KATANA_ALLOW_DESTRUCTIVE", None)
     if selected is not None:
@@ -263,6 +269,12 @@ def sandbox(tmp_path):
     root = tmp_path.resolve()
     (root / "home").mkdir()
     (root / "systemd").mkdir()
+    tools = root / "bin"
+    tools.mkdir()
+    script(tools / "systemctl", """[ "$1" = show ] || exit 98
+printf 'LoadState=not-found\\nActiveState=inactive\\nUnitFileState=\\n'
+exit 4
+""")
     return root
 
 
@@ -365,3 +377,207 @@ def test_headless_plan_and_preflight_stop_before_any_step(sandbox, binary):
     allowed = bash(sandbox, "headless_print_plan minimal none", binary,
                    {"KATANA_ALLOW_DESTRUCTIVE": "overwrite"})
     assert allowed.returncode == 0, allowed.stdout
+
+
+def state_stub(root, body):
+    script(root / "bin/systemctl", RECORD + body)
+
+
+@pytest.mark.parametrize("old", [None, "custom rule\n", "identical"])
+def test_system_file_changed_during_provisioning_is_preserved(binary, host, old):
+    root, env = host
+    rule = root / "polkit/rules.d/moonraker.rules"
+    rule.parent.mkdir(parents=True)
+    if old is not None:
+        template = ROOT / "rust/katana/src/install_klipper/templates/moonraker.rules"
+        rule.write_text(template.read_text().replace("{{USER}}", USER) if old == "identical" else old)
+    env.update(RULE=str(rule), KATANA_ALLOW_DESTRUCTIVE="overwrite")
+    script(root / "bin/apt-get", RECORD + 'echo "concurrent edit" > "$RULE"\n')
+    result(invoke(binary, env, "moonraker", *args(root, "moonraker", "--yes")), 1, "install_moonraker")
+    assert rule.read_text() == "concurrent edit\n"
+    assert not (root / "systemd/moonraker.service").exists()
+    assert not Path(str(rule) + ".katana-bak").exists()
+
+
+def test_create_loses_publication_race_without_removing_winner(binary, host):
+    root, env = host
+    unit = root / "systemd/klipper.service"
+    real_link = shlex.quote(shutil.which("link"))
+    script(root / "bin/link", f'echo "concurrent unit" > "$2"\nexec {real_link} "$@"\n')
+    result(invoke(binary, env, "klipper", *args(root, "klipper", "--yes")), 1, "install_klipper")
+    assert unit.read_text() == "concurrent unit\n"
+
+
+def allow_fixture_sudo_in(root, env, private):
+    env["PRIVATE"] = str(private)
+    sudo = root / "bin/sudo"
+    prelude = sudo.read_text().split('exec "$@"', 1)[0]
+    sudo.write_text(prelude + 'chmod 700 "$PRIVATE" || exit 1\n'
+                    'trap \'chmod 000 "$PRIVATE"\' EXIT\n"$@"\n')
+
+
+@pytest.mark.parametrize("deny", [False, True])
+def test_private_polkit_intermediate_directory(binary, host, deny):
+    if os.geteuid() == 0:
+        pytest.skip("permission denial needs an ordinary account")
+    root, env = host
+    private = root / "polkit/localauthority"
+    leaf = private / "50-local.d"
+    leaf.mkdir(parents=True)
+    rule = leaf / "moonraker.pkla"
+    rule.write_text("operator rule\n")
+    if deny:
+        script(root / "bin/sudo", RECORD + "exit 1\n")
+    else:
+        allow_fixture_sudo_in(root, env, private)
+    # For denied inspection isolate the file probe behind a private leaf.
+    barrier = leaf if deny else private
+    barrier.chmod(0)
+    try:
+        proc = invoke(binary, env, "moonraker", *args(root, "moonraker", "--dry-run"))
+        detail = result(proc, 1, "plan_moonraker")
+        if deny:
+            assert "inspect" in detail and "overwrite" not in detail
+        else:
+            assert str(rule) in detail and "requires KATANA_ALLOW_DESTRUCTIVE=overwrite" in detail
+            env["KATANA_ALLOW_DESTRUCTIVE"] = "overwrite"
+            result(invoke(binary, env, "moonraker", *args(root, "moonraker", "--yes")), 0, "install_moonraker")
+            assert not any(c.startswith("sudo ") and "mkdir" in c and str(leaf) in c
+                           for c in calls(root))
+    finally:
+        barrier.chmod(0o700)
+
+
+@pytest.mark.parametrize("component", ["klipper", "moonraker"])
+@pytest.mark.parametrize("target", ["printer.cfg", "moonraker.conf", "checkout"])
+def test_log_alias_is_rejected_before_open(binary, host, component, target):
+    root, env = host
+    config = root / "home/printer_data/config"
+    config.mkdir(parents=True)
+    checkout = root / "home" / component
+    entry = "klippy/klippy.py" if component == "klipper" else "moonraker/moonraker.py"
+    requirements = "klippy" if component == "klipper" else "moonraker"
+    for filename in (entry, f"scripts/{requirements}-requirements.txt"):
+        file = checkout / filename
+        file.parent.mkdir(parents=True)
+        file.touch()
+    alias = root / "alias"
+    alias.symlink_to(checkout if target == "checkout" else config, target_is_directory=True)
+    path = alias / ("install.log" if target == "checkout" else target)
+    if target != "checkout":
+        path.write_text("operator configuration\n")
+    argv = args(root, component)
+    argv[argv.index("--log-file") + 1] = str(path)
+    for mode in ("--dry-run", "--yes"):
+        proc = invoke(binary, env, component, *argv, mode)
+        assert proc.returncode != 0 and "log-file" in (proc.stdout + proc.stderr)
+    if target == "checkout":
+        assert not path.exists()
+    else:
+        assert path.read_text() == "operator configuration\n"
+
+
+def test_separate_log_in_instance_directory_is_allowed(binary, host):
+    root, env = host
+    data = root / "home/printer_data"
+    data.mkdir()
+    argv = args(root, "klipper")
+    argv[argv.index("--log-file") + 1] = str(data / "install.log")
+    result(invoke(binary, env, "klipper", *argv, "--yes"), 0, "install_klipper")
+    assert "installing Klipper" in (data / "install.log").read_text()
+
+
+def test_missing_local_unit_must_not_shadow_vendor_service(binary, host):
+    root, env = host
+    state_stub(root, """case "$1" in
+  show) printf 'LoadState=loaded\\nUnitFileState=enabled\\nActiveState=active\\nFragmentPath=/usr/lib/systemd/system/klipper.service\\n' ;;
+  is-enabled) echo enabled ;;
+  is-active) echo active ;;
+esac
+""")
+    for mode, name in [("--dry-run", "plan_klipper"), ("--yes", "install_klipper")]:
+        detail = result(invoke(binary, env, "klipper", *args(root, "klipper", mode)), 1, name)
+        assert "klipper" in detail and "shadow" in detail
+    assert not any("apt-get" in c for c in calls(root))
+
+
+@pytest.mark.parametrize("privileged_read", [False, True])
+def test_restore_uses_private_binary_backup(binary, host, privileged_read):
+    if privileged_read and os.geteuid() == 0:
+        pytest.skip("permission denial needs an ordinary account")
+    root, env = host
+    unit = root / "systemd/klipper.service"
+    original = bytes(range(256)) * 300
+    unit.write_bytes(original)
+    unit.chmod(0o600)
+    env["KATANA_ALLOW_DESTRUCTIVE"] = "overwrite"
+    ctl = root / "bin/systemctl"
+    ctl.write_text(ctl.read_text().replace('case "$1 $2"', '[ "$1" != enable ] || exit 1\ncase "$1 $2"'))
+    if privileged_read:
+        allow_fixture_sudo_in(root, env, unit.parent)
+        unit.parent.chmod(0)
+    try:
+        detail = result(invoke(binary, env, "klipper", *args(root, "klipper", "--yes")), 1, "install_klipper")
+        assert "could not enable" in detail and "rollback incomplete" not in detail
+    finally:
+        unit.parent.chmod(0o700)
+    assert unit.read_bytes() == original and unit.stat().st_mode & 0o777 == 0o600
+
+
+def test_config_write_failure_keeps_original_at_live_path(binary, host):
+    root, env = host
+    conf = root / "home/printer_data/config/moonraker.conf"
+    conf.parent.mkdir(parents=True)
+    conf.write_bytes(b"broken original\n")
+    argv = args(root, "moonraker", "--yes")
+    argv[argv.index("--log-file") + 1] = os.devnull
+    env["CALLS"] = os.devnull
+
+    # Limit regular-file writes in this child only. The generated Moonraker
+    # config exceeds the limit, while the stub checkout and virtualenv fit.
+    def limit_file_size():
+        signal.signal(signal.SIGXFSZ, signal.SIG_IGN)
+        resource.setrlimit(resource.RLIMIT_FSIZE, (256, 256))
+
+    proc = subprocess.run([binary, "install-moonraker", "--json", *argv], env=env,
+                          stdin=subprocess.DEVNULL, capture_output=True, text=True,
+                          preexec_fn=limit_file_size, timeout=30)
+    detail = result(proc, 1, "install_moonraker")
+    assert "File too large" in detail
+    assert conf.read_bytes() == b"broken original\n" and list(conf.parent.iterdir()) == [conf]
+
+
+@pytest.mark.parametrize("failure", ["bus", "failed-query", "enablement", "activity"])
+def test_unknown_service_state_precedes_config_swap_and_provisioning(binary, host, failure):
+    root, env = host
+    unit = root / "systemd/moonraker.service"
+    unit.write_text("previous unit\n")
+    env["KATANA_ALLOW_DESTRUCTIVE"] = "overwrite"
+    conf = root / "home/printer_data/config/moonraker.conf"
+    conf.parent.mkdir(parents=True)
+    conf.write_text("broken original\n")
+    enabled = "unfamiliar" if failure == "enablement" else "enabled"
+    active = "unfamiliar" if failure == "activity" else "active"
+    reply = f"echo LoadState=loaded; echo UnitFileState={enabled}; echo ActiveState={active}\n"
+    state_stub(root, "exit 1\n" if failure == "bus" else reply + ("exit 1\n" if failure == "failed-query" else "exit 0\n"))
+    result(invoke(binary, env, "moonraker", *args(root, "moonraker", "--yes")), 1, "install_moonraker")
+    assert conf.read_text() == "broken original\n" and list(conf.parent.iterdir()) == [conf]
+    assert not (root / "install.log").exists()
+    assert not any("apt-get" in c for c in calls(root))
+
+
+def test_failed_restart_of_active_moonraker_is_fatal(binary, host):
+    root, env = host
+    unit = root / "systemd/moonraker.service"
+    unit.write_text("previous unit\n")
+    env["KATANA_ALLOW_DESTRUCTIVE"] = "overwrite"
+    state_stub(root, """case "$1" in
+  show) printf 'LoadState=loaded\\nActiveState=active\\nUnitFileState=enabled\\n' ;;
+  is-enabled) echo enabled ;;
+  is-active) echo active ;;
+  restart) exit 1 ;;
+esac
+""")
+    detail = result(invoke(binary, env, "moonraker", *args(root, "moonraker", "--yes")), 1, "install_moonraker")
+    assert "restart" in detail and unit.read_text() == "previous unit\n"
+    assert "systemctl is-active --quiet moonraker" not in calls(root)

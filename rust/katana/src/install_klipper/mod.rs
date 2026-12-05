@@ -4,10 +4,12 @@
 //! written directly, system files only through the privileged adapter.
 mod system;
 
+use crate::install_path::{kind, resolved_destination};
 use crate::report::{Check, Report};
 use rustix::fs::{renameat_with, RenameFlags, CWD};
+use sha2::{Digest, Sha256};
 use std::collections::BTreeMap;
-use std::fs::{self, File, FileType, OpenOptions};
+use std::fs::{self, File, OpenOptions};
 use std::io::{ErrorKind, IsTerminal, Write};
 use std::os::unix::fs::{FileTypeExt, MetadataExt, OpenOptionsExt, PermissionsExt};
 use std::path::{Component as PathPart, Path, PathBuf};
@@ -335,14 +337,6 @@ fn take<'a>(
         .ok_or_else(|| format!("{flag} requires a value"))
 }
 
-fn kind(path: &Path) -> Result<Option<FileType>> {
-    match fs::symlink_metadata(path) {
-        Ok(meta) => Ok(Some(meta.file_type())),
-        Err(e) if e.kind() == ErrorKind::NotFound => Ok(None),
-        Err(e) => Err(format!("cannot inspect {}: {e}", path.display()).into()),
-    }
-}
-
 fn is_dir(path: &Path) -> bool {
     fs::metadata(path).is_ok_and(|m| m.is_dir())
 }
@@ -373,7 +367,7 @@ struct SystemFile {
     path: PathBuf,
     content: Vec<u8>,
     action: Action,
-    prior: Option<Vec<u8>>,
+    prior: Option<String>,
 }
 
 enum Conf {
@@ -387,7 +381,6 @@ struct Plan {
     create_env: bool,
     conf: Conf,
     polkit_dirs: Vec<PathBuf>,
-    polkit_created: Vec<PathBuf>,
     files: Vec<SystemFile>,
 }
 
@@ -397,77 +390,120 @@ fn backup_path(path: &Path) -> PathBuf {
     PathBuf::from(name)
 }
 
-enum Entry {
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum EntryKind {
     Missing,
-    File(Vec<u8>),
+    File,
+    Directory,
     Other,
 }
 
-fn privileged_test(sys: &dyn System, flag: &str, path: &Path) -> Result<bool> {
-    Ok(sys
-        .exec(&Cmd::sudo("test", 30 * SECOND).arg(flag).arg(path), false)?
-        .success)
+// One affirmative answer from the privileged process distinguishes absence
+// from a sudo failure. A directory link is usable as a parent only.
+const CLASSIFY: &str = r#"if [ -d "$1" ]; then echo directory
+elif [ -L "$1" ]; then echo other
+elif [ -f "$1" ]; then echo file
+elif [ -e "$1" ]; then echo other
+else
+    # Confirm the first missing component in a directory we can enumerate.
+    # An inaccessible ancestor or a failed lookup must not imply absence.
+    path=$1
+    while ! [ -d "${path%/*}/" ]; do path=${path%/*}; done
+    found=$(find "${path%/*}/" -mindepth 1 -maxdepth 1 -name "${path##*/}" -print) || exit 1
+    [ -z "$found" ] || exit 1
+    echo missing
+fi"#;
+
+fn entry_kind(sys: &dyn System, path: &Path) -> Result<EntryKind> {
+    match fs::symlink_metadata(path) {
+        Ok(m) if m.is_file() => Ok(EntryKind::File),
+        Ok(m) if m.is_dir() || (m.is_symlink() && is_dir(path)) => Ok(EntryKind::Directory),
+        Ok(_) => Ok(EntryKind::Other),
+        Err(e) if e.kind() == ErrorKind::NotFound => Ok(EntryKind::Missing),
+        Err(e) if e.kind() == ErrorKind::PermissionDenied => {
+            let out = sys.exec(
+                &Cmd::sudo("sh", FILE_OP)
+                    .args(["-c", CLASSIFY, "sh"])
+                    .arg(path),
+                true,
+            )?;
+            match (out.status.success(), out.stdout.trim()) {
+                (true, "missing") => Ok(EntryKind::Missing),
+                (true, "file") => Ok(EntryKind::File),
+                (true, "directory") => Ok(EntryKind::Directory),
+                (true, "other") => Ok(EntryKind::Other),
+                _ => fail(format!(
+                    "cannot inspect {} ({})",
+                    path.display(),
+                    out.status
+                )),
+            }
+        }
+        Err(e) => fail(format!("cannot inspect {}: {e}", path.display())),
+    }
 }
 
-// Debian's polkitd keeps /etc/polkit-1/rules.d readable only by its own
-// account. Where the invoking user may not look, the read-only inspection
-// asks the privileged adapter (test, cat) instead of guessing.
-fn entry(sys: &dyn System, path: &Path) -> Result<Entry> {
-    let denied = match fs::symlink_metadata(path) {
-        Ok(m) if m.is_file() => match fs::read(path) {
-            Ok(bytes) => return Ok(Entry::File(bytes)),
-            Err(e) if e.kind() == ErrorKind::PermissionDenied => true,
-            Err(e) => return fail(format!("cannot read {}: {e}", path.display())),
-        },
-        Ok(_) => return Ok(Entry::Other),
-        Err(e) if e.kind() == ErrorKind::NotFound => return Ok(Entry::Missing),
-        Err(e) if e.kind() == ErrorKind::PermissionDenied => true,
-        Err(e) => return fail(format!("cannot inspect {}: {e}", path.display())),
-    };
-    debug_assert!(denied);
-    if privileged_test(sys, "-L", path)? {
-        return Ok(Entry::Other);
+// Compare the whole file even when it is private, binary or larger than the
+// command adapter's output limit. The backup remains the source for restore.
+fn existing_digest(sys: &dyn System, path: &Path) -> Result<Option<String>> {
+    match entry_kind(sys, path)? {
+        EntryKind::Missing => return Ok(None),
+        EntryKind::File => {}
+        _ => {
+            return fail(format!(
+                "{} is a symlink or special file (masked or linked?); refusing to change it",
+                path.display()
+            ))
+        }
     }
-    if !privileged_test(sys, "-e", path)? {
-        return Ok(Entry::Missing);
+    match File::open(path) {
+        Ok(mut file) => {
+            let mut hash = Sha256::new();
+            std::io::copy(&mut file, &mut hash)?;
+            Ok(Some(format!("{:x}", hash.finalize())))
+        }
+        Err(e) if e.kind() == ErrorKind::PermissionDenied => {
+            let out = sys.exec(&Cmd::sudo("sha256sum", FILE_OP).arg("--").arg(path), true)?;
+            let digest = out.stdout.split_whitespace().next().unwrap_or("");
+            if !out.status.success()
+                || digest.len() != 64
+                || !digest.bytes().all(|b| b.is_ascii_hexdigit())
+            {
+                return fail(format!("cannot hash {} ({})", path.display(), out.status));
+            }
+            Ok(Some(digest.to_owned()))
+        }
+        Err(e) => fail(format!("cannot read {}: {e}", path.display())),
     }
-    if !privileged_test(sys, "-f", path)? {
-        return Ok(Entry::Other);
+}
+
+fn check_backup(sys: &dyn System, path: &Path) -> Result<()> {
+    let backup = backup_path(path);
+    if !matches!(
+        entry_kind(sys, &backup)?,
+        EntryKind::Missing | EntryKind::File
+    ) {
+        return fail(format!(
+            "backup destination {} is not a regular file",
+            backup.display()
+        ));
     }
-    let out = sys.exec(&Cmd::sudo("cat", 30 * SECOND).arg("--").arg(path), true)?;
-    if !out.success {
-        return fail(format!("cannot read {} ({})", path.display(), out.status));
-    }
-    Ok(Entry::File(out.stdout.into_bytes()))
+    Ok(())
 }
 
 // A unit or rule that is a symlink is masked or linked elsewhere; changing
 // its target is never part of an install.
 fn system_file(sys: &dyn System, path: PathBuf, content: String) -> Result<SystemFile> {
     let content = content.into_bytes();
-    let (action, prior) = match entry(sys, &path)? {
-        Entry::Missing => (Action::Create, None),
-        Entry::File(prior) => {
-            let action = if prior == content {
-                Action::Keep
-            } else {
-                Action::Replace
-            };
-            (action, Some(prior))
-        }
-        Entry::Other => {
-            return fail(format!(
-                "{} is a symlink or special file (masked or linked?); refusing to change it",
-                path.display()
-            ))
+    let prior = existing_digest(sys, &path)?;
+    let action = match &prior {
+        None => Action::Create,
+        Some(hash) if *hash == format!("{:x}", Sha256::digest(&content)) => Action::Keep,
+        Some(_) => {
+            check_backup(sys, &path)?;
+            Action::Replace
         }
     };
-    if action == Action::Replace && matches!(entry(sys, &backup_path(&path))?, Entry::Other) {
-        return fail(format!(
-            "backup destination {} is not a regular file",
-            backup_path(&path).display()
-        ));
-    }
     Ok(SystemFile {
         path,
         content,
@@ -480,8 +516,7 @@ fn checkout_complete(c: Component, dir: &Path) -> bool {
     c.checkout_files().iter().all(|f| dir.join(f).is_file())
 }
 
-// Read-only. Runs `id` to resolve --user; touches nothing else outside the
-// process.
+// Read-only preflight for both plan and apply.
 fn inspect(o: &Options, sys: &dyn System, overwrite: bool) -> Result<Plan> {
     let c = o.component;
     let euid = sys.euid();
@@ -492,14 +527,14 @@ fn inspect(o: &Options, sys: &dyn System, overwrite: bool) -> Result<Plan> {
         &Cmd::new("id", 10 * SECOND).args(["-u", "--", o.user.as_str()]),
         true,
     )?;
-    if !id.success || id.stdout.trim().parse::<u32>().ok() != Some(euid) {
+    if !id.status.success() || id.stdout.trim().parse::<u32>().ok() != Some(euid) {
         return fail(format!("--user {} is not the invoking account", o.user));
     }
     match fs::metadata(&o.home) {
         Ok(m) if m.is_dir() && m.uid() == euid => {}
         _ => return fail("--home must be a directory owned by the invoking account"),
     }
-    let home = fs::canonicalize(&o.home)?;
+    check_log_destination(o)?;
     let repo = o.repo();
     let clone = match kind(&repo)? {
         None => true,
@@ -526,21 +561,14 @@ fn inspect(o: &Options, sys: &dyn System, overwrite: bool) -> Result<Plan> {
     };
     // Resolve the data directory through existing ancestors so that a
     // symlink cannot place it inside the checkout or virtualenv.
-    let resolved = o
-        .data_dir
-        .ancestors()
-        .find(|p| p.exists())
-        .map(|p| -> Result<PathBuf> { Ok(fs::canonicalize(p)?.join(o.data_dir.strip_prefix(p)?)) })
-        .ok_or("--data-dir has no existing ancestor")??;
-    for owned in [c.name(), c.env_name()] {
-        let owned = home.join(owned);
-        if overlaps(&resolved, &owned) {
-            return fail("--data-dir resolves into the checkout or virtualenv");
-        }
-    }
+    let owned = [resolved_destination(&repo)?, resolved_destination(&env)?];
     let data = std::iter::once(o.data_dir.clone())
         .chain(c.data_subdirs().iter().map(|d| o.data_dir.join(d)));
     for dir in data {
+        let resolved = resolved_destination(&dir)?;
+        if owned.iter().any(|p| overlaps(&resolved, p)) {
+            return fail("--data-dir resolves into the checkout or virtualenv");
+        }
         if kind(&dir)?.is_some() && !is_dir(&dir) {
             return fail(format!("{} exists and is not a directory", dir.display()));
         }
@@ -570,18 +598,18 @@ fn inspect(o: &Options, sys: &dyn System, overwrite: bool) -> Result<Plan> {
             }
         }
     };
-    check_log_file(&o.log_file)?;
     if !is_dir(&o.systemd_dir) {
         return fail(format!(
             "systemd unit directory {} does not exist",
             o.systemd_dir.display()
         ));
     }
-    let mut files = vec![system_file(sys, o.unit_path(), o.unit())?];
+    let unit = system_file(sys, o.unit_path(), o.unit())?;
+    let creating_unit = unit.action == Action::Create;
+    let mut files = vec![unit];
     let mut polkit_dirs = Vec::new();
-    let mut polkit_created: Vec<PathBuf> = Vec::new();
     if let Some(dir) = &o.polkit_dir {
-        if (kind(dir)?.is_some() && !is_dir(dir)) || !dir.parent().is_some_and(is_dir) {
+        if entry_kind(sys, dir.parent().ok_or("missing polkit parent")?)? != EntryKind::Directory {
             return fail(format!(
                 "{} is not a usable polkit directory",
                 dir.display()
@@ -589,18 +617,15 @@ fn inspect(o: &Options, sys: &dyn System, overwrite: bool) -> Result<Plan> {
         }
         for (parent, path, template) in o.polkit_files() {
             for d in parent.ancestors().take_while(|d| d.starts_with(dir)) {
-                match kind(d)? {
-                    Some(_) if !is_dir(d) => {
+                match entry_kind(sys, d)? {
+                    EntryKind::Other | EntryKind::File => {
                         return fail(format!("{} exists and is not a directory", d.display()))
                     }
-                    None if !polkit_created.iter().any(|c| c == d) => {
-                        polkit_created.push(d.to_owned())
+                    EntryKind::Missing if !polkit_dirs.iter().any(|dir| dir == d) => {
+                        polkit_dirs.push(d.to_owned());
                     }
                     _ => {}
                 }
-            }
-            if !is_dir(&parent) {
-                polkit_dirs.push(parent);
             }
             files.push(system_file(
                 sys,
@@ -620,14 +645,56 @@ fn inspect(o: &Options, sys: &dyn System, overwrite: bool) -> Result<Plan> {
             replaced.join(", ")
         ));
     }
+    service_state(sys, &o.service, creating_unit)?;
+    polkit_dirs.sort_by_key(|dir| dir.components().count());
     Ok(Plan {
         clone,
         create_env,
         conf,
         polkit_dirs,
-        polkit_created,
         files,
     })
+}
+
+// A kept config can itself be a dangling symlink. Resolve that target too:
+// opening a new log at its destination would make the config point at the log.
+fn config_destination(mut path: PathBuf) -> Result<PathBuf> {
+    for _ in 0..40 {
+        if !kind(&path)?.is_some_and(|t| t.is_symlink()) {
+            return resolved_destination(&path);
+        }
+        path = path
+            .parent()
+            .ok_or("missing config parent")?
+            .join(fs::read_link(&path)?);
+    }
+    fail("too many symlinks in configuration path")
+}
+
+fn check_log_destination(o: &Options) -> Result<PathBuf> {
+    check_log_file(&o.log_file)?;
+    let log = resolved_destination(&o.log_file)?;
+    for dir in [o.repo(), o.env(), o.systemd_dir.clone()]
+        .into_iter()
+        .chain(o.polkit_dir.clone())
+    {
+        if log.starts_with(resolved_destination(&dir)?) {
+            return fail("--log-file is inside a managed directory");
+        }
+    }
+    let dir = resolved_destination(&o.data_dir.join("config"))?;
+    let log_meta = fs::metadata(&log).ok();
+    for name in ["printer.cfg", "moonraker.conf"] {
+        let config = config_destination(dir.join(name))?;
+        if log == config
+            || log_meta.as_ref().is_some_and(|a| {
+                fs::metadata(&config).is_ok_and(|b| (a.dev(), a.ino()) == (b.dev(), b.ino()))
+            })
+        {
+            return fail("--log-file aliases an instance configuration file");
+        }
+    }
+    Ok(log)
 }
 
 // The log receives apt, git and pip output. It is opened without following
@@ -698,15 +765,58 @@ fn describe(o: &Options, plan: &Plan) -> String {
 struct Transaction<'a> {
     o: &'a Options,
     sys: &'a dyn System,
-    written: Vec<(PathBuf, Option<Vec<u8>>)>,
-    prior_enabled: String,
-    prior_active: bool,
+    // Replaced files retain their cp -p backups; created files have none.
+    written: Vec<(PathBuf, Option<PathBuf>)>,
+    prior: ServiceState,
     enabled_by_us: bool,
     restarted: bool,
-    /// Directories created by `mkdir -p`, removed again (if empty) on rollback.
+    /// Directories created exclusively by this transaction.
     created_dirs: Vec<PathBuf>,
-    /// (preserved original, regenerated config) to swap back on rollback.
-    conf_restore: Option<(PathBuf, PathBuf)>,
+    /// Original Moonraker config to restore on rollback.
+    conf_restore: Option<ConfigSwap>,
+}
+
+struct ConfigSwap {
+    backup: PathBuf,
+    path: PathBuf,
+    published: bool,
+}
+
+impl ConfigSwap {
+    fn restore(&self) -> Result<()> {
+        let flags = if self.published {
+            RenameFlags::empty()
+        } else {
+            RenameFlags::NOREPLACE
+        };
+        renameat_with(CWD, &self.backup, CWD, &self.path, flags).map_err(|e| {
+            format!(
+                "cannot restore {} from {}: {e}",
+                self.path.display(),
+                self.backup.display()
+            )
+            .into()
+        })
+    }
+}
+
+// link(1) publishes the completed inode exclusively, including against a
+// concurrent symlink or directory. Only a successful link transfers ownership.
+const PUBLISH_NEW: &str = r#"set -eu
+tmp=$(mktemp "${1}.katana-XXXXXXXX") || exit 1
+trap 'rm -f -- "$tmp"' EXIT
+cat > "$tmp"
+chmod 0644 "$tmp"
+link "$tmp" "$1""#;
+
+fn copy_preserved(sys: &dyn System, from: &Path, to: &Path) -> Result<()> {
+    run(
+        sys,
+        Cmd::sudo("cp", FILE_OP)
+            .args(["-p", "--"])
+            .arg(from)
+            .arg(to),
+    )
 }
 
 const SYSTEMCTL: Duration = Duration::from_secs(120);
@@ -720,18 +830,85 @@ impl Transaction<'_> {
         )
     }
 
-    fn write(&mut self, path: &Path, content: &[u8], prior: Option<Vec<u8>>) -> Result<()> {
-        if prior.is_some() {
-            run(
-                self.sys,
-                Cmd::sudo("cp", FILE_OP)
-                    .args(["-p", "--"])
-                    .arg(path)
-                    .arg(backup_path(path)),
-            )?;
+    fn write(&mut self, file: &SystemFile) -> Result<()> {
+        let path = &file.path;
+        if file.action == Action::Create && *path == self.o.unit_path() {
+            service_state(self.sys, &self.o.service, true)?;
         }
-        self.written.push((path.to_owned(), prior));
-        put(self.sys, path, content)
+        if existing_digest(self.sys, path)? != file.prior {
+            return fail(format!("{} changed during installation", path.display()));
+        }
+        match file.action {
+            Action::Keep => Ok(()),
+            Action::Create => {
+                run(
+                    self.sys,
+                    Cmd::sudo("sh", FILE_OP)
+                        .args(["-c", PUBLISH_NEW, "sh"])
+                        .arg(path)
+                        .input(&file.content),
+                )?;
+                self.written.push((path.clone(), None));
+                Ok(())
+            }
+            Action::Replace => {
+                check_backup(self.sys, path)?;
+                let backup = backup_path(path);
+                copy_preserved(self.sys, path, &backup)?;
+                if existing_digest(self.sys, &backup)? != file.prior
+                    || existing_digest(self.sys, path)? != file.prior
+                {
+                    return fail(format!("{} changed while backing it up", path.display()));
+                }
+                self.written.push((path.clone(), Some(backup)));
+                put(self.sys, path, &file.content)
+            }
+        }
+    }
+
+    fn configure(&mut self, conf: &Conf, now: u64, warnings: &mut Vec<String>) -> Result<String> {
+        let o = self.o;
+        let config = o.config_path();
+        match (conf, o.component) {
+            (Conf::Keep, _) => Ok(format!("kept {}", config.display())),
+            (Conf::Create, Component::Klipper) => {
+                let action = if create_new(&config, PRINTER_CFG)? {
+                    "created"
+                } else {
+                    "kept"
+                };
+                Ok(format!("{action} {}", config.display()))
+            }
+            (Conf::Create, Component::Moonraker) => {
+                if !create_new(&config, &o.moonraker_conf())? {
+                    return fail(format!("{} appeared during installation", config.display()));
+                }
+                Ok(format!("created {}", config.display()))
+            }
+            (Conf::Regenerate(findings), _) => {
+                // Finish writing before moving the original. After that rename,
+                // every exit passes through rollback with the backup path known.
+                let mut staged = tempfile::Builder::new()
+                    .permissions(fs::Permissions::from_mode(0o644))
+                    .tempfile_in(config.parent().ok_or("missing config parent")?)?;
+                staged.write_all(o.moonraker_conf().as_bytes())?;
+                let broken = config.with_extension(format!("conf.broken.{now}"));
+                renameat_with(CWD, &config, CWD, &broken, RenameFlags::NOREPLACE)
+                    .map_err(|e| format!("cannot preserve the broken Moonraker config: {e}"))?;
+                let swap = self.conf_restore.insert(ConfigSwap {
+                    backup: broken,
+                    path: config,
+                    published: false,
+                });
+                staged.persist_noclobber(&swap.path)?;
+                swap.published = true;
+                warnings.push(format!(
+                    "existing moonraker.conf was invalid ({findings}); kept as {}",
+                    swap.backup.display()
+                ));
+                Ok(format!("regenerated {}", swap.path.display()))
+            }
+        }
     }
 
     // Undo in reverse: leave the service as it was, then restore files.
@@ -748,7 +925,7 @@ impl Transaction<'_> {
                 errors.push(e.to_string());
             }
         };
-        if (self.restarted || unit_new) && !self.prior_active {
+        if (self.restarted || unit_new) && !self.prior.active {
             note(self.systemctl("stop"));
         }
         if self.enabled_by_us {
@@ -756,27 +933,21 @@ impl Transaction<'_> {
         }
         for (path, prior) in self.written.iter().rev() {
             note(match prior {
-                Some(bytes) => put(self.sys, path, bytes),
+                Some(backup) => copy_preserved(self.sys, backup, path),
                 None => run(
                     self.sys,
                     Cmd::sudo("rm", FILE_OP).args(["-f", "--"]).arg(path),
                 ),
             });
         }
-        let mut created = self.created_dirs.clone();
-        created.sort_by_key(|d| std::cmp::Reverse(d.as_os_str().len()));
-        for dir in created {
+        for dir in self.created_dirs.iter().rev() {
             note(run(
                 self.sys,
                 Cmd::sudo("rmdir", FILE_OP).arg("--").arg(dir),
             ));
         }
-        if let Some((broken, config)) = &self.conf_restore {
-            note(
-                fs::remove_file(config)
-                    .and_then(|()| fs::rename(broken, config))
-                    .map_err(|e| format!("cannot restore {}: {e}", config.display()).into()),
-            );
+        if let Some(swap) = &self.conf_restore {
+            note(swap.restore());
         }
         if !self.written.is_empty() {
             note(run(
@@ -784,7 +955,13 @@ impl Transaction<'_> {
                 Cmd::sudo("systemctl", SYSTEMCTL).arg("daemon-reload"),
             ));
         }
-        if self.prior_active && (unit_changed || self.restarted) {
+        if self.enabled_by_us && self.prior.enablement == Enablement::Runtime {
+            note(run(
+                self.sys,
+                Cmd::sudo("systemctl", SYSTEMCTL).args(["--runtime", "enable", &self.o.service]),
+            ));
+        }
+        if self.prior.active && (unit_changed || self.restarted) {
             note(self.systemctl("restart"));
         }
         if errors.is_empty() {
@@ -793,8 +970,7 @@ impl Transaction<'_> {
             let backups: Vec<String> = self
                 .written
                 .iter()
-                .filter(|(_, prior)| prior.is_some())
-                .map(|(p, _)| backup_path(p).display().to_string())
+                .filter_map(|(_, backup)| backup.as_ref().map(|p| p.display().to_string()))
                 .collect();
             format!(
                 "{cause}; rollback incomplete: {}{}",
@@ -821,12 +997,61 @@ fn put(sys: &dyn System, path: &Path, content: &[u8]) -> Result<()> {
     )
 }
 
-fn query(sys: &dyn System, verb: &str, service: &str) -> Result<String> {
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Enablement {
+    Disabled,
+    Runtime,
+    PersistentOrImplicit,
+}
+struct ServiceState {
+    active: bool,
+    enablement: Enablement,
+}
+
+// Unlike is-enabled, show supplies an explicit LoadState even for an absent
+// unit. An empty reply or an unrecognised state cannot authorise rollback.
+fn service_state(sys: &dyn System, service: &str, creating: bool) -> Result<ServiceState> {
     let out = sys.exec(
-        &Cmd::new("systemctl", 30 * SECOND).args([verb, service]),
+        &Cmd::new("systemctl", 30 * SECOND).args([
+            "show",
+            "--all",
+            "--property=LoadState,UnitFileState,ActiveState",
+            service,
+        ]),
         true,
     )?;
-    Ok(out.stdout.trim().to_owned())
+    let value = |key| out.stdout.lines().find_map(|line| line.strip_prefix(key));
+    let missing = value("LoadState=") == Some("not-found");
+    if !out.status.success() && !(missing && out.status.code() == Some(4)) {
+        return fail(format!("cannot inspect service {service} ({})", out.status));
+    }
+    if creating && value("LoadState=") == Some("loaded") {
+        return fail(format!(
+            "refusing to shadow the existing systemd unit {service}"
+        ));
+    }
+    if !missing && value("LoadState=") != Some("loaded") {
+        return fail(format!(
+            "unknown or unusable load state for service {service}"
+        ));
+    }
+    let enablement = match value("UnitFileState=") {
+        Some("" | "not-found") if missing => Enablement::Disabled,
+        Some("disabled" | "bad") => Enablement::Disabled,
+        Some("enabled-runtime") => Enablement::Runtime,
+        Some("enabled" | "static" | "indirect" | "generated") => Enablement::PersistentOrImplicit,
+        _ => return fail(format!("unknown enablement for service {service}")),
+    };
+    let active = match value("ActiveState=") {
+        Some("active" | "activating" | "reloading") => true,
+        Some("inactive" | "failed") => false,
+        _ => {
+            return fail(format!(
+                "unknown or changing activity state for service {service}"
+            ))
+        }
+    };
+    Ok(ServiceState { active, enablement })
 }
 
 fn create_new(path: &Path, content: &str) -> Result<bool> {
@@ -877,6 +1102,7 @@ fn install(o: &Options, sys: &dyn System, overwrite: bool, now: u64) -> Result<S
         },
     )?;
     let plan = inspect(o, sys, overwrite)?;
+    sys.open_log(&check_log_destination(o)?)?;
     let mut warnings = Vec::new();
 
     sys.progress(&format!("installing {} system packages", c.label()));
@@ -993,86 +1219,39 @@ fn install(o: &Options, sys: &dyn System, overwrite: bool, now: u64) -> Result<S
         return Err(cause);
     }
 
+    // Provisioning can take hours. Record the current rollback state before
+    // touching instance data or publishing system files.
+    let prior = service_state(sys, &o.service, plan.files[0].action == Action::Create)?;
     for dir in std::iter::once(o.data_dir.clone())
         .chain(c.data_subdirs().iter().map(|d| o.data_dir.join(d)))
     {
         fs::create_dir_all(&dir).map_err(|e| format!("cannot create {}: {e}", dir.display()))?;
     }
-    let config = o.config_path();
-    let mut conf_restore = None;
-    let conf_note = match (&plan.conf, c) {
-        (Conf::Keep, _) => format!("kept {}", config.display()),
-        (Conf::Create, Component::Klipper) => {
-            if create_new(&config, PRINTER_CFG)? {
-                format!("created {}", config.display())
-            } else {
-                format!("kept {}", config.display())
-            }
-        }
-        (Conf::Create, Component::Moonraker) => {
-            if !create_new(&config, &o.moonraker_conf())? {
-                return fail(format!("{} appeared during installation", config.display()));
-            }
-            format!("created {}", config.display())
-        }
-        (Conf::Regenerate(findings), _) => {
-            let mut broken = config.as_os_str().to_owned();
-            broken.push(format!(".broken.{now}"));
-            renameat_with(
-                CWD,
-                &config,
-                CWD,
-                Path::new(&broken),
-                RenameFlags::NOREPLACE,
-            )
-            .map_err(|e| format!("cannot preserve the broken Moonraker config: {e}"))?;
-            if !create_new(&config, &o.moonraker_conf())? {
-                return fail(format!("{} appeared during installation", config.display()));
-            }
-            conf_restore = Some((PathBuf::from(&broken), config.clone()));
-            warnings.push(format!(
-                "existing moonraker.conf was invalid ({findings}); kept as {}",
-                Path::new(&broken).display()
-            ));
-            format!("regenerated {}", config.display())
-        }
-    };
-
     let mut tx = Transaction {
         o,
         sys,
         written: Vec::new(),
-        prior_enabled: query(sys, "is-enabled", &o.service)?,
-        // An auto-restarting or reloading unit counts as running.
-        prior_active: matches!(
-            query(sys, "is-active", &o.service)?.as_str(),
-            "active" | "activating" | "reloading"
-        ),
+        prior,
         enabled_by_us: false,
         restarted: false,
         created_dirs: Vec::new(),
-        conf_restore,
+        conf_restore: None,
     };
-    let activation = (|| -> Result<()> {
-        if !plan.polkit_dirs.is_empty() {
-            run(
-                sys,
-                Cmd::sudo("mkdir", FILE_OP)
-                    .args(["-p", "--"])
-                    .args(plan.polkit_dirs.iter().map(|d| d.as_os_str().to_owned())),
-            )?;
-            tx.created_dirs = plan.polkit_created.clone();
+    let activation = (|| -> Result<String> {
+        let conf_note = tx.configure(&plan.conf, now, &mut warnings)?;
+        for dir in &plan.polkit_dirs {
+            if entry_kind(sys, dir)? != EntryKind::Directory {
+                run(sys, Cmd::sudo("mkdir", FILE_OP).arg("--").arg(dir))?;
+                tx.created_dirs.push(dir.clone());
+            }
         }
         sys.progress("installing systemd unit");
-        for f in plan.files.iter().filter(|f| f.action != Action::Keep) {
-            tx.write(&f.path, &f.content, f.prior.clone())?;
+        for f in &plan.files {
+            tx.write(f)?;
         }
         run(sys, Cmd::sudo("systemctl", SYSTEMCTL).arg("daemon-reload"))?;
         // Set before the call: a failing enable may still have created links.
-        tx.enabled_by_us = matches!(
-            tx.prior_enabled.as_str(),
-            "disabled" | "not-found" | "bad" | ""
-        );
+        tx.enabled_by_us = tx.prior.enablement != Enablement::PersistentOrImplicit;
         tx.systemctl("enable")
             .map_err(|e| format!("could not enable {}: {e}", o.service))?;
         tx.restarted = true;
@@ -1084,8 +1263,9 @@ fn install(o: &Options, sys: &dyn System, overwrite: bool, now: u64) -> Result<S
                     "{} did not start yet (expected until printer.cfg and MCU are in place): {e}",
                     o.service
                 )),
-                // Reported by the health check below.
-                Component::Moonraker => warnings.push(format!("restart reported: {e}")),
+                Component::Moonraker => {
+                    return fail(format!("could not restart {}: {e}", o.service))
+                }
             }
         }
         if c == Component::Moonraker {
@@ -1101,9 +1281,13 @@ fn install(o: &Options, sys: &dyn System, overwrite: bool, now: u64) -> Result<S
                     ]),
                     false,
                 )?;
-                streak = if active.success { streak + 1 } else { 0 };
+                streak = if active.status.success() {
+                    streak + 1
+                } else {
+                    0
+                };
                 if streak >= HEALTH_STABLE_POLLS {
-                    return Ok(());
+                    return Ok(conf_note);
                 }
             }
             let journal = sys
@@ -1124,11 +1308,9 @@ fn install(o: &Options, sys: &dyn System, overwrite: bool, now: u64) -> Result<S
                 journal.trim_end()
             ));
         }
-        Ok(())
+        Ok(conf_note)
     })();
-    if let Err(cause) = activation {
-        return Err(tx.rollback(cause));
-    }
+    let conf_note = activation.map_err(|cause| tx.rollback(cause))?;
 
     let replaced: Vec<String> = plan
         .files
@@ -1185,15 +1367,7 @@ pub fn run_command(o: &Options) -> Report {
     let now = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .map_or(0, |d| d.as_secs());
-    let outcome = if o.yes && !o.dry_run {
-        open_log(&o.log_file).and_then(|log| {
-            *host.log.borrow_mut() = Some(log);
-            install(o, &host, overwrite, now)
-        })
-    } else {
-        install(o, &host, overwrite, now)
-    };
-    report(o, outcome)
+    report(o, install(o, &host, overwrite, now))
 }
 
 fn report(o: &Options, outcome: Result<String>) -> Report {

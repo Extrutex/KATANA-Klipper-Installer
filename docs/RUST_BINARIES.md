@@ -126,10 +126,16 @@ will own the services; root is refused.
   (letters, digits, `._+@-`, `/`); the log path only has to be absolute. The
   checkout and virtualenv are `<home>/klipper` + `<home>/klippy-env` and
   `<home>/moonraker` + `<home>/moonraker-env`, as in the Bash module. The data
-  directory must not overlap them, also after resolving symlinks.
-- `--dry-run` runs only the `id` lookup and, where the invoking user may not
-  read a system directory (Debian's polkitd keeps `/etc/polkit-1/rules.d`
-  private), `sudo test` and `sudo cat` on the files concerned. It reports whether the checkout is
+  directory and its managed subdirectories must remain outside both resolved
+  trees. The log may be a separate file in the data directory. Both commands
+  reject a log that resolves to either instance config or inside a managed
+  checkout, virtualenv, systemd or polkit directory.
+- `--dry-run` reads the account with `id` and the effective service state with
+  `systemctl show`. Where ordinary file inspection gets permission denied, a
+  privileged probe classifies the entry and `sha256sum` reads private files.
+  Unknown file or service state blocks the plan. Creating a local unit that
+  would shadow a loaded service is refused, including with overwrite consent.
+  The plan reports whether the checkout is
   cloned or reused, whether the virtualenv is created, what happens to
   `printer.cfg`/`moonraker.conf` and whether the unit and polkit files are
   created, kept or replaced. A directory that is not a complete checkout, a
@@ -138,7 +144,9 @@ will own the services; root is refused.
 - Applying needs `--yes`. A unit or polkit file whose content differs from the
   rendered one additionally needs the `overwrite` token in
   `KATANA_ALLOW_DESTRUCTIVE`; the previous file is copied to
-  `<file>.katana-bak` before it is replaced. Identical files are not written.
+  `<file>.katana-bak` before it is replaced. Apply rechecks each destination
+  after provisioning. It keeps identical files and publishes new files with
+  an exclusive hard link from a completed temporary file.
 - Steps: `apt-get update` (failure is a warning) and `apt-get install`, both
   with apt's `DPkg::Lock::Timeout=60` (a failed Klipper toolchain install is
   fatal, missing Moonraker packages are a warning, as in Bash); `git clone`
@@ -158,20 +166,25 @@ will own the services; root is refused.
   pip 3600 s (60 s socket timeout, no input), systemctl 120 s. Privileged
   commands run as `sudo -- timeout -k 10 <deadline> <program>`, so the root
   process itself is terminated; the binary's own deadline is 30 s longer.
-  Unprivileged commands receive SIGTERM, then SIGKILL after 10 s. Either way
-  the step fails; a timed-out Moonraker package install is fatal.
+  On timeout the installer sends SIGTERM to the unprivileged process group.
+  It sends SIGKILL to remaining group members when the leader exits or after
+  ten seconds. The step fails; a timed-out Moonraker package install is fatal.
 - Rollback: a failed clone leaves nothing at the final path. A virtualenv
   created by the run is removed when it or the requirements fail; an existing
-  one is left as found. After the first system file is written, a failure of a
-  later write, `daemon-reload`, `enable` or the Moonraker health check (the unit must be
-  active in three consecutive one-second polls within 15 s; otherwise the last
-  15 journal lines go into the report) stops a service that was not running
-  before (`active`, `activating` and `reloading` count as running), disables
-  the unit when it was `disabled`, `bad` or unknown before the run, restores
-  replaced files from memory, removes new files and the polkit directories the
-  run created, puts a regenerated `moonraker.conf` back to the original,
-  reloads systemd and restarts a service that was running before. A complete
-  clone and an installed virtualenv are kept.
+  one is left as found. Before changing instance data, apply snapshots the
+  service state. It stages a regenerated Moonraker config before moving the
+  original and tracks its backup from that rename onward. A failed system file
+  write, daemon reload, enable, Moonraker restart or health check triggers
+  rollback. Moonraker must stay active for three consecutive one-second polls
+  within 15 seconds after a successful restart. An expired health check includes
+  the last 15 journal lines in the report.
+  Rollback stops a newly started service, removes persistent links added by
+  enable, and restores runtime-only enablement where applicable. It restores
+  replaced units and rules with `cp -p` from their backups, removes new
+  system files and empty polkit directories it created, and restores the
+  original regenerated config. It reloads systemd after system file changes
+  and restarts a previously running service when needed. A complete clone
+  and an installed virtualenv are kept.
   If rollback itself fails, the report says so and names the `.katana-bak`
   copies.
 - Output of apt, git and pip and one progress line per step go to

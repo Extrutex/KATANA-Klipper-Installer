@@ -463,8 +463,8 @@ engine variants and `do_update_klipper`/`do_update_moonraker` are not ported.
 
 - Rust: recording fakes for every external program (`id`, apt-get, git,
   virtualenv, pip, sudo tee/chmod/cp/rm/mkdir, systemctl, journalctl). They
-  cover the exact Bash command sequence for a fresh Klipper and Moonraker
-  install, plan without side effects, idempotent reruns, dependency, clone,
+  cover the installer command sequence for fresh Klipper and Moonraker
+  instances, plan without side effects, idempotent reruns, dependency, clone,
   timeout, incomplete-clone, virtualenv and pip failures, foreign directories,
   account checks, overwrite consent with backup, enable and health-check
   rollback for new and replaced units (including restart of a previously
@@ -489,21 +489,20 @@ engine variants and `do_update_klipper`/`do_update_moonraker` are not ported.
 
 ### Review findings and corrections
 
-An independent review of the first revision found no path that reports a
-failed install as success and no way around the `overwrite` consent. It
-raised eight points; all are addressed with regression cases:
+The first review led to the changes below. The second round identified
+additional consent, activation and rollback failures in that revision.
 
 - The health check now requires three consecutive active polls (fixture: a
   service that crashes after two polls).
 - Debian's polkitd keeps `/etc/polkit-1/rules.d` readable only by its own
-  account. Inspection falls back to `sudo test`/`sudo cat` on permission
+  account. The first revision fell back to `sudo test`/`sudo cat` on permission
   errors (fixture: a mode-000 rules directory with a changed and an identical
   rule). This behaviour of the real package is from review knowledge and is
   not verified on a Pi here.
-- Rollback disables the unit when it was `disabled`, `bad` or unknown before,
-  decided before `enable` runs so that a failing `enable` that created links
-  is undone. It removes polkit directories the run created and treats
-  `activating`/`reloading` as previously running.
+- The first revision armed rollback before calling `enable` so it could undo
+  links left by a failed call. It treated disabled, bad and unknown states
+  alike. It also removed polkit directories created by the run and counted
+  activating or reloading services as previously running.
 - Deadlines of privileged commands are enforced by `timeout(1)` under sudo, so
   the root process is killed rather than only sudo; a timed-out Moonraker
   package install is fatal. The `timeout` wrapper is checked through the
@@ -512,7 +511,7 @@ raised eight points; all are addressed with regression cases:
   parity, see above); a regenerated `moonraker.conf` is restored on rollback;
   a cleanup inspection error no longer hides the pip error.
 
-### Local verification of step 4
+### Local verification after the first step-4 review
 
 The native format check, Clippy on all targets with warnings denied, all 100
 Rust tests (under `umask 0022` and `0002`) and the offline release build
@@ -539,3 +538,67 @@ Not verified: a real `git clone`, PyPI, apt, sudo, systemd or polkit; the
 `/etc/polkit-1/rules.d` on Raspberry Pi OS; Moonraker actually serving on the
 port; hosted CI and QEMU for this revision; and any Raspberry Pi run. The
 Bash installer remains the default and the fallback.
+
+### Second step-4 review round
+
+- Apply rechecks every unit and rule against its inspected contents, including
+  files it plans to keep. New files are staged in the destination directory
+  and published with an exclusive hard link. Rollback takes ownership only
+  after publication succeeds. Release fixtures edit a rule during provisioning
+  in each of the create, keep and replace cases, and create a competing unit
+  at the publication call.
+- Private polkit ancestors and files use the same privileged classification
+  on permission denial. The installer requires an explicit successful result
+  and compares complete file digests. Fixtures cover denied sudo at a private
+  leaf and an existing rule below a private intermediate `localauthority`.
+- Plan and apply check the resolved log destination against both instance
+  configs and protected directories before opening the log. A separate data
+  directory log remains usable. Data overlap checks also resolve the checkout,
+  virtualenv and each managed data subdirectory. Fixtures exercise symlinked
+  checkout and virtualenv targets, config directories and log parents.
+- Both commands inspect the effective systemd service. A missing local unit
+  that would shadow a loaded service is refused even with overwrite consent.
+  Unknown load, enablement or activity blocks installation. Apply snapshots
+  service state again after provisioning and before changing instance data.
+  Fixtures cover a vendor unit, a failed bus lookup and unrecognised states.
+- Rollback restores replacements from the `cp -p` backup. A release fixture
+  compares every byte and the mode of a 75 KiB private binary unit after a
+  forced enable failure, with ordinary and privileged inspection. A failed activation also undoes persistent enablement
+  and restores the previous runtime-only enablement.
+- Moonraker stages its complete replacement config before renaming the original
+  and records the recovery path immediately after the rename. Regressions
+  exercise a service-query timeout and a file-size limit that interrupts
+  writing the replacement. A rejected restart now fails activation even when
+  the old service still reports active.
+- Unprivileged commands have separate process groups. The timeout fixture
+  spawns a descendant that ignores SIGTERM and checks that it cannot write
+  after the parent exits and the installer reports the timeout.
+
+### Local verification after the second step-4 review
+
+On the original revision (`cac3d62`), all 21 release-CLI regression cases
+and all four new Rust regression tests failed. The revised installer passes
+those cases and a positive control that writes a separate instance log.
+
+Native formatting, Clippy on all targets with warnings denied, all 104 Rust
+tests and the release build passed offline. One intermediate Rust run reported
+a transient home-lock refusal in the install-ui port-reuse test. That test and
+the full Rust suite passed on rerun. ShellCheck at error severity passed on
+the branch's three changed shell files.
+
+| Suite | Release binary selected | Binary unset |
+|---|---:|---:|
+| Eight selected pytest files | 330 passed | 171 passed, 159 skipped |
+| Module integrity | 8 passed | 8 passed |
+| Interaction sweep with stdin from `/dev/null` | 155 passed | 147 passed |
+
+Each module run also passed 173 NEXUS cases in normal Bash and 173 under
+`bash -u`. Both runs reported the existing guarded `run_can_setup` warning.
+Python connectivity probes were blocked locally and the module harness skipped
+its optional full pytest invocation. Both sweeps skipped answered PTY cases
+because the local `script` lacks the util-linux interface.
+
+This round used a native macOS build, temporary files, local subprocesses and
+recording host tools. Independent re-review, Linux/ARM verification of these
+changes, live Debian systemd and polkit behavior, and Raspberry Pi acceptance
+remain pending.

@@ -4,6 +4,7 @@
 mod config_check;
 mod env_check;
 mod install_klipper;
+mod install_path;
 mod install_ui;
 mod json;
 mod report;

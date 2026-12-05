@@ -3,11 +3,12 @@ mod bundle;
 mod host;
 mod nginx;
 
+use crate::install_path::{kind, resolved_destination};
 use crate::report::{Check, Report};
 use bundle::{BundleFs, Download, Pin};
 use host::Admin;
 use std::collections::BTreeMap;
-use std::fs::{self, File, FileType, Permissions};
+use std::fs::{self, File, Permissions};
 use std::io::{ErrorKind, IsTerminal};
 use std::os::unix::fs::{MetadataExt, PermissionsExt};
 use std::path::{Component, Path, PathBuf};
@@ -15,14 +16,6 @@ use std::path::{Component, Path, PathBuf};
 type Result<T> = std::result::Result<T, Box<dyn std::error::Error>>;
 fn fail<T>(message: impl Into<String>) -> Result<T> {
     Err(message.into().into())
-}
-
-fn kind(path: &Path) -> Result<Option<FileType>> {
-    match fs::symlink_metadata(path) {
-        Ok(meta) => Ok(Some(meta.file_type())),
-        Err(e) if e.kind() == ErrorKind::NotFound => Ok(None),
-        Err(e) => Err(e.into()),
-    }
 }
 
 pub struct Options {
@@ -150,17 +143,6 @@ fn check_replacement_tree(root: &Path, admin: &dyn Admin) -> Result<()> {
 fn check_staged_payload(stage: &tempfile::TempDir, admin: &dyn Admin) -> Result<()> {
     let payload = fs::canonicalize(stage.path())?.join("payload");
     check_replacement_tree(&payload, admin)
-}
-
-// Provisioning can create a missing directory. Resolve its existing ancestors
-// and reject dangling symlinks, whose eventual destination is unknown.
-fn resolved_destination(path: &Path) -> Result<PathBuf> {
-    for parent in path.ancestors() {
-        if kind(parent)?.is_some() {
-            return Ok(fs::canonicalize(parent)?.join(path.strip_prefix(parent)?));
-        }
-    }
-    fail("destination must have an existing ancestor")
 }
 
 fn check_nginx_destinations(o: &Options, web: &Path) -> Result<()> {

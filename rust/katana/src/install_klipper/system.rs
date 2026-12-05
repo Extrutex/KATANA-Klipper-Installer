@@ -5,7 +5,9 @@ use std::cell::RefCell;
 use std::ffi::OsString;
 use std::fs::File;
 use std::io::{Read, Write};
-use std::process::{Child, Command, Stdio};
+use std::os::unix::process::CommandExt;
+use std::path::Path;
+use std::process::{Child, Command, ExitStatus, Stdio};
 use std::time::{Duration, Instant};
 
 pub struct Cmd {
@@ -67,12 +69,12 @@ impl Cmd {
 }
 
 pub struct Output {
-    pub success: bool,
-    pub status: String,
+    pub status: ExitStatus,
     pub stdout: String,
 }
 
 pub trait System {
+    fn open_log(&self, path: &Path) -> Result<()>;
     fn euid(&self) -> u32;
     /// Spawn errors and deadline expiry are `Err`; the exit status is in `Output`.
     fn exec(&self, cmd: &Cmd, capture: bool) -> Result<Output>;
@@ -84,7 +86,7 @@ pub trait System {
 /// Run a command and turn a non-zero exit into an error.
 pub fn run(system: &dyn System, cmd: Cmd) -> Result<()> {
     let out = system.exec(&cmd, false)?;
-    if !out.success {
+    if !out.status.success() {
         return fail(format!("{} failed ({})", cmd.label(), out.status));
     }
     Ok(())
@@ -105,25 +107,39 @@ impl Host {
     }
 }
 
-// SIGTERM first: sudo relays it to the command, git and pip clean up on it.
-fn stop(child: &mut Child) {
-    if let Ok(pid) = i32::try_from(child.id()) {
-        if let Some(pid) = rustix::process::Pid::from_raw(pid) {
-            let _ = rustix::process::kill_process(pid, rustix::process::Signal::TERM);
+// sudo relays TERM to its privileged command. Unprivileged jobs have a
+// dedicated process group, so compilers and other helpers receive it too.
+fn stop(child: &mut Child, group: bool) {
+    use rustix::process::{kill_process, kill_process_group, Pid, Signal};
+    if let Some(pid) = i32::try_from(child.id()).ok().and_then(Pid::from_raw) {
+        let signal = if group {
+            kill_process_group
+        } else {
+            kill_process
+        };
+        let _ = signal(pid, Signal::TERM);
+        let grace = Instant::now() + Duration::from_secs(10);
+        while Instant::now() < grace {
+            if matches!(child.try_wait(), Ok(Some(_))) {
+                // The leader exiting does not imply its children exited.
+                if group {
+                    let _ = signal(pid, Signal::KILL);
+                }
+                return;
+            }
+            std::thread::sleep(Duration::from_millis(100));
         }
+        let _ = signal(pid, Signal::KILL);
     }
-    let grace = Instant::now() + Duration::from_secs(10);
-    while Instant::now() < grace {
-        if matches!(child.try_wait(), Ok(Some(_))) {
-            return;
-        }
-        std::thread::sleep(Duration::from_millis(100));
-    }
-    let _ = child.kill();
     let _ = child.wait();
 }
 
 impl System for Host {
+    fn open_log(&self, path: &Path) -> Result<()> {
+        *self.log.borrow_mut() = Some(super::open_log(path)?);
+        Ok(())
+    }
+
     fn euid(&self) -> u32 {
         rustix::process::geteuid().as_raw()
     }
@@ -141,7 +157,9 @@ impl System for Host {
                 .arg(&cmd.program);
             c
         } else {
-            Command::new(&cmd.program)
+            let mut c = Command::new(&cmd.program);
+            c.process_group(0);
+            c
         };
         command
             .args(&cmd.args)
@@ -173,10 +191,12 @@ impl System for Host {
         let deadline = Instant::now() + cmd.timeout + Duration::from_secs(grace);
         let status = loop {
             if let Some(status) = child.try_wait()? {
-                break status;
+                if reader.as_ref().is_none_or(|r| r.is_finished()) {
+                    break status;
+                }
             }
             if Instant::now() >= deadline {
-                stop(&mut child);
+                stop(&mut child, !cmd.privileged);
                 return fail(format!(
                     "{} timed out after {} s",
                     cmd.label(),
@@ -197,8 +217,7 @@ impl System for Host {
             .map(|r| r.join().unwrap_or_default())
             .unwrap_or_default();
         Ok(Output {
-            success: status.success(),
-            status: status.to_string(),
+            status,
             stdout: String::from_utf8_lossy(&stdout).into_owned(),
         })
     }

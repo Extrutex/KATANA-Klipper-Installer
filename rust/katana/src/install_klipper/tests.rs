@@ -2,6 +2,8 @@ use super::system::{Cmd, Output, System};
 use super::*;
 use std::cell::{Cell, RefCell};
 use std::os::unix::fs::symlink;
+use std::os::unix::process::ExitStatusExt;
+use std::process::ExitStatus;
 use tempfile::TempDir;
 
 // Recording host: git, virtualenv, pip, apt-get, sudo, systemctl and journalctl
@@ -69,6 +71,19 @@ impl Fake {
             })
             .collect::<Vec<_>>()
             .join(" ");
+        if cmd.program == "sh"
+            && cmd
+                .args
+                .get(1)
+                .is_some_and(|s| s == PUBLISH_NEW || s == CLASSIFY)
+        {
+            let action = if cmd.args[1] == PUBLISH_NEW {
+                "publish"
+            } else {
+                "classify"
+            };
+            call = format!("{action} {}", call.rsplit_once(' ').unwrap().1);
+        }
         if cmd.privileged {
             call = format!("sudo {call}");
         }
@@ -78,13 +93,15 @@ impl Fake {
 
 fn ok(stdout: impl Into<String>) -> Result<Output> {
     Ok(Output {
-        success: true,
-        status: "exit status: 0".into(),
+        status: ExitStatus::from_raw(0),
         stdout: stdout.into(),
     })
 }
 
 impl System for Fake {
+    fn open_log(&self, _: &Path) -> Result<()> {
+        Ok(())
+    }
     fn euid(&self) -> u32 {
         self.euid
     }
@@ -111,8 +128,7 @@ impl System for Fake {
         }
         if self.failing.borrow().iter().any(|p| call.starts_with(p)) {
             return Ok(Output {
-                success: false,
-                status: "exit status: 1".into(),
+                status: ExitStatus::from_raw(1 << 8),
                 stdout: String::new(),
             });
         }
@@ -123,8 +139,7 @@ impl System for Fake {
                 return match self.id_uid {
                     Some(uid) => ok(format!("{uid}\n")),
                     None => Ok(Output {
-                        success: false,
-                        status: "exit status: 1".into(),
+                        status: ExitStatus::from_raw(1 << 8),
                         stdout: String::new(),
                     }),
                 }
@@ -160,43 +175,66 @@ impl System for Fake {
             "rm" => fs::remove_file(a[2])?,
             "rmdir" => fs::remove_dir(a[1])?,
             // Privileged view of a directory the user may not read.
-            "test" | "cat" => {
+            "sh" if cmd.args[1] == PUBLISH_NEW => {
+                let mut file = OpenOptions::new()
+                    .create_new(true)
+                    .write(true)
+                    .open(a.last().unwrap())?;
+                file.write_all(cmd.input.as_ref().unwrap())?;
+                file.set_permissions(fs::Permissions::from_mode(0o644))?;
+            }
+            "sh" | "sha256sum" => {
                 let path = a.last().unwrap();
                 let parent = path.parent().unwrap();
-                let mode = fs::metadata(parent)?.permissions().mode();
+                let mode = fs::metadata(parent)?.permissions();
                 fs::set_permissions(parent, fs::Permissions::from_mode(0o700))?;
-                let meta = fs::symlink_metadata(path);
-                let text = fs::read_to_string(path).unwrap_or_default();
-                fs::set_permissions(parent, fs::Permissions::from_mode(mode))?;
-                let success = match a[0].to_str().unwrap() {
-                    "-L" => meta.is_ok_and(|m| m.is_symlink()),
-                    "-e" => meta.is_ok(),
-                    "-f" => meta.is_ok_and(|m| m.is_file()),
-                    _ => true,
+                let result = if program == "sha256sum" {
+                    format!(
+                        "{:x}  {}\n",
+                        Sha256::digest(fs::read(path)?),
+                        path.display()
+                    )
+                } else {
+                    assert_eq!(cmd.args[1], CLASSIFY);
+                    match fs::symlink_metadata(path) {
+                        Ok(m) if m.is_dir() => "directory",
+                        Ok(m) if m.is_file() => "file",
+                        Ok(_) => "other",
+                        Err(e) if e.kind() == ErrorKind::NotFound => "missing",
+                        Err(e) => return Err(e.into()),
+                    }
+                    .into()
                 };
-                return Ok(Output {
-                    success,
-                    status: String::new(),
-                    stdout: text,
-                });
+                fs::set_permissions(parent, mode)?;
+                return ok(result);
             }
-            "mkdir" => {
-                for d in &a[2..] {
-                    fs::create_dir_all(d)?;
-                }
-            }
+            "mkdir" => fs::create_dir(a[1])?,
             "journalctl" => return ok("moonraker[1]: boom\n"),
             "systemctl" => match a[0].to_str().unwrap() {
-                "is-enabled" => return ok(format!("{}\n", self.enabled.borrow())),
-                "is-active" if a.len() == 2 => {
-                    if let Some(state) = *self.active_state.borrow() {
-                        return ok(format!("{state}\n"));
-                    }
-                    return ok(if self.active.get() {
-                        "active\n"
+                "show" => {
+                    let unit = self
+                        .root
+                        .join("systemd")
+                        .join(format!("{}.service", a.last().unwrap().display()));
+                    let load = if unit.exists() { "loaded" } else { "not-found" };
+                    let prior = self.enabled.borrow();
+                    let enabled = if prior.as_str() == "not-found" && unit.exists() {
+                        "disabled"
                     } else {
-                        "inactive\n"
+                        &prior
+                    };
+                    let active = self.active_state.borrow().unwrap_or(if self.active.get() {
+                        "active"
+                    } else {
+                        "inactive"
                     });
+                    return ok(format!(
+                        "LoadState={load}\nUnitFileState={enabled}\nActiveState={active}\n"
+                    ));
+                }
+                "--runtime" => {
+                    assert_eq!(a[1], Path::new("enable"));
+                    *self.enabled.borrow_mut() = "enabled-runtime".into();
                 }
                 "is-active" => {
                     if let Some(left) = self.crash_after.get() {
@@ -207,8 +245,7 @@ impl System for Fake {
                         }
                     }
                     return Ok(Output {
-                        success: self.active.get(),
-                        status: String::new(),
+                        status: ExitStatus::from_raw(if self.active.get() { 0 } else { 3 << 8 }),
                         stdout: String::new(),
                     });
                 }
@@ -333,16 +370,17 @@ fn err(r: Result<String>) -> String {
 fn klipper_sequence() -> Vec<&'static str> {
     vec![
         "id -u -- pi",
+        "systemctl show --all --property=LoadState,UnitFileState,ActiveState klipper",
         "id -u -- pi",
+        "systemctl show --all --property=LoadState,UnitFileState,ActiveState klipper",
         "sudo apt-get -o DPkg::Lock::Timeout=60 update -qq",
         "sudo apt-get -o DPkg::Lock::Timeout=60 install -y virtualenv python3-dev libffi-dev build-essential libncurses-dev libusb-dev avrdude gcc-avr binutils-avr avr-libc stm32flash libnewlib-arm-none-eabi gcc-arm-none-eabi binutils-arm-none-eabi libusb-1.0-0-dev",
         "git -c http.lowSpeedLimit=1000 -c http.lowSpeedTime=60 clone -- https://github.com/Klipper3d/klipper.git @/home/.katana-clone-*/klipper",
         "virtualenv -p python3 -- @/home/klippy-env",
         "@/home/klippy-env/bin/python -m pip install --disable-pip-version-check --no-input --timeout 60 -r @/home/klipper/scripts/klippy-requirements.txt",
-        "systemctl is-enabled klipper",
-        "systemctl is-active klipper",
-        "sudo tee -- @/systemd/klipper.service",
-        "sudo chmod -- 0644 @/systemd/klipper.service",
+        "systemctl show --all --property=LoadState,UnitFileState,ActiveState klipper",
+        "systemctl show --all --property=LoadState,UnitFileState,ActiveState klipper",
+        "sudo publish @/systemd/klipper.service",
         "sudo systemctl daemon-reload",
         "sudo systemctl enable klipper",
         "sudo systemctl restart klipper",
@@ -408,12 +446,21 @@ fn network_commands_carry_deadlines_and_no_prompts() {
 }
 
 #[test]
-fn plan_runs_only_the_account_lookup_and_writes_nothing() {
+fn plan_reads_account_and_service_state_and_writes_nothing() {
     for c in [Component::Klipper, Component::Moonraker] {
         let env = Env::new();
         let before = env.tree();
         let detail = env.plan(c, false).unwrap();
-        assert_eq!(env.fake.calls(), ["id -u -- pi"]);
+        assert_eq!(
+            env.fake.calls(),
+            [
+                "id -u -- pi".to_owned(),
+                format!(
+                    "systemctl show --all --property=LoadState,UnitFileState,ActiveState {}",
+                    c.name()
+                )
+            ]
+        );
         assert_eq!(env.tree(), before);
         assert!(detail.starts_with("Plan: clone "), "{detail}");
         assert!(detail.contains(&format!(
@@ -750,15 +797,15 @@ fn existing_printer_cfg_and_dangling_symlink_are_never_written() {
 
 fn moonraker_tail() -> Vec<&'static str> {
     vec![
-        "systemctl is-enabled moonraker",
-        "systemctl is-active moonraker",
-        "sudo mkdir -p -- @/polkit/rules.d @/polkit/localauthority/50-local.d",
-        "sudo tee -- @/systemd/moonraker.service",
-        "sudo chmod -- 0644 @/systemd/moonraker.service",
-        "sudo tee -- @/polkit/rules.d/moonraker.rules",
-        "sudo chmod -- 0644 @/polkit/rules.d/moonraker.rules",
-        "sudo tee -- @/polkit/localauthority/50-local.d/moonraker.pkla",
-        "sudo chmod -- 0644 @/polkit/localauthority/50-local.d/moonraker.pkla",
+        "systemctl show --all --property=LoadState,UnitFileState,ActiveState moonraker",
+        "sudo mkdir -- @/polkit",
+        "sudo mkdir -- @/polkit/rules.d",
+        "sudo mkdir -- @/polkit/localauthority",
+        "sudo mkdir -- @/polkit/localauthority/50-local.d",
+        "systemctl show --all --property=LoadState,UnitFileState,ActiveState moonraker",
+        "sudo publish @/systemd/moonraker.service",
+        "sudo publish @/polkit/rules.d/moonraker.rules",
+        "sudo publish @/polkit/localauthority/50-local.d/moonraker.pkla",
         "sudo systemctl daemon-reload",
         "sudo systemctl enable moonraker",
         "sudo systemctl restart moonraker",
@@ -777,12 +824,12 @@ fn moonraker_fresh_install_writes_config_unit_and_polkit() {
         "{detail}"
     );
     let calls = env.fake.calls();
-    assert_eq!(&calls[4..7], [
+    assert_eq!(&calls[6..9], [
         "git -c http.lowSpeedLimit=1000 -c http.lowSpeedTime=60 clone -- https://github.com/Arksine/moonraker.git @/home/.katana-clone-*/moonraker",
         "virtualenv -p python3 -- @/home/moonraker-env",
         "@/home/moonraker-env/bin/python -m pip install --disable-pip-version-check --no-input --timeout 60 --upgrade pip setuptools wheel",
     ]);
-    assert_eq!(&calls[8..], moonraker_tail());
+    assert_eq!(&calls[10..], moonraker_tail());
     let data = env.p("home/printer_data");
     let conf = fs::read_to_string(data.join("config/moonraker.conf")).unwrap();
     assert!(conf.contains("port = 7125\n"));
@@ -1138,7 +1185,7 @@ fn host_adapter_reports_exit_status_input_and_output() {
     let out = h
         .exec(&Cmd::new("sh", 10 * SECOND).args(["-c", "exit 3"]), false)
         .unwrap();
-    assert!(!out.success && out.status.contains('3'));
+    assert!(!out.status.success() && out.status.code() == Some(3));
     assert!(
         system::run(&h, Cmd::new("sh", 10 * SECOND).args(["-c", "exit 3"]))
             .unwrap_err()
@@ -1148,7 +1195,7 @@ fn host_adapter_reports_exit_status_input_and_output() {
     let out = h
         .exec(&Cmd::new("cat", 10 * SECOND).input(b"unit text\n"), true)
         .unwrap();
-    assert!(out.success);
+    assert!(out.status.success());
     assert_eq!(out.stdout, "unit text\n");
     assert!(h
         .exec(&Cmd::new("/nonexistent/katana-tool", SECOND), false)
@@ -1233,7 +1280,7 @@ fn an_auto_restarting_service_counts_as_previously_running() {
 
 #[test]
 fn enable_failure_after_runtime_enablement_still_disables() {
-    for (prior, disables) in [("bad", true), ("enabled-runtime", false), ("static", false)] {
+    for (prior, disables) in [("bad", true), ("enabled-runtime", true), ("static", false)] {
         let env = Env::new();
         *env.fake.enabled.borrow_mut() = prior.into();
         env.fake.fail("sudo systemctl enable");
@@ -1266,10 +1313,10 @@ fn unreadable_polkit_rules_directory_is_inspected_through_sudo() {
     );
     let calls = env.fake.calls();
     assert!(
-        calls.contains(&"sudo test -e @/polkit/rules.d/moonraker.rules".to_owned()),
+        calls.contains(&"sudo classify @/polkit/rules.d/moonraker.rules".to_owned()),
         "{calls:?}"
     );
-    assert!(calls.contains(&"sudo cat -- @/polkit/rules.d/moonraker.rules".to_owned()));
+    assert!(calls.contains(&"sudo sha256sum -- @/polkit/rules.d/moonraker.rules".to_owned()));
 
     // An identical rule behind the same permissions is kept without consent.
     let o = env.options(Component::Moonraker, &[]);
@@ -1284,4 +1331,64 @@ fn unreadable_polkit_rules_directory_is_inspected_through_sudo() {
     assert!(plan
         .unwrap()
         .contains(&format!("keep {}", rules.join("moonraker.rules").display())));
+}
+
+#[test]
+fn runtime_enablement_is_restored_after_failed_activation() {
+    let env = Env::new();
+    fs::write(env.p("systemd/moonraker.service"), "previous").unwrap();
+    *env.fake.enabled.borrow_mut() = "enabled-runtime".into();
+    env.fake.starts.set(false);
+    err(env.apply(Component::Moonraker, true));
+    assert_eq!(env.fake.enabled.borrow().as_str(), "enabled-runtime");
+}
+
+#[test]
+fn data_and_config_cannot_resolve_into_engine_symlink_targets() {
+    for owned in ["klipper", "klippy-env"] {
+        for subdir in [false, true] {
+            let env = Env::new();
+            env.installed(Component::Klipper);
+            let engine = env.p("actual-engine");
+            let link = env.p("home").join(owned);
+            fs::rename(&link, &engine).unwrap();
+            symlink(&engine, &link).unwrap();
+            let mut options = env.options(Component::Klipper, &["--dry-run"]);
+            if subdir {
+                fs::create_dir(&options.data_dir).unwrap();
+                symlink(&engine, options.data_dir.join("config")).unwrap();
+            } else {
+                options.data_dir = engine.join("instance");
+            }
+            assert!(err(install(&options, &env.fake, false, 0)).contains("checkout or virtualenv"));
+        }
+    }
+}
+
+#[test]
+fn timeout_kills_a_descendant_even_when_the_parent_exits_on_term() {
+    let dir = TempDir::new().unwrap();
+    let marker = dir.path().join("survived");
+    let cmd = Cmd::new("sh", SECOND)
+        .args([
+            "-c",
+            r#"(trap '' TERM; sleep 2; echo alive > "$1") & wait"#,
+            "sh",
+        ])
+        .arg(&marker);
+    assert!(host().exec(&cmd, false).is_err());
+    std::thread::sleep(2 * SECOND);
+    assert!(!marker.exists());
+}
+
+#[test]
+fn service_query_timeout_preserves_broken_config() {
+    let env = Env::new();
+    let o = env.options(Component::Moonraker, &["--yes"]);
+    let config = o.config_path();
+    fs::create_dir_all(config.parent().unwrap()).unwrap();
+    fs::write(&config, "broken original").unwrap();
+    env.fake.hanging.borrow_mut().push("systemctl show");
+    assert!(err(install(&o, &env.fake, false, 0)).contains("timed out"));
+    assert_eq!(fs::read(config).unwrap(), b"broken original");
 }
