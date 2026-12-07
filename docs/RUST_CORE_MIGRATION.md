@@ -746,7 +746,7 @@ Input writes, output readers and unprivileged descendant groups are covered by
 the command deadline. The Bash bridge forwards cancellation while waiting for
 the native process and renders only validated results for the requested flow.
 
-### Verification
+### Verification before review round 1
 
 A standard-profile Rust fixture runs both core installers and the UI installer
 in one temporary prefix with recording host adapters. It checks the resulting
@@ -758,9 +758,8 @@ interrupt descendant processes and reject malformed or incomplete reports.
 
 Independent review identified lost cancellation during optional probing,
 unsupervised stdin writes, blocking FIFO reads, cross-component path aliases
-and a short-write risk during UI registration. The revised registration
-stages a complete config, preserves the original and uses exclusive
-publication. The bridge constructs its messages from the validated findings.
+and a short-write risk during UI registration. That revision staged the complete config, moved the original into a
+recovery directory and published the replacement exclusively. The bridge constructs its messages from the validated findings.
 The affected paths received a targeted second inspection.
 
 The native format check, Clippy on all targets with warnings denied, offline
@@ -788,3 +787,45 @@ installation-entrypoint suites were not executed locally.
 Real apt repositories, git remotes, PyPI, sudo, systemd, nginx service
 activation and printer hardware remain outside this verification. Hosted
 CI, ARM execution and a disposable Raspberry Pi run remain pending for step 5.
+
+### Step 5 review round 1
+
+| Finding | Correction and regression coverage |
+|---|---|
+| Web UI reached the wrong Moonraker instance | The UI plan and renderer use the port of the retained server config or the port selected for a new instance. The standard-profile fixture verifies all five HTTP routes and the WebSocket route on a fresh install at 7126 and with a retained config at 7131. |
+| A commented update-manager header was registered twice | Registration uses the config parser's section lookup and validates the staged file before publication. The fixture preserves a locally commented section byte for byte and rejects a staged config with an invalid server port. |
+| Publication briefly removed the live config | A single atomic exchange puts the staged config at the live path and the original inode at the private recovery path. Tests inspect the live path before and after the operation, verify the backup inode and bytes, and preserve two editor saves racing with publication and recovery. |
+| Cancellation could leave an empty nginx transaction directory | Bounded cleanup defers signal delivery. Before activation, cleanup removes the reserved directory only if it is empty. The recording command sends TERM during directory creation and a second install must succeed in the same prefix. |
+| Interrupted Bash installs lost rollback diagnostics | The bridge waits for the child's exit status and validates its failure report. A signalling backend supplies a failed step with a recovery path. The test checks the path on stderr, exit 1 and suppression of the completion message, including when a late success arrives. |
+| Privileged UI commands discarded stderr | The UI adapter inherits stderr for privileged commands. A rejected nginx configuration emits a fixture filename, line and reason on stderr while stdout remains a valid installer report. |
+| The first address could exhaust the connectivity deadline | Each connection attempt gets a share of the remaining host deadline after DNS. A recording connector and simulated clock charge for DNS and a first-address timeout before the second address succeeds. |
+| The environment bridge rejected cancellation reports | The decoder accepts one additional fatal cancellation finding alongside all seven required checks. Bash renders the cancellation and skips dependency installation. Additional cases reject a nonfatal cancellation, duplicate finding and missing check. |
+
+#### Local verification of review round 1
+
+All eight findings reproduced with the previous behavior. Four Rust fixtures
+failed, including the first-address timeout and the check at the first config
+rename. Four release or bridge cases failed, including the cancelled install
+that lost its recovery path.
+
+The native format check, strict Clippy check on all targets, 118 Rust tests and
+the release build passed offline. ShellCheck at error severity passed on both
+shell files changed since the step-5 base.
+
+| Shell suite | Release binary selected | Binary unset |
+|---|---:|---:|
+| Web UI | 25 passed | 25 passed |
+| Module integrity | 8 passed | 8 passed |
+| Interaction sweep with closed stdin | 159 passed | 147 passed |
+
+Both module runs included 173 NEXUS cases in each Bash mode and reported the
+existing guarded `run_can_setup` warning. The optional full Python suite was
+skipped. Both interaction sweeps skipped answered PTY cases on macOS.
+
+The nine selected Python files passed all 400 tests against the final release
+binary in 192.01 seconds. An intermediate run used a recording fixture loaded
+before it supported the new empty-directory cleanup command. The final run
+used the matching fixture and binary throughout. Python host probes used
+local fixtures with DNS and outbound connections disabled. Independent
+re-review, hosted CI, ARM execution and live service and hardware acceptance
+remain pending for this revision.

@@ -156,6 +156,7 @@ fn render_site(o: &Options, port: u16, nonce: Option<&str>) -> String {
     format!(
         include_str!("site.conf"),
         ui = o.ui,
+        moonraker_port = o.moonraker_port,
         listener = listener,
         root = o.web().display(),
         logs = o.logs.display(),
@@ -216,7 +217,7 @@ impl Plan {
                     read_site(&default)
                         .is_ok_and(|bytes| format!("{:x}", Md5::digest(bytes.as_bytes())) == want)
                 }));
-        let mut used = BTreeSet::new();
+        let mut used = BTreeSet::from([o.moonraker_port]);
         let pending_package = provisioning && o.nginx == admin.nginx_package_dir();
         let package_config = |name| -> Result<String> {
             let path = o.nginx.join(name);

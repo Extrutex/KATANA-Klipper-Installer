@@ -206,28 +206,35 @@ run_headless_install {profile} {ui} 0 1
     assert not (root / "home/mutation").exists()
 
 
+@pytest.mark.parametrize("interrupted", [False, True])
 @pytest.mark.parametrize("failed", [False, True])
-def test_bridge_renders_only_confirmed_apply_results(host, failed):
+def test_bridge_renders_only_confirmed_apply_results(host, failed, interrupted):
     root, env = plan_host(host)
     names = ["plan_klipper", "plan_moonraker", "environment", "install_klipper"]
     if not failed:
         names.append("install_moonraker")
     checks = [dict(name=name, ok=not (failed and name == names[-1]),
                    fatal=failed and name == names[-1], detail="recorded") for name in names]
+    if failed:
+        checks[-1]["detail"] = "rollback failed; inspect " + str(root / "recovery")
     report = dict(ready=not failed, fatal_checks=[names[-1]] if failed else [], checks=checks,
                   profile="minimal", ui="none", operation="install",
                   stdout=["unverified output", "KATANA headless install complete."])
     (root / "home/report").write_text(json.dumps(report))
-    fake = script(root / "backend", 'printf "%s\\n" "$@" > "$HOME/args"\ncat "$HOME/report"\n'
+    interrupt = 'trap ":" TERM\nkill -TERM "$PPID"\n' if interrupted else ""
+    fake = script(root / "backend", interrupt + 'printf "%s\\n" "$@" > "$HOME/args"\ncat "$HOME/report"\n'
                   + f"exit {int(failed)}\n")
     shell = bridge(root, env, str(fake), '''
 post_install_verify() { echo verified; }
 run_headless_install minimal none 1 0
 ''')
-    assert shell.returncode == int(failed) and "unverified output" not in shell.stdout
-    assert ("verified" in shell.stdout) is (not failed)
-    assert ("install complete." in shell.stdout) is (not failed)
+    assert shell.returncode == int(failed or interrupted) and "unverified output" not in shell.stdout
+    assert ("verified" in shell.stdout) is (not failed and not interrupted)
+    assert ("install complete." in shell.stdout) is (not failed and not interrupted)
     args = (root / "home/args").read_text().splitlines()
     assert args[0] == "install" and "--yes" in args and "--json" in args
+    if interrupted:
+        assert "installation cancelled" in shell.stderr
     if failed:
+        assert checks[-1]["detail"] in shell.stderr
         assert "step 'klipper' failed." in shell.stderr and "── moonraker ──" not in shell.stdout

@@ -238,6 +238,10 @@ impl Native {
                 let mut options = o.web.clone().ok_or("missing selected UI")?;
                 options.held_home = self.home.borrow().clone();
                 options.dry_run = plan;
+                options.moonraker_port = o
+                    .moonraker
+                    .ui_upstream_port(plan)
+                    .map_err(|e| e.to_string())?;
                 ui_install(&options)
             }
             Step::Klipper | Step::Moonraker => {

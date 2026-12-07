@@ -95,7 +95,7 @@ def test_noninteractive_consent(binary, env, tmp_path):
     assert not (tmp_path / "calls").exists()
 
 
-@pytest.mark.parametrize("failure", ["", "curl", "nginx", "stale", "redirect", "old-worker", "stale-generation"])
+@pytest.mark.parametrize("failure", ["", "curl", "nginx", "cancel-mkdir", "stale", "redirect", "old-worker", "stale-generation"])
 def test_real_cli_with_recording_commands(binary, env, tmp_path, failure):
     release = tmp_path / "fixture.zip"
     with zipfile.ZipFile(release, "w", zipfile.ZIP_DEFLATED) as archive:
@@ -156,6 +156,11 @@ with calls.open("a") as out:
     print(cmd, *args, file=out)
 if cmd == "mkdir":
     Path(args[-1]).mkdir()
+    if os.environ["FAIL"] == "cancel-mkdir" and Path(args[-1]).name == ".katana-install-ui":
+        import signal
+        os.kill(os.getppid(), signal.SIGTERM)
+elif cmd == "rmdir":
+    Path(args[-1]).rmdir()
 elif cmd == "tee":
     Path(args[0]).write_bytes(sys.stdin.buffer.read())
 elif cmd == "chmod":
@@ -174,7 +179,9 @@ elif cmd == "rm":
     Path(args[-1]).unlink()
 elif cmd == "nginx":
     assert args == ["-t", "-c", str(root / "nginx/nginx.conf")]
-    sys.exit(os.environ["FAIL"] == "nginx" and (root / "nginx/sites-enabled/fluidd").exists())
+    if os.environ["FAIL"] == "nginx" and (root / "nginx/sites-enabled/fluidd").exists():
+        print("fixture.conf:17: invalid directive", file=sys.stderr)
+        sys.exit(1)
 else:
     assert cmd == "systemctl" and args[1] == "nginx"
 ''')
@@ -193,7 +200,8 @@ else:
         else:
             args.append("--keep-installed")
     succeeds = failure in ("", "old-worker")
-    detail = result(invoke(binary, env, *args), int(not succeeds), "install_fluidd")
+    proc = invoke(binary, env, *args)
+    detail = result(proc, int(not succeeds), "install_fluidd")
     calls = (tmp_path / "calls").read_text().splitlines()
     if succeeds:
         assert "port 80" in detail and (tmp_path / "fluidd/index.html").read_text() == "fixture"
@@ -211,10 +219,17 @@ else:
         assert list((nginx / "sites-available").iterdir()) == []
         if failure == "curl":
             assert calls == ["curl"] and "download failed" in detail
+        elif failure == "cancel-mkdir":
+            assert "cancelled" in detail
+            assert calls[-1] == f"rmdir -- {nginx / '.katana-install-ui'}"
+            assert not (nginx / ".katana-install-ui").exists()
+            result(invoke(binary, dict(env, FAIL=""), *args), 0, "install_fluidd")
         elif failure in ("stale", "redirect"):
             assert "expected index.html on port 80" in detail and "restored" in detail
             assert calls.index("systemctl reload nginx") < calls.index("probe") < calls.index("systemctl stop nginx")
         else:
+            assert "fixture.conf:17: invalid directive" in proc.stderr
+            assert "fixture.conf:17" not in proc.stdout
             assert "restored" in detail and all("systemctl" not in line for line in calls)
 
 

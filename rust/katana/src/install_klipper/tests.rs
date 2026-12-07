@@ -1473,7 +1473,7 @@ fn editor_save_after_rollback_verification_survives() {
         let saved = dir.path().join("editor-save");
         fs::write(&saved, "operator").unwrap();
         let result = change.restore_if(|entry, file| {
-            let owned = change.matches_published(entry, file)?;
+            let owned = matches_published(entry, file, &change.content)?;
             fs::rename(&saved, &path)?;
             Ok(owned)
         });
@@ -1503,7 +1503,7 @@ fn rollback_returns_or_retains_the_claimed_operator_entry() {
         let mut claimed = PathBuf::new();
         let error = change
             .restore_if(|entry, file| {
-                let owned = change.matches_published(entry, file)?;
+                let owned = matches_published(entry, file, &change.content)?;
                 claimed = entry.to_owned();
                 if second_save {
                     fs::write(&path, "second edit")?;
@@ -1557,6 +1557,93 @@ fn web_registration_is_idempotent_and_refuses_symlinks_and_hard_links() {
     fs::hard_link(&other, &path).unwrap();
     assert!(options.register_web_ui("fluidd").is_err());
     assert_eq!(fs::read_to_string(other).unwrap(), text);
+}
+
+#[test]
+fn registration_uses_parsed_sections_and_validates_the_new_config() {
+    let env = Env::new();
+    let options = env.options(Component::Moonraker, &[]);
+    let path = options.config_path();
+    let parent = path.parent().unwrap();
+    fs::create_dir_all(parent).unwrap();
+    let local = "[server]\n[update_manager Mainsail] # managed locally\nchannel: beta\n";
+    fs::write(&path, local).unwrap();
+    assert!(options
+        .register_web_ui("mainsail")
+        .unwrap()
+        .starts_with("kept"));
+    assert_eq!(fs::read_to_string(&path).unwrap(), local);
+    let invalid = "[server]\nport: 90000\n";
+    fs::write(&path, invalid).unwrap();
+    assert!(options.register_web_ui("fluidd").is_err());
+    assert_eq!(fs::read_to_string(&path).unwrap(), invalid);
+    assert_eq!(fs::read_dir(parent).unwrap().count(), 1);
+}
+
+#[test]
+fn registration_keeps_live_config_at_each_publication_boundary() {
+    let env = Env::new();
+    let options = env.options(Component::Moonraker, &[]);
+    let live = options.config_path();
+    fs::create_dir_all(live.parent().unwrap()).unwrap();
+    let original = "[server]\n# local settings\n";
+    fs::write(&live, original).unwrap();
+    let original_inode = live.metadata().unwrap().ino();
+    let moves = std::cell::Cell::new(0);
+    options
+        .register_web_ui_with("fluidd", &|from, to, flags| {
+            assert!(live.is_file());
+            renameat_with(CWD, from, CWD, to, flags)?;
+            moves.set(moves.get() + 1);
+            assert!(live.is_file(), "live config disappeared during publication");
+            Ok(())
+        })
+        .unwrap();
+    assert_eq!(moves.get(), 1);
+    let backup = fs::read_dir(live.parent().unwrap())
+        .unwrap()
+        .map(|e| e.unwrap().path())
+        .find(|p| p.is_dir())
+        .unwrap()
+        .join("moonraker.conf");
+    assert_eq!(backup.metadata().unwrap().ino(), original_inode);
+    assert_eq!(fs::read_to_string(backup).unwrap(), original);
+    assert!(fs::read_to_string(live)
+        .unwrap()
+        .contains("[update_manager Fluidd]"));
+}
+
+#[test]
+fn registration_preserves_edits_racing_with_publication_and_recovery() {
+    let env = Env::new();
+    let options = env.options(Component::Moonraker, &[]);
+    let live = options.config_path();
+    let parent = live.parent().unwrap();
+    fs::create_dir_all(parent).unwrap();
+    fs::write(&live, "[server]\n").unwrap();
+    let edits = ["first local edit", "second local edit"];
+    let calls = std::cell::Cell::new(0);
+    let error = options
+        .register_web_ui_with("fluidd", &|from, to, flags| {
+            let index = calls.get();
+            let saved = parent.join("editor-save");
+            fs::write(&saved, edits[index])?;
+            fs::rename(saved, &live)?;
+            renameat_with(CWD, from, CWD, to, flags)?;
+            calls.set(index + 1);
+            Ok(())
+        })
+        .unwrap_err();
+    let retained = fs::read_dir(parent)
+        .unwrap()
+        .map(|e| e.unwrap().path())
+        .find(|p| p.is_dir())
+        .unwrap()
+        .join("moonraker.conf");
+    assert_eq!(calls.get(), 2);
+    assert_eq!(fs::read_to_string(&live).unwrap(), edits[0]);
+    assert_eq!(fs::read_to_string(&retained).unwrap(), edits[1]);
+    assert!(error.to_string().contains(retained.to_str().unwrap()));
 }
 
 pub(crate) fn recorded_install(o: &Options, root: &Path) -> Report {

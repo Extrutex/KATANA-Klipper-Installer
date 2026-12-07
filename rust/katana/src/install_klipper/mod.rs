@@ -283,7 +283,34 @@ impl Options {
         Ok(std::rc::Rc::new(home))
     }
 
+    pub fn ui_upstream_port(&self, planning: bool) -> Result<u16> {
+        let path = self.config_path();
+        let requested = self.port.ok_or("missing Moonraker port")?;
+        if planning && kind(&path)?.is_none() {
+            return Ok(requested);
+        }
+        let bytes = read_config_snapshot(&path)?;
+        match crate::config_check::parse(&String::from_utf8_lossy(&bytes))
+            .and_then(|config| config.server_port())
+        {
+            Ok(port) => Ok(port),
+            // The core plan checks consent before regenerating an invalid config.
+            Err(_) if planning => Ok(requested),
+            Err(error) => Err(error.into()),
+        }
+    }
+
     pub fn register_web_ui(&self, ui: &str) -> Result<String> {
+        self.register_web_ui_with(ui, &|from, to, flags| {
+            Ok(renameat_with(CWD, from, CWD, to, flags)?)
+        })
+    }
+
+    fn register_web_ui_with(
+        &self,
+        ui: &str,
+        rename: &dyn Fn(&Path, &Path, RenameFlags) -> Result<()>,
+    ) -> Result<String> {
         let (name, repo) = match ui {
             "mainsail" => ("Mainsail", "mainsail-crew/mainsail"),
             "fluidd" => ("Fluidd", "fluidd-core/fluidd"),
@@ -306,52 +333,67 @@ impl Options {
         if text.len() > (8 << 20) {
             return fail("Moonraker config exceeds 8 MiB");
         }
-        let section = format!("[update_manager {name}]");
-        if text.lines().any(|line| line.trim() == section) {
+        let section_name = format!("update_manager {name}");
+        let section = format!("[{section_name}]");
+        if crate::config_check::parse(&text)?.has_section(&section_name) {
             return Ok(format!("kept {section}"));
         }
         let entry = format!(
             "\n{section}\ntype: web\nchannel: stable\nrepo: {repo}\npath: {}\n",
             self.home.join(ui).display()
         );
-        // Publish only a complete config. Keep the original, including its
-        // metadata, for recovery. Never replace a file saved during publication.
         let parent = path.parent().ok_or("missing config directory")?;
-        let mut staged = tempfile::NamedTempFile::new_in(parent)?;
-        staged.write_all(text.as_bytes())?;
-        staged.write_all(entry.as_bytes())?;
-        if staged.as_file().metadata()?.gid() != meta.gid() {
-            rustix::fs::fchown(
-                staged.as_file(),
-                None,
-                Some(rustix::process::Gid::from_raw(meta.gid())),
-            )?;
-        }
-        staged.as_file().set_permissions(meta.permissions())?;
-        staged.as_file().sync_all()?;
         let dir = tempfile::Builder::new()
             .prefix(".katana-web-registration-")
             .permissions(fs::Permissions::from_mode(0o700))
             .tempdir_in(parent)?;
+        // Exchange the staged file directly into place. Its private name then
+        // holds the exact previous entry, even if the process stops immediately.
         let backup = dir.path().join("moonraker.conf");
-        renameat_with(CWD, &path, CWD, &backup, RenameFlags::NOREPLACE)?;
-        let recovery = dir.keep();
-        let publish = (|| -> Result<()> {
-            let actual = backup.symlink_metadata()?;
-            if (actual.dev(), actual.ino(), actual.mode(), actual.nlink())
-                != (meta.dev(), meta.ino(), meta.mode(), 1)
-                || !config_matches(&backup, text.as_bytes())?
-            {
-                return fail("Moonraker config changed during registration");
+        let mut staged = File::create_new(&backup)?;
+        staged.write_all(text.as_bytes())?;
+        staged.write_all(entry.as_bytes())?;
+        if staged.metadata()?.gid() != meta.gid() {
+            rustix::fs::fchown(
+                &staged,
+                None,
+                Some(rustix::process::Gid::from_raw(meta.gid())),
+            )?;
+        }
+        staged.set_permissions(meta.permissions())?;
+        staged.sync_all()?;
+        let candidate = fs::read(&backup)?;
+        let report = crate::config_check::moonraker_snapshot(&candidate);
+        if !report.ready() {
+            return fail(format!(
+                "invalid staged Moonraker config: {}",
+                report.fatal_checks().join(", ")
+            ));
+        }
+        let matches_original = |p: &Path| -> Result<bool> {
+            let actual = p.symlink_metadata()?;
+            Ok((actual.dev(), actual.ino(), actual.mode(), actual.nlink())
+                == (meta.dev(), meta.ino(), meta.mode(), 1)
+                && config_matches(p, text.as_bytes())?)
+        };
+        if !matches_original(&path)? {
+            return fail("Moonraker config changed during registration");
+        }
+        rename(&backup, &path, RenameFlags::EXCHANGE)?;
+        let _ = dir.keep();
+        if !matches!(matches_original(&backup), Ok(true)) {
+            // An editor saved between inspection and exchange. Return its entry
+            // only while our publication is still live. Keep both names on error.
+            if matches_published(&path, &staged, &candidate).unwrap_or(false) {
+                rename(&backup, &path, RenameFlags::EXCHANGE).map_err(|e| {
+                    format!("config changed; recovery at {}: {e}", backup.display())
+                })?;
             }
-            staged.persist_noclobber(&path)?;
-            Ok(())
-        })();
-        if let Err(cause) = publish {
-            renameat_with(CWD, &backup, CWD, &path, RenameFlags::NOREPLACE)
-                .map_err(|e| format!("{cause}; original retained at {}: {e}", backup.display()))?;
-            fs::remove_dir(recovery)?;
-            return Err(cause);
+            return fail(format!(
+                "Moonraker config changed during registration; inspect {} and {}",
+                path.display(),
+                backup.display()
+            ));
         }
         Ok(format!(
             "registered {name} with Moonraker; original at {}",
@@ -692,16 +734,7 @@ fn inspect(o: &Options, sys: &dyn System, overwrite: bool) -> Result<Plan> {
         (_, None) => Conf::Create,
         (Component::Klipper, Some(_)) => Conf::Keep,
         (Component::Moonraker, Some(_)) => {
-            let file = open_config(&config)?;
-            let meta = file.metadata()?;
-            if !meta.is_file() {
-                return fail(format!("{} is not a regular file", config.display()));
-            }
-            let mut original = Vec::new();
-            file.take(meta.len() + 1).read_to_end(&mut original)?;
-            if original.len() as u64 != meta.len() {
-                return fail(format!("{} changed during inspection", config.display()));
-            }
+            let original = read_config_snapshot(&config)?;
             let report = crate::config_check::moonraker_snapshot(&original);
             if report.ready() {
                 Conf::Keep
@@ -922,6 +955,20 @@ fn open_config(path: &Path) -> Result<File> {
         .map_err(|e| format!("cannot read {}: {e}; leaving it unchanged", path.display()).into())
 }
 
+fn read_config_snapshot(path: &Path) -> Result<Vec<u8>> {
+    let file = open_config(path)?;
+    let meta = file.metadata()?;
+    if !meta.is_file() {
+        return fail(format!("{} is not a regular file", path.display()));
+    }
+    let mut original = Vec::new();
+    file.take(meta.len() + 1).read_to_end(&mut original)?;
+    if original.len() as u64 != meta.len() {
+        return fail(format!("{} changed during inspection", path.display()));
+    }
+    Ok(original)
+}
+
 // A replacement FIFO must never wait for a writer. Inspect the opened
 // descriptor and read at most one byte beyond the expected contents.
 fn config_matches(path: &Path, expected: &[u8]) -> Result<bool> {
@@ -935,16 +982,15 @@ fn config_matches(path: &Path, expected: &[u8]) -> Result<bool> {
     Ok(bytes == expected)
 }
 
-impl ConfigChange {
-    fn matches_published(&self, path: &Path, file: &File) -> Result<bool> {
-        let live = path.symlink_metadata()?;
-        let owned = file.metadata()?;
-        Ok((live.dev(), live.ino()) == (owned.dev(), owned.ino())
-            && config_matches(path, &self.content)?)
-    }
+fn matches_published(path: &Path, file: &File, content: &[u8]) -> Result<bool> {
+    let live = path.symlink_metadata()?;
+    let owned = file.metadata()?;
+    Ok((live.dev(), live.ino()) == (owned.dev(), owned.ino()) && config_matches(path, content)?)
+}
 
+impl ConfigChange {
     fn restore(&self) -> Result<()> {
-        self.restore_if(|path, file| self.matches_published(path, file))
+        self.restore_if(|path, file| matches_published(path, file, &self.content))
     }
 
     fn restore_if(&self, verify: impl FnOnce(&Path, &File) -> Result<bool>) -> Result<()> {

@@ -201,6 +201,7 @@ impl Fixture {
         let o = Options {
             unattended: false,
             held_home: None,
+            moonraker_port: 7125,
             ui: ui.into(),
             home: base.join("home"),
             pins: base.join("ui_versions.conf"),

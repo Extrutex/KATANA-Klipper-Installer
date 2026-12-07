@@ -126,6 +126,30 @@ def test_no_python_backend_uses_bash_only_when_no_report(sandbox):
     assert not (sandbox / "sudo").exists()
 
 
+def test_cancelled_env_report_renders_through_bash_without_provisioning(sandbox):
+    report = dependencies()
+    report["checks"].append(dict(name="cancelled", ok=False, fatal=True,
+                                 detail="environment check cancelled"))
+    report.update(ready=False, fatal_checks=["cancelled"])
+    result = shell(sandbox, 'check_environment', binary(sandbox, report, 1))
+    assert result.returncode == 1
+    assert "ERROR cancelled: environment check cancelled" in result.stderr
+    assert not (sandbox / "fallback").exists() and not (sandbox / "sudo").exists()
+
+
+@pytest.mark.parametrize("fault", ["nonfatal", "duplicate", "missing-check"])
+def test_cancellation_cannot_hide_an_invalid_env_report(fault):
+    report = copy.deepcopy(ENV)
+    cancelled = dict(name="cancelled", ok=False, fatal=fault != "nonfatal", detail="cancelled")
+    if fault == "missing-check":
+        report["checks"].pop()
+    report["checks"].extend([cancelled] * (2 if fault == "duplicate" else 1))
+    fatal = [c["name"] for c in report["checks"] if c["fatal"]]
+    report.update(ready=not fatal, fatal_checks=fatal)
+    with pytest.raises(ValueError):
+        bridge_report.validate(report, "env-check", int(bool(fatal)))
+
+
 def test_rust_preflight_no_dependencies_never_calls_sudo(sandbox):
     result = shell(sandbox, 'check_environment', binary(sandbox, ENV))
     assert result.returncode == 0, result.stderr

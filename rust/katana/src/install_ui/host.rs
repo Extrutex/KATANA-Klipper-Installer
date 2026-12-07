@@ -156,6 +156,7 @@ impl Admin for Sudo {
     fn run(&self, program: &str, args: &[&Path], input: Option<&[u8]>) -> Result<()> {
         let seconds = if program == "apt-get" { 1800 } else { 120 };
         let mut cmd = Cmd::sudo(program, Duration::from_secs(seconds))
+            .inherit_stderr()
             .args(args.iter().map(|p| p.as_os_str()));
         if let Some(data) = input {
             cmd = cmd.input(data);

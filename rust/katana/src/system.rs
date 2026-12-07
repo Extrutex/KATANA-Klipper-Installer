@@ -51,6 +51,11 @@ pub fn interrupted() -> bool {
 // the signal arrives. Let its caller record ownership before the next check.
 pub fn finish_change(apply: impl FnOnce() -> Result<()>) -> Result<()> {
     check_cancelled()?;
+    defer_cancellation(apply)
+}
+
+// Once rollback owns a transaction, its bounded cleanup must still run.
+pub fn defer_cancellation(apply: impl FnOnce() -> Result<()>) -> Result<()> {
     let previous = RECORDING.replace(true);
     let result = apply();
     RECORDING.set(previous);
@@ -72,6 +77,7 @@ pub struct Cmd {
     pub timeout: Duration,
     term_grace: Duration,
     capture_limit: u64,
+    inherit_stderr: bool,
     pub input: Option<Vec<u8>>,
     pub env: Vec<(&'static str, &'static str)>,
 }
@@ -85,6 +91,7 @@ impl Cmd {
             timeout,
             term_grace: Duration::from_secs(10),
             capture_limit: 64 * 1024,
+            inherit_stderr: false,
             input: None,
             env: Vec::new(),
         }
@@ -98,6 +105,10 @@ impl Cmd {
     /// Read-only queries can be killed immediately when their budget expires.
     pub fn hard_deadline(mut self) -> Self {
         self.term_grace = Duration::ZERO;
+        self
+    }
+    pub fn inherit_stderr(mut self) -> Self {
+        self.inherit_stderr = true;
         self
     }
     pub fn capture_limit(mut self, bytes: u64) -> Self {
@@ -321,7 +332,11 @@ impl System for Host {
                 Stdio::null()
             })
             .stdout(if capture { Stdio::piped() } else { self.sink() })
-            .stderr(self.sink());
+            .stderr(if cmd.inherit_stderr {
+                Stdio::inherit()
+            } else {
+                self.sink()
+            });
         let mut child = {
             #[cfg(test)]
             let _guard = crate::INSTALL_FD_GUARD.write().unwrap();

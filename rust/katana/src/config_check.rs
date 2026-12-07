@@ -49,13 +49,32 @@ struct Section {
     values: BTreeMap<String, String>,
 }
 
-struct Config {
+pub(crate) struct Config {
     sections: Vec<Section>,
 }
 
 impl Config {
     fn section(&self, name: &str) -> Option<&Section> {
         self.sections.iter().find(|s| s.name == name)
+    }
+
+    pub(crate) fn has_section(&self, name: &str) -> bool {
+        self.section(name).is_some()
+    }
+
+    pub(crate) fn server_port(&self) -> Result<u16, String> {
+        let server = self.section("server").ok_or("[server] section missing")?;
+        // An explicitly empty port is invalid. Only an absent port has a default.
+        let raw = server
+            .values
+            .get("port")
+            .or_else(|| self.section("DEFAULT")?.values.get("port"))
+            .map_or("7125", |s| s.trim());
+        match number_literal(raw).and_then(|value| value.parse::<i64>().ok()) {
+            Some(port @ 1..=65535) => Ok(port as u16),
+            Some(port) => Err(format!("port {port} out of range 1-65535")),
+            None => Err(format!("port is not a number: {raw:?}")),
+        }
     }
 
     fn get(&self, section: &str, key: &str) -> &str {
@@ -73,7 +92,7 @@ impl Config {
 
 /// INI subset used by ConfigParser: case-sensitive sections, case-insensitive options,
 /// colon/equal delimiters, indentation-based continuations, literal percent/Jinja text.
-fn parse(text: &str) -> Result<Config, String> {
+pub(crate) fn parse(text: &str) -> Result<Config, String> {
     let mut config = Config {
         sections: Vec::new(),
     };
@@ -234,27 +253,9 @@ fn moonraker(parsed: Result<Config, Check>) -> Vec<Check> {
         false,
         "[server] present".into(),
     ));
-    let raw = config.get("server", "port");
-    // The documented Moonraker default applies only to an absent port option.
-    let raw = if raw.is_empty()
-        && !config
-            .section("server")
-            .unwrap()
-            .values
-            .contains_key("port")
-        && !config
-            .section("DEFAULT")
-            .is_some_and(|s| s.values.contains_key("port"))
-    {
-        "7125"
-    } else {
-        raw
-    };
-    let (ok, detail) = match number_literal(raw).and_then(|value| value.parse::<i64>().ok()) {
-        Some(port) if (1..=65535).contains(&port) => (true, format!("port = {port}")),
-        Some(port) => (false, format!("port {port} out of range 1-65535")),
-        None => (false, format!("port is not a number: {raw:?}")),
-    };
+    let port = config.server_port();
+    let ok = port.is_ok();
+    let detail = port.map(|p| format!("port = {p}")).unwrap_or_else(|e| e);
     checks.push(Check::new("server_port", ok, !ok, detail));
     let uds = config.get("server", "klippy_uds_address");
     if !uds.is_empty() {

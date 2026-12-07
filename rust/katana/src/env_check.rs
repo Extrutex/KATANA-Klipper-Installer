@@ -3,10 +3,10 @@
 
 use crate::report::{Check, Report};
 use crate::system::{Cmd, Host, System};
-use std::net::{TcpStream, ToSocketAddrs};
+use std::net::{SocketAddr, TcpStream, ToSocketAddrs};
 use std::path::Path;
 
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 pub const REQUIRED_BINARIES: &[&str] = &[
     "git",
@@ -138,6 +138,28 @@ pub fn check_connectivity(
     Check::new("connectivity", false, true, detail)
 }
 
+fn connect_addresses(
+    addresses: &[SocketAddr],
+    deadline: Instant,
+    now: impl Fn() -> Instant,
+    mut connect: impl FnMut(&SocketAddr, Duration) -> std::io::Result<()>,
+) -> Result<(), String> {
+    let mut last = String::from("no address");
+    for (index, addr) in addresses.iter().enumerate() {
+        let remaining = deadline.saturating_duration_since(now());
+        let attempts = u32::try_from(addresses.len() - index).unwrap_or(u32::MAX);
+        let timeout = remaining / attempts;
+        if timeout.is_zero() {
+            return Err("connectivity probe timed out".into());
+        }
+        match connect(addr, timeout) {
+            Ok(()) => return Ok(()),
+            Err(e) => last = e.to_string(),
+        }
+    }
+    Err(last)
+}
+
 fn tcp_connect(host: &str, port: u16) -> Result<(), String> {
     // The resolver itself has no portable deadline. Bound the total wait,
     // including DNS and every address, before trying the next host.
@@ -152,23 +174,17 @@ fn tcp_connect(host: &str, port: u16) -> Result<(), String> {
             let addrs = (host.as_str(), port)
                 .to_socket_addrs()
                 .map_err(|e| e.to_string())?;
-            let mut last = String::from("no address");
-            for addr in addrs {
-                let remaining = deadline.saturating_duration_since(std::time::Instant::now());
-                if remaining.is_zero() {
-                    return Err("connectivity probe timed out".into());
-                }
-                match TcpStream::connect_timeout(&addr, remaining) {
-                    Ok(_) => return Ok(()),
-                    Err(e) => last = e.to_string(),
-                }
-            }
-            Err(last)
+            connect_addresses(
+                &addrs.collect::<Vec<_>>(),
+                deadline,
+                Instant::now,
+                |addr, timeout| TcpStream::connect_timeout(addr, timeout).map(drop),
+            )
         })();
         let _ = send.send(result);
     });
     receive
-        .recv_timeout(CONNECT_TIMEOUT)
+        .recv_timeout(deadline.saturating_duration_since(Instant::now()))
         .map_err(|e| e.to_string())?
 }
 
@@ -307,6 +323,40 @@ pub fn run_all() -> Report {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn slow_first_address_leaves_time_for_reachable_alternate_after_dns() {
+        let start = Instant::now();
+        let clock = std::cell::Cell::new(start + Duration::from_secs(1));
+        let addresses = [
+            "[::1]:443".parse().unwrap(),
+            "127.0.0.1:443".parse().unwrap(),
+        ];
+        let mut calls = Vec::new();
+        let deadline = start + CONNECT_TIMEOUT;
+        connect_addresses(
+            &addresses,
+            deadline,
+            || clock.get(),
+            |addr, timeout| {
+                calls.push((*addr, timeout));
+                assert!(clock.get() + timeout <= deadline);
+                if *addr == addresses[0] {
+                    clock.set(clock.get() + timeout);
+                    return Err(std::io::ErrorKind::TimedOut.into());
+                }
+                Ok(())
+            },
+        )
+        .unwrap();
+        assert_eq!(
+            calls,
+            [
+                (addresses[0], Duration::from_secs(1)),
+                (addresses[1], Duration::from_secs(1))
+            ]
+        );
+    }
 
     #[test]
     fn root_is_fatal_and_normal_user_is_ok() {

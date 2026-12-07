@@ -181,41 +181,62 @@ fn standard_apply_publishes_all_three_components_under_the_shared_lock() {
             panic!("unexpected package installation")
         }
     }
-    let prefix = Prefix {
-        native: Native::default(),
-        ui: install_ui::tests::Fixture::new("mainsail"),
-    };
-    let root = prefix.ui.root();
-    std::fs::create_dir(root.join("systemd")).unwrap();
-    let mut args: Vec<String> = "--profile standard --ui mainsail --user pi --port 7125 --yes"
-        .split_whitespace()
-        .map(str::to_string)
-        .collect();
-    for (flag, path) in [
-        ("--home", "home"),
-        ("--data-dir", "data"),
-        ("--systemd-dir", "systemd"),
-        ("--polkit-dir", "polkit"),
-        ("--nginx-dir", "nginx"),
-        ("--nginx-log-dir", "logs"),
-        ("--versions-file", "ui_versions.conf"),
-        ("--log-file", "install.log"),
-    ] {
-        args.extend([flag.into(), root.join(path).to_str().unwrap().into()]);
+    for existing_port in [None, Some(7131)] {
+        let prefix = Prefix {
+            native: Native::default(),
+            ui: install_ui::tests::Fixture::new("mainsail"),
+        };
+        let root = prefix.ui.root();
+        std::fs::create_dir(root.join("systemd")).unwrap();
+        if let Some(port) = existing_port {
+            std::fs::create_dir_all(root.join("data/config")).unwrap();
+            std::fs::write(
+                root.join("data/config/moonraker.conf"),
+                format!("[server]\nport = {port} # local\n"),
+            )
+            .unwrap();
+        }
+        let mut args: Vec<String> = "--profile standard --ui mainsail --user pi --port 7126 --yes"
+            .split_whitespace()
+            .map(str::to_string)
+            .collect();
+        for (flag, path) in [
+            ("--home", "home"),
+            ("--data-dir", "data"),
+            ("--systemd-dir", "systemd"),
+            ("--polkit-dir", "polkit"),
+            ("--nginx-dir", "nginx"),
+            ("--nginx-log-dir", "logs"),
+            ("--versions-file", "ui_versions.conf"),
+            ("--log-file", "install.log"),
+        ] {
+            args.extend([flag.into(), root.join(path).to_str().unwrap().into()]);
+        }
+        let result = execute(&Options::parse(&args).unwrap(), &prefix);
+        assert_eq!(result.code, 0, "{:?}", result.stderr);
+        for file in [
+            "home/klipper/klippy/klippy.py",
+            "home/moonraker/moonraker/moonraker.py",
+            "home/mainsail/index.html",
+            "systemd/klipper.service",
+            "systemd/moonraker.service",
+            "data/config/printer.cfg",
+            "nginx/sites-enabled/mainsail",
+        ] {
+            assert!(root.join(file).is_file(), "{file}");
+        }
+        let conf = std::fs::read_to_string(root.join("data/config/moonraker.conf")).unwrap();
+        let port = existing_port.unwrap_or(7126);
+        assert!(
+            conf.contains("[update_manager Mainsail]") && conf.contains(&format!("port = {port}"))
+        );
+        let site = std::fs::read_to_string(root.join("nginx/sites-enabled/mainsail")).unwrap();
+        let upstreams: Vec<_> = site
+            .lines()
+            .filter_map(|line| line.trim().strip_prefix("proxy_pass "))
+            .collect();
+        let http = format!("http://localhost:{port};");
+        let websocket = format!("http://localhost:{port}/websocket;");
+        assert_eq!(upstreams, [&http, &http, &http, &websocket, &http, &http]);
     }
-    let result = execute(&Options::parse(&args).unwrap(), &prefix);
-    assert_eq!(result.code, 0, "{:?}", result.stderr);
-    for file in [
-        "home/klipper/klippy/klippy.py",
-        "home/moonraker/moonraker/moonraker.py",
-        "home/mainsail/index.html",
-        "systemd/klipper.service",
-        "systemd/moonraker.service",
-        "data/config/printer.cfg",
-        "nginx/sites-enabled/mainsail",
-    ] {
-        assert!(root.join(file).is_file(), "{file}");
-    }
-    let conf = std::fs::read_to_string(root.join("data/config/moonraker.conf")).unwrap();
-    assert!(conf.contains("[update_manager Mainsail]") && conf.contains("port = 7125"));
 }

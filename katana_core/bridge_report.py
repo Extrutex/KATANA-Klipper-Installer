@@ -66,8 +66,14 @@ def validate(report, command, status, targets=()):
             if check["ok"] != (not missing):
                 raise ValueError("dependency verdict disagrees with missing packages")
     names = {check["name"] for check in checks}
-    if command == "env-check" and (names != ENV_CHECKS or len(checks) != len(ENV_CHECKS)):
-        raise ValueError("incomplete environment report")
+    if command == "env-check":
+        expected = ENV_CHECKS
+        if "cancelled" in names:
+            if not _one(checks, "cancelled")["fatal"]:
+                raise ValueError("environment cancellation must be fatal")
+            expected = expected | {"cancelled"}
+        if names != expected or len(checks) != len(expected):
+            raise ValueError("incomplete environment report")
     if command in ("install-ui", "plan-ui"):
         if len(targets) != 1 or targets[0] not in ("mainsail", "fluidd", "horizon"):
             raise ValueError("installer report requires one requested UI")

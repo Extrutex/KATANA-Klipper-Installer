@@ -315,27 +315,37 @@ headless_rust_install() {
     if [[ "$dry" == 1 ]]; then args+=(--dry-run); mode=plan; fi
     if [[ "$yes" == 1 ]]; then args+=(--yes); fi
 
-    local output pid="" interrupted=0 rc=0 sig
+    local output rendered pid="" interrupted=0 before_wait rc=0 sig
     local old_int old_term old_hup
     output="$(mktemp)" || return 1
     old_int="$(trap -p INT)"; old_term="$(trap -p TERM)"; old_hup="$(trap -p HUP)"
-    trap 'interrupted=1; if [[ -n "$pid" ]]; then kill -TERM "$pid" 2>/dev/null || :; fi' INT TERM HUP
+    trap 'interrupted=$((interrupted + 1)); if [[ -n "$pid" ]]; then kill -TERM "$pid" 2>/dev/null || :; fi' INT TERM HUP
     "$bin" "${args[@]}" </dev/null >"$output" &
     pid=$!
-    if [[ "$interrupted" == 1 ]]; then kill -TERM "$pid" 2>/dev/null || :; fi
+    if [[ "$interrupted" -ne 0 ]]; then kill -TERM "$pid" 2>/dev/null || :; fi
     while :; do
+        before_wait="$interrupted"
         rc=0; wait "$pid" || rc=$?
-        if [[ "$rc" -le 128 ]] || ! kill -0 "$pid" 2>/dev/null; then break; fi
+        # A trap can interrupt wait just as the child exits. Reap its actual
+        # status even when it is already gone by the time the trap returns.
+        if [[ "$rc" -le 128 || "$before_wait" == "$interrupted" ]]; then break; fi
     done
     pid=""
-    if [[ "$interrupted" == 1 ]]; then
+    if [[ "$interrupted" -ne 0 ]]; then
         headless_err "KATANA: installation cancelled."
+    fi
+    if [[ "$interrupted" -ne 0 && "$rc" != 1 ]]; then
+        # A late success or an incomplete signal exit cannot confirm installation.
         rc=1
     elif [[ "$rc" == 2 ]]; then
         # Native usage errors have already been written to stderr.
         :
-    elif ! python3 "$decoder" --command headless --profile "$profile" --ui "$ui" \
-            --mode "$mode" --confirmed "$yes" --status "$rc" <"$output"; then
+    elif rendered="$(python3 "$decoder" --command headless --profile "$profile" --ui "$ui" \
+            --mode "$mode" --confirmed "$yes" --status "$rc" <"$output")"; then
+        if [[ -n "$rendered" && ( "$interrupted" == 0 || ( "$mode" == plan && "$rc" == 1 ) ) ]]; then
+            printf '%s\n' "$rendered"
+        fi
+    else
         headless_err "Invalid Rust headless installer result (exit $rc)."
         rc=1
     fi
@@ -344,7 +354,7 @@ headless_rust_install() {
     eval "$old_int"
     eval "$old_term"
     eval "$old_hup"
-    if [[ "$interrupted" == 1 ]]; then return 1; fi
+    if [[ "$interrupted" -ne 0 ]]; then return 1; fi
     return "$rc"
 }
 

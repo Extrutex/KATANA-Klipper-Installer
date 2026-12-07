@@ -22,6 +22,7 @@ fn fail<T>(message: impl Into<String>) -> Result<T> {
 pub struct Options {
     pub unattended: bool,
     pub held_home: Option<std::rc::Rc<File>>,
+    pub moonraker_port: u16,
     ui: String,
     pins: PathBuf,
     home: PathBuf,
@@ -76,6 +77,7 @@ impl Options {
         Ok(Self {
             unattended: false,
             held_home: None,
+            moonraker_port: 7125,
             ui: ui.to_owned(),
             pins: path("--versions-file")?,
             home: path("--home")?,
@@ -334,6 +336,7 @@ fn install(
             None,
         )
         .map_err(|e| format!("cannot reserve nginx transaction at {}: {e}", tx.display()))?;
+    let mut activation_started = false;
     let result = (|| {
         let plan = nginx::Plan::read(o, admin, overwrite, false)?;
         let mode = home.metadata()?.permissions().mode();
@@ -347,6 +350,7 @@ fn install(
             if mode & 1 == 0 {
                 home.set_permissions(Permissions::from_mode(mode | 1))?;
             }
+            activation_started = true;
             plan.activate(admin, &tx, &o.nginx, &web.join("index.html"))
         })();
         if let Err(cause) = activation {
@@ -433,7 +437,13 @@ fn install(
     {
         return result;
     }
-    if let Err(e) = admin.run("rm", &["-rf".as_ref(), "--".as_ref(), &tx], None) {
+    if let Err(e) = crate::system::defer_cancellation(|| {
+        if activation_started {
+            admin.run("rm", &["-rf".as_ref(), "--".as_ref(), &tx], None)
+        } else {
+            admin.run("rmdir", &["--".as_ref(), &tx], None)
+        }
+    }) {
         return fail(format!(
             "{}; cannot clean nginx transaction at {}: {e}",
             result.unwrap_or_else(|e| e.to_string()),
