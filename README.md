@@ -123,6 +123,9 @@ flashes on its own.
 
 ## Unattended installation
 
+The standalone Rust command is `katana install`. It accepts explicit instance
+paths and offers the same four exit codes. See the [native CLI contract](docs/RUST_BINARIES.md#unattended-installation).
+
 ```bash
 ./katanaos.sh install --profile standard --dry-run            # print the plan, change nothing
 ./katanaos.sh install --profile standard --ui mainsail --yes
@@ -252,9 +255,9 @@ paths are used.
 | Environment check | Rust `env-check`, Python, Bash fallback | Python | Rust unit tests, CLI and bridge contracts, native and ARM under QEMU | pending |
 | Config check (`printer.cfg`, `moonraker.conf`) | Rust `config-check`, Python, Bash fallback | Python | as above, plus differential tests against the Python validator | pending |
 | Web UI install | Rust `install-ui`, Bash | Bash | Rust installer contracts native and under QEMU; Bash suite `test_web_ui.sh` | pending: live download, nginx/systemd activation, Raspberry Pi |
-| Web UI removal, Moonraker registration | Bash | Bash | `test_web_ui.sh` | pending |
+| Web UI removal, menu-based Moonraker registration | Bash | Bash | `test_web_ui.sh` | pending |
 | Klipper + Moonraker install | Rust `install-klipper` / `install-moonraker`, Bash | Bash | Rust installer tests with recording fakes for git, pip, apt, sudo and systemd, native and under QEMU; release-CLI and Bash-bridge contracts | pending: live systemd/polkit, network, Raspberry Pi |
-| Unattended flow | Bash (calls the Rust installers when selected) | Bash | headless install with stubs; container run with real nginx | pending |
+| Unattended flow | Rust `install`, Bash | Bash | Native plan, preflight, JSON and exit codes, process cancellation, full installation with recording host adapters | pending: hosted step-5 CI, live Debian services and Raspberry Pi |
 | Update API, update service | Bash | Bash | contract tests with local fixtures; systemd and polkit faked | pending |
 | Engine switch, instances, backup/restore, uninstaller | Bash | Bash | interaction sweep; engine switch behaviour tests with stubs | pending |
 | Firmware build/flash, Katapult, CAN | Bash, Python flash registry | Bash | interaction sweep with recording stubs; flash registry pytest | **hardware acceptance pending** |

@@ -1,0 +1,233 @@
+"""Release and bridge contracts for unattended installation, using a local prefix."""
+import fcntl
+import json
+import os
+from pathlib import Path
+import signal
+import subprocess
+import time
+
+import pytest
+
+from test_rust_install_klipper import ROOT, USER, binary, host, script
+
+
+def argv(root, profile, ui):
+    args = ["install", "--profile", profile, "--ui", ui, "--home", str(root / "home"),
+            "--data-dir", str(root / "data"), "--log-file", str(root / "install.log"),
+            "--user", USER, "--systemd-dir", str(root / "systemd"), "--port", "7125",
+            "--polkit-dir", str(root / "polkit")]
+    if profile == "standard" and ui != "none":
+        args += ["--versions-file", str(ROOT / "configs/ui_versions.conf"),
+                 "--nginx-dir", str(root / "nginx"), "--nginx-log-dir", str(root / "nginx-logs")]
+    return args
+
+
+def run(binary, env, *args):
+    return subprocess.run([binary, *args], env=env, stdin=subprocess.DEVNULL,
+                          capture_output=True, text=True, timeout=15)
+
+
+def plan_host(host):
+    root, env = host
+    (root / "nginx").mkdir()
+    (root / "nginx/nginx.conf").write_text("http { include sites-enabled/*; }\n")
+    for tool in ("git", "apt-get", "virtualenv", "sudo", "curl", "nginx"):
+        script(root / "bin" / tool, 'echo unexpected >> "$HOME/mutation"; exit 91\n')
+    env = {k: v for k, v in env.items() if not k.startswith(("KATANA_MAINSAIL_", "KATANA_HORIZON_", "KATANA_FLUIDD_"))}
+    return root, env
+
+
+@pytest.mark.parametrize("profile,ui,expected", [
+    ("minimal", "fluidd", []), ("standard", "none", []), ("standard", "mainsail", ["mainsail"]),
+    ("standard", "fluidd", ["fluidd"]), ("standard", "horizon", ["horizon"]),
+])
+def test_native_plan_text_json_and_exit_code(binary, host, profile, ui, expected):
+    root, env = plan_host(host)
+    args = argv(root, profile, ui) + ["--dry-run"]
+    text = run(binary, env, *args)
+    result = run(binary, env, *args, "--json")
+    blocked = ui == "horizon"
+    assert result.returncode == text.returncode == int(blocked), (text.stdout, text.stderr)
+    report = json.loads(result.stdout)
+    assert (report["operation"], report["profile"], report["ui"]) == ("plan", profile, ui)
+    assert report["ready"] is (not blocked)
+    steps = ["klipper", "moonraker"] + expected
+    assert [c["name"] for c in report["checks"]] == ["plan_" + s for s in steps]
+    for i, step in enumerate(steps, 1):
+        assert f"    {i}. {step}" in text.stdout
+    if blocked:
+        assert "3. horizon   BLOCKED: no pinned release" in text.stdout
+    assert "complete" not in text.stdout and not (root / "home/mutation").exists()
+
+
+@pytest.mark.parametrize("extra,code", [([], 3), (["--unknown"], 2), (["--profile"], 2),
+                                         (["--yes", "-y"], 2)])
+def test_confirmation_and_usage_never_reach_the_host(binary, host, extra, code):
+    root, env = plan_host(host)
+    proc = run(binary, env, *argv(root, "minimal", "none"), "--json", *extra)
+    assert proc.returncode == code
+    if code == 3:
+        assert json.loads(proc.stdout)["fatal_checks"] == ["confirmation"]
+        assert "--yes" in run(binary, env, *argv(root, "minimal", "none")).stderr
+    else:
+        assert proc.stderr and not proc.stdout
+    assert not (root / "calls").exists()
+
+
+@pytest.mark.parametrize("fault", ["mirror", "alias", "config-target", "fifo", "lock", "foreign-env"])
+def test_known_blockers_precede_packages_and_services(binary, host, fault):
+    root, env = plan_host(host)
+    args = argv(root, "standard", "mainsail")
+    lock = os.open(root / "home", os.O_RDONLY)
+    try:
+        if fault == "mirror":
+            env["KATANA_MAINSAIL_URL"] = "https://mirror.invalid/site.zip"
+        elif fault == "alias":
+            args[args.index("--data-dir") + 1] = str(root / "home/mainsail/config")
+        elif fault == "config-target":
+            (root / "data/config").mkdir(parents=True)
+            (root / "data/config/printer.cfg").symlink_to(root / "home/mainsail/config.cfg")
+        elif fault == "fifo":
+            os.mkfifo(root / "pins")
+            args[args.index("--versions-file") + 1] = str(root / "pins")
+        elif fault == "foreign-env":
+            (root / "home/klippy-env").mkdir()
+            (root / "home/moonraker-env").symlink_to(root / "home/klippy-env")
+        else:
+            fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        proc = run(binary, env, *args, "--yes", "--json")
+        assert proc.returncode == 1, (proc.stdout, proc.stderr)
+        report = json.loads(proc.stdout)
+        assert not report["ready"]
+        assert report["fatal_checks"] == ["lock" if fault == "lock" else "plan_mainsail"]
+        if fault == "mirror":
+            assert "KATANA_MAINSAIL_URL is set without KATANA_MAINSAIL_SHA256" in report["checks"][0]["detail"]
+        assert not (root / "calls").exists() and not (root / "home/mutation").exists()
+    finally:
+        os.close(lock)
+
+
+def test_managed_horizon_can_be_reused_without_a_release(binary, host):
+    root, env = plan_host(host)
+    web = root / "home/horizon"
+    web.mkdir(mode=0o755)
+    for name in (".version", "index.html"):
+        (web / name).write_text("existing")
+        (web / name).chmod(0o644)
+    web.chmod(0o755)
+    proc = run(binary, env, *argv(root, "standard", "horizon"), "--dry-run", "--json")
+    assert proc.returncode == 0, proc.stdout
+    assert "reuse existing horizon" in json.loads(proc.stdout)["checks"][-1]["detail"]
+    assert not (root / "home/mutation").exists()
+
+
+def bridge(root, env, binary, command):
+    env = dict(env, KATANA_RUST_BIN=binary, KATANA_ROOT=str(ROOT),
+               LOG_FILE=str(root / "katana.log"), KATANA_SYSTEMD_DIR=str(root / "systemd"),
+               KATANA_POLKIT_DIR=str(root / "polkit"))
+    return subprocess.run(["bash", "-c", 'source "$KATANA_ROOT/core/headless.sh"\n' + command],
+                          env=env, capture_output=True, text=True, timeout=15, stdin=subprocess.DEVNULL)
+
+
+def test_bridge_matches_native_plan_and_confirmation(binary, host):
+    root, env = plan_host(host)
+    for flags, native in [("0 1", ["--dry-run"]), ("0 0", [])]:
+        shell = bridge(root, env, binary, "run_headless_install minimal none " + flags)
+        proc = run(binary, env, *argv(root, "minimal", "none"), *native)
+        assert (shell.returncode, shell.stdout, shell.stderr) == (proc.returncode, proc.stdout, proc.stderr)
+    assert not (root / "home/mutation").exists()
+
+
+@pytest.mark.parametrize("corrupt", ["empty", "wrong-ui", "wrong-operation", "missing-step", "bad-status"])
+def test_selected_backend_cannot_silently_report_success_or_fall_back(binary, host, corrupt):
+    root, env = plan_host(host)
+    proc = run(binary, env, *argv(root, "minimal", "none"), "--dry-run", "--json")
+    report = json.loads(proc.stdout)
+    if corrupt == "wrong-ui":
+        report["ui"] = "fluidd"
+    if corrupt == "wrong-operation":
+        report["operation"] = "install"
+    if corrupt == "missing-step":
+        report["checks"].pop()
+    fake = root / "broken"
+    script(fake, "cat \"$HOME/report\"\nexit " + ("1" if corrupt == "bad-status" else "0"))
+    (root / "home/report").write_text("" if corrupt == "empty" else json.dumps(report))
+    shell = bridge(root, env, str(fake), "run_headless_install minimal none 0 1")
+    assert shell.returncode == 1 and "Invalid Rust headless" in shell.stderr
+    assert not shell.stdout and not (root / "home/mutation").exists()
+
+
+@pytest.mark.parametrize("shell", [False, True])
+def test_term_to_installer_pid_stops_query_descendants(binary, host, shell):
+    root, env = plan_host(host)
+    script(root / "bin/systemctl", """
+sh -c 'trap "" TERM; echo ready > "$HOME/ready"; sleep 1; echo orphan > "$HOME/orphan"' &
+wait
+""")
+    if shell:
+        command = ["bash", "-c", 'source "$KATANA_ROOT/core/headless.sh"; run_headless_install minimal none 1 0']
+        env.update(KATANA_ROOT=str(ROOT), KATANA_RUST_BIN=binary, LOG_FILE=str(root / "log"),
+                   KATANA_SYSTEMD_DIR=str(root / "systemd"), KATANA_POLKIT_DIR=str(root / "polkit"))
+    else:
+        command = [binary, *argv(root, "minimal", "none"), "--yes"]
+    with subprocess.Popen(command, env=env, stdin=subprocess.DEVNULL,
+                          stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True) as proc:
+        try:
+            for _ in range(150):
+                if (root / "home/ready").exists():
+                    break
+                assert proc.poll() is None
+                time.sleep(.05)
+            assert (root / "home/ready").exists()
+            proc.send_signal(signal.SIGTERM)
+            stdout, stderr = proc.communicate(timeout=10)
+            assert proc.returncode == 1 and "cancel" in stderr
+            assert "install complete" not in stdout
+        finally:
+            if proc.poll() is None:
+                proc.terminate()
+    time.sleep(1.1)
+    assert not (root / "home/orphan").exists() and not (root / "home/mutation").exists()
+
+
+@pytest.mark.parametrize("profile,ui", [("minimal", "fluidd"), ("standard", "none"),
+                                         ("standard", "mainsail"), ("standard", "fluidd"),
+                                         ("standard", "horizon")])
+def test_native_plan_matches_sourced_bash_fallback_byte_for_byte(binary, host, profile, ui):
+    root, env = plan_host(host)
+    bash = bridge(root, env, "", f'''
+source "$KATANA_ROOT/core/integrity.sh"
+source "$KATANA_ROOT/modules/ui/install_ui.sh"
+run_headless_install {profile} {ui} 0 1
+''')
+    native = run(binary, env, *argv(root, profile, ui), "--dry-run")
+    assert (native.returncode, native.stdout, native.stderr) == (bash.returncode, bash.stdout, bash.stderr)
+    assert not (root / "home/mutation").exists()
+
+
+@pytest.mark.parametrize("failed", [False, True])
+def test_bridge_renders_only_confirmed_apply_results(host, failed):
+    root, env = plan_host(host)
+    names = ["plan_klipper", "plan_moonraker", "environment", "install_klipper"]
+    if not failed:
+        names.append("install_moonraker")
+    checks = [dict(name=name, ok=not (failed and name == names[-1]),
+                   fatal=failed and name == names[-1], detail="recorded") for name in names]
+    report = dict(ready=not failed, fatal_checks=[names[-1]] if failed else [], checks=checks,
+                  profile="minimal", ui="none", operation="install",
+                  stdout=["unverified output", "KATANA headless install complete."])
+    (root / "home/report").write_text(json.dumps(report))
+    fake = script(root / "backend", 'printf "%s\\n" "$@" > "$HOME/args"\ncat "$HOME/report"\n'
+                  + f"exit {int(failed)}\n")
+    shell = bridge(root, env, str(fake), '''
+post_install_verify() { echo verified; }
+run_headless_install minimal none 1 0
+''')
+    assert shell.returncode == int(failed) and "unverified output" not in shell.stdout
+    assert ("verified" in shell.stdout) is (not failed)
+    assert ("install complete." in shell.stdout) is (not failed)
+    args = (root / "home/args").read_text().splitlines()
+    assert args[0] == "install" and "--yes" in args and "--json" in args
+    if failed:
+        assert "step 'klipper' failed." in shell.stderr and "── moonraker ──" not in shell.stdout

@@ -1,9 +1,10 @@
 # KATANA Rust ARM binaries
 
 The previously validated ARM artifacts contain `version`, `env-check` and
-`config-check`. The current source also builds `install-ui`, `install-klipper`
-and `install-moonraker`, the commands that change a host. ARM artifact
-validation of this revision and real Raspberry Pi acceptance are pending.
+`config-check`. The current source also builds `install-ui`, `install-klipper`,
+`install-moonraker` and the unattended `install` command. The step-5 ARM
+release binaries passed local static ELF verification. Hosted execution of
+this revision and Raspberry Pi acceptance are pending.
 
 | Target | Linux userspace | Binary ABI |
 |---|---|---|
@@ -33,6 +34,72 @@ network; use `config-check` for offline file checks. Static linkage removes the
 need for installed shared libraries. It does not remove external tools used by
 the host preflight, or the Python decoder currently used by the Bash bridge.
 
+## Unattended installation
+
+`katana install` takes the same actions as the unattended Bash command, using
+the Rust component installers in one process. Run as the service account.
+For example, to inspect a standard Mainsail installation on a Debian host:
+
+```bash
+./katana install --profile standard --ui mainsail \
+  --user "$(id -un)" --home "$HOME" --data-dir "$HOME/printer_data" \
+  --systemd-dir /etc/systemd/system --polkit-dir /etc/polkit-1 --port 7125 \
+  --log-file "$HOME/katana.log" --versions-file "$KATANA_ROOT/configs/ui_versions.conf" \
+  --nginx-dir /etc/nginx --nginx-log-dir /var/log/nginx --dry-run --json
+```
+
+All paths must be absolute. Supply the profile and UI explicitly. Both profiles
+install the services `klipper` and `moonraker` in that order. The `standard`
+profile also installs the selected UI, unless `--ui none` is set. The
+`minimal` profile omits the UI. Omit the three UI-specific paths when there
+is no UI step. Replacing `--dry-run` with `--yes` applies the plan.
+
+| Exit | Meaning | Output with `--json` |
+|---:|---|---|
+| 0 | All selected steps are ready (plan) or completed (apply) | Report on stdout |
+| 1 | Blocked plan, failed preflight, cancellation or failed step | Failed report on stdout once the runner is initialized |
+| 2 | Invalid invocation, including an omitted required path | Diagnostic on stderr |
+| 3 | Apply requested without `--yes` | Failed `confirmation` finding on stdout |
+
+The JSON object contains `profile`, the requested `ui`, `operation`
+(`plan` or `install`), `ready`, `fatal_checks` and ordered `checks`.
+A dry run prints every `plan_<step>` result. It can query systemd and inspect
+private polkit files with passwordless sudo. It performs no connectivity
+probe, package installation or deployment. The text plan names each blocked
+step and its reason.
+
+Apply takes the shared home-directory lock and checks the UI first when
+selected, then both core steps. A blocked plan ends the run before environment
+provisioning. The in-process `env-check` supplies host findings and missing
+dependencies. A fatal finding stops the run. Missing packages are installed
+with noninteractive sudo and bounded apt commands. Failed index transfers
+and package commands are fatal on this path. Successful preflight adds the
+`environment` finding, followed by `install_<step>` findings through the
+last attempted component. The component installers repeat their destination
+checks during apply. Completed components and installed packages survive a
+later failure. Each component retains its own rollback boundary.
+
+`--yes` authorizes installation. Replacing a changed unit, polkit file, UI
+bundle or nginx site, or regenerating an invalid Moonraker config, requires
+the separate `overwrite` class. Optional mirror variables
+`KATANA_<UI>_URL` and `KATANA_<UI>_SHA256` must be supplied together and
+match the pinned digest. A missing HORIZON release blocks deployment. This
+flow can reuse a managed, publicly readable HORIZON tree with a regular
+`index.html` if it passes the existing bundle checks.
+
+Mainsail and Fluidd are registered in the selected instance's Moonraker
+configuration after UI activation. An existing section is kept. When a new
+section is published, the previous config is retained in a private
+`.katana-web-registration-*/moonraker.conf` beside it. Optional registration
+failures appear in the UI detail. Core command output goes to the explicit
+install log. Progress diagnostics go to stderr.
+
+The Bash entry point supplies its documented profile, UI and instance
+defaults. An absolute executable `KATANA_RUST_BIN` selects this command.
+The bridge validates the request, process status and complete step sequence
+before rendering a result. A selected backend failure ends that invocation.
+Leaving the variable unset keeps the Bash implementation.
+
 ## Web UI installation
 
 Run the binary as the account that owns the web files. A read-only plan needs
@@ -61,7 +128,8 @@ the repository's version file and absolute web, nginx and log directory paths.
   A server with no explicit listener reserves port 80. The installer scans
   `nginx.conf` and the standard Debian includes (`mime.types`, `modules-enabled/*.conf`,
   `conf.d/*.conf` and `sites-enabled/*`). An unresolved include blocks port
-  selection and the error names the include. A matching managed site keeps
+  selection and the error names the include. Individual nginx configuration files
+  are limited to 8 MiB. A matching managed site keeps
   its current port if available. A modified or
   unverifiable default site keeps its port unless overwrite is
   granted. A package-identical Debian default can be disabled by removing its
@@ -73,14 +141,15 @@ the repository's version file and absolute web, nginx and log directory paths.
   to install a missing nginx package. Direct invocation expects nginx to be
   provisioned unless this option is supplied. A missing `nginx.conf` blocks the
   plan unless a pending package install can supply it in `/etc/nginx`.
-  Optional Moonraker registration
-  for Mainsail and Fluidd runs in the calling Bash module.
+  Menu-based Moonraker registration for Mainsail and Fluidd runs in Bash.
+  The unattended command handles registration for its explicit data directory.
 - Pins use the five columns documented in `configs/ui_versions.conf`. A
+  version file is limited to 1 MiB. A
   `release` digest comes from the same pinned release's `<asset>.sha256`.
   `--mirror-url` accepts HTTPS or file URLs only with a literal hash in the
   pin file. The bridge checks that the accompanying mirror environment digest
-  matches this hash. A missing pin blocks installation, including reuse of a
-  previous HORIZON bundle.
+  matches this hash. A missing pin blocks standalone `install-ui`, including reuse of a
+  previous HORIZON bundle. The unattended reuse rule is described above.
 - Curl is the sole external download tool. SHA-256, CRC verification and ZIP
   extraction run in the binary. Each transfer has a 600-second deadline and
   aborts after 30 seconds below 1 KiB/s. The installer caps the download at 128 MiB,

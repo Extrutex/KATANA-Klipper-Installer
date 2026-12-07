@@ -97,30 +97,15 @@ headless_ui_blocked_reason() {
     )
 }
 
-# Read-only Rust plan for the klipper/moonraker step, only when the Rust
-# installer is selected; the Bash installer has no offline plan. Uses the
-# same instance defaults as do_install_klipper / do_install_moonraker. Prints
-# the reason a step would fail, or nothing when it can start.
-headless_core_blocked_reason() {
-    local component="$1" detail
-    [[ -n "${KATANA_RUST_BIN:-}" ]] || return 0
-    if ! declare -f katana_rust_core_install > /dev/null; then
-        printf '%s\n' "core install module not loaded"
-        return 0
-    fi
-    local args=("$HOME/printer_data" "$component")
-    [[ "$component" == moonraker ]] && args+=(7125)
-    if ! detail="$(katana_rust_core_install "$component" --dry-run "${args[@]}" 2>&1)"; then
-        printf '%s\n' "${detail:-Rust $component plan failed}" | tail -n 1
-    fi
-    return 0
-}
-
 # Prints the plan a run would execute. Reads the pin and installation destinations, writes
 # nothing, needs no root — which is what makes the CLI testable off the target
 # hardware. Returns 1 when a step is BLOCKED, i.e. the run would fail.
 headless_print_plan() {
     local profile="$1" ui="$2"
+    if [[ -n "${KATANA_RUST_BIN:-}" ]]; then
+        headless_rust_install "$profile" "$ui" 0 1
+        return $?
+    fi
     local components
     components="$(headless_components_for "$profile")" || return 1
 
@@ -144,13 +129,7 @@ headless_print_plan() {
         step=$((step + 1))
         case "$component" in
             klipper|moonraker)
-                reason="$(headless_core_blocked_reason "$component")"
-                if [[ -n "$reason" ]]; then
-                    headless_log "    $step. $component   BLOCKED: $reason"
-                    blocked=1
-                else
-                    headless_log "    $step. $component"
-                fi ;;
+                headless_log "    $step. $component" ;;
             ui)
                 reason="$(headless_ui_blocked_reason "$ui")"
                 if [[ -n "$reason" ]]; then
@@ -310,6 +289,65 @@ headless_run_step() {
     return 0
 }
 
+# Run the selected binary once. Waiting on an asynchronous child lets a
+# signal addressed only to the Bash entry point reach the native transaction.
+headless_rust_install() {
+    local profile="$1" ui="$2" yes="$3" dry="$4" bin="$KATANA_RUST_BIN"
+    if [[ -z "${KATANA_ROOT:-}" || -z "${HOME:-}" || -z "${LOG_FILE:-}" ]]; then
+        headless_err "Rust install requires KATANA_ROOT, HOME and LOG_FILE."
+        return 1
+    fi
+    local decoder="$KATANA_ROOT/katana_core/bridge_report.py" user mode=install
+    if [[ "$bin" != /* || ! -f "$bin" || ! -x "$bin" || ! -f "$decoder" ]] || ! command -v python3 >/dev/null; then
+        headless_err "Rust install requires an absolute executable KATANA_RUST_BIN and the Python report decoder."
+        return 1
+    fi
+    user="$(id -un)" || return 1
+    local args=(install --json --profile "$profile" --ui "$ui" --home "$HOME"
+        --data-dir "$HOME/printer_data" --user "$user" --port 7125
+        --systemd-dir "${KATANA_SYSTEMD_DIR:-/etc/systemd/system}"
+        --polkit-dir "${KATANA_POLKIT_DIR:-/etc/polkit-1}" --log-file "$LOG_FILE")
+    if [[ "$profile" == standard && "$ui" != none ]]; then
+        args+=(--versions-file "$KATANA_ROOT/configs/ui_versions.conf"
+            --nginx-dir "${KATANA_NGINX_DIR:-/etc/nginx}"
+            --nginx-log-dir "${KATANA_NGINX_LOG_DIR:-/var/log/nginx}")
+    fi
+    if [[ "$dry" == 1 ]]; then args+=(--dry-run); mode=plan; fi
+    if [[ "$yes" == 1 ]]; then args+=(--yes); fi
+
+    local output pid="" interrupted=0 rc=0 sig
+    local old_int old_term old_hup
+    output="$(mktemp)" || return 1
+    old_int="$(trap -p INT)"; old_term="$(trap -p TERM)"; old_hup="$(trap -p HUP)"
+    trap 'interrupted=1; if [[ -n "$pid" ]]; then kill -TERM "$pid" 2>/dev/null || :; fi' INT TERM HUP
+    "$bin" "${args[@]}" </dev/null >"$output" &
+    pid=$!
+    if [[ "$interrupted" == 1 ]]; then kill -TERM "$pid" 2>/dev/null || :; fi
+    while :; do
+        rc=0; wait "$pid" || rc=$?
+        if [[ "$rc" -le 128 ]] || ! kill -0 "$pid" 2>/dev/null; then break; fi
+    done
+    pid=""
+    if [[ "$interrupted" == 1 ]]; then
+        headless_err "KATANA: installation cancelled."
+        rc=1
+    elif [[ "$rc" == 2 ]]; then
+        # Native usage errors have already been written to stderr.
+        :
+    elif ! python3 "$decoder" --command headless --profile "$profile" --ui "$ui" \
+            --mode "$mode" --confirmed "$yes" --status "$rc" <"$output"; then
+        headless_err "Invalid Rust headless installer result (exit $rc)."
+        rc=1
+    fi
+    rm -f -- "$output" || rc=1
+    for sig in INT TERM HUP; do trap - "$sig"; done
+    eval "$old_int"
+    eval "$old_term"
+    eval "$old_hup"
+    if [[ "$interrupted" == 1 ]]; then return 1; fi
+    return "$rc"
+}
+
 run_headless_install() {
     local profile="${1:-standard}" ui="${2:-mainsail}" confirmed="${3:-0}" dry_run="${4:-0}"
 
@@ -334,6 +372,15 @@ run_headless_install() {
         *) headless_err "KATANA: unknown UI '$ui' (mainsail|fluidd|horizon|none)."
            return $KATANA_EXIT_USAGE ;;
     esac
+
+    if [[ -n "${KATANA_RUST_BIN:-}" ]]; then
+        local native_status=0
+        headless_rust_install "$profile" "$ui" "$confirmed" "$dry_run" || native_status=$?
+        if [[ "$native_status" == 0 && "$dry_run" != 1 ]] && declare -f post_install_verify >/dev/null; then
+            post_install_verify || :
+        fi
+        return "$native_status"
+    fi
 
     if [[ "$dry_run" == "1" ]]; then
         if headless_print_plan "$profile" "$ui"; then
@@ -362,16 +409,6 @@ run_headless_install() {
             return $KATANA_EXIT_STEP_FAILED
         fi
     fi
-
-    local core_component
-    for core_component in $(headless_components_for "$profile"); do
-        [[ "$core_component" == klipper || "$core_component" == moonraker ]] || continue
-        blocked_reason="$(headless_core_blocked_reason "$core_component")"
-        if [[ -n "$blocked_reason" ]]; then
-            headless_err "KATANA: step '$core_component' is BLOCKED: $blocked_reason — nothing installed."
-            return $KATANA_EXIT_STEP_FAILED
-        fi
-    done
 
     if declare -f check_environment > /dev/null && ! check_environment; then
         headless_err "KATANA: environment check failed."

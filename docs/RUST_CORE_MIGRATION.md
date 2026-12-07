@@ -720,3 +720,71 @@ DNS and outbound connection probes were blocked during verification.
 This round used macOS processes, temporary files and recording host tools.
 Live Debian systemd and polkit behavior, ARM execution for these changes,
 independent re-review and Raspberry Pi acceptance remain pending.
+
+## Step 5 milestone — unattended installation (2026-12-07)
+
+`katana install` uses the Bash entry point's command name and four exit
+statuses. The native caller supplies the profile, UI, account, port and paths.
+The Bash bridge supplies its established defaults. Both routes use the same
+Rust sequence when `KATANA_RUST_BIN` selects an executable. With the variable
+unset, `core/headless.sh` continues to run the Bash flow. See the [arguments,
+JSON contract and exit codes](RUST_BINARIES.md#unattended-installation).
+
+The read-only plan visits every requested step. Apply holds one home lock
+across the UI and core plans, environment checks, dependency provisioning
+and all selected component installs. The existing installers reuse that open
+file description. The orchestrator checks resolved cross-component paths
+before each component call. UI preflight runs first on apply, so a known
+UI refusal leaves the core services untouched. A later component failure
+preserves the work of earlier successful steps.
+
+Headless apt failures stop provisioning. All apt installs in this flow refuse
+package removals. Regenerating an invalid Moonraker config requires the
+`overwrite` class. Core and UI subprocesses share deadline and cancellation
+handling. Privileged commands use sudo and the target's timeout utility.
+Input writes, output readers and unprivileged descendant groups are covered by
+the command deadline. The Bash bridge forwards cancellation while waiting for
+the native process and renders only validated results for the requested flow.
+
+### Verification
+
+A standard-profile Rust fixture runs both core installers and the UI installer
+in one temporary prefix with recording host adapters. It checks the resulting
+checkouts, configurations, services, web bundle, vhost and Moonraker
+registration. Fault injection stops the sequence at each plan, preflight,
+package and install boundary. Release contracts compare native and sourced
+Bash plan text and exit status, validate JSON, exercise the consent gate,
+interrupt descendant processes and reject malformed or incomplete reports.
+
+Independent review identified lost cancellation during optional probing,
+unsupervised stdin writes, blocking FIFO reads, cross-component path aliases
+and a short-write risk during UI registration. The revised registration
+stages a complete config, preserves the original and uses exclusive
+publication. The bridge constructs its messages from the validated findings.
+The affected paths received a targeted second inspection.
+
+The native format check, Clippy on all targets with warnings denied, offline
+release build and 114 Rust tests passed. Both ARM musl release builds passed
+the static ELF gate locally (64-bit AArch64 and 32-bit ARM hard float).
+The new release contracts are included in the native and ARM workflow jobs.
+No crate was added. The lockfile records the native CLI version 0.2.0.
+
+With the absolute release binary selected, the nine specified pytest files
+passed all 393 tests, including 31 unattended CLI and bridge cases. ShellCheck
+at error severity passed for both changed shell scripts.
+
+| Shell suite | Rust selected | Bash fallback |
+|---|---:|---:|
+| Web UI | 25 passed | 25 passed |
+| Module integrity | 8 passed | 8 passed |
+| Interaction sweep | 159 passed | 147 passed |
+
+Each module run included 173 NEXUS cases in normal Bash and 173 under
+`bash -u`. The module harness skipped its optional full pytest invocation
+and reported the existing guarded `run_can_setup` warning. Answered PTY
+cases require util-linux and were skipped on macOS. The original CLI and
+installation-entrypoint suites were not executed locally.
+
+Real apt repositories, git remotes, PyPI, sudo, systemd, nginx service
+activation and printer hardware remain outside this verification. Hosted
+CI, ARM execution and a disposable Raspberry Pi run remain pending for step 5.

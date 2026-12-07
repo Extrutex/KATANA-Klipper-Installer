@@ -138,7 +138,7 @@ jobs:
           grep -Fq "Rust UI install requires overwrite consent and preserves existing files" "$log"
           grep -Fq "Rust Klipper install requires overwrite consent before any host command" "$log"
       - name: Rust CLI and Bash bridge contracts
-        run: KATANA_RUST_BIN="$PWD/target/debug/katana" python -m pytest -q ../tests/test_rust_config_check.py ../tests/test_check_bridge.py ../tests/test_rust_install_ui.py ../tests/test_rust_install_klipper.py
+        run: KATANA_RUST_BIN="$PWD/target/debug/katana" python -m pytest -q ../tests/test_rust_config_check.py ../tests/test_check_bridge.py ../tests/test_rust_install_ui.py ../tests/test_rust_install_klipper.py ../tests/test_rust_headless.py
 
   rust-arm:
     name: static ARM (${{ matrix.target }})
@@ -191,7 +191,7 @@ jobs:
           exec "$QEMU_RUNNER" "$KATANA_TEST_TARGET_BINARY" "$@"
           SH
           chmod 755 "$RUNNER_TEMP/katana-arm-runner"
-          KATANA_RUST_BIN="$RUNNER_TEMP/katana-arm-runner" python3 -m pytest -q ../tests/test_rust_config_check.py ../tests/test_check_bridge.py ../tests/test_rust_install_ui.py ../tests/test_rust_install_klipper.py
+          KATANA_RUST_BIN="$RUNNER_TEMP/katana-arm-runner" python3 -m pytest -q ../tests/test_rust_config_check.py ../tests/test_check_bridge.py ../tests/test_rust_install_ui.py ../tests/test_rust_install_klipper.py ../tests/test_rust_headless.py
       - name: Package verified binary and offline-rebuildable source
         working-directory: .
         run: |

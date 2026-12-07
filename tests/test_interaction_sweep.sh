@@ -262,6 +262,14 @@ if [[ -n "${KATANA_RUST_BIN:-}" ]]; then
     else
         fail "Rust Klipper installer did not refuse a changed unit with a named consent class"
     fi
+    PROBE_HOME_DIR="$core_home" PROBE_SYSTEMD_DIR="$core_units" PROBE_UI_BINARY="$KATANA_RUST_BIN" \
+        assert_refuses "Rust headless install over a changed unit" run_headless_install minimal none 1 0
+    if grep -q "step 'klipper' is BLOCKED: .*KATANA_ALLOW_DESTRUCTIVE=overwrite" "$P_OUT" \
+        && [[ "$(cat "$core_units/klipper.service")" == customised && ! -s "$P_CALLS" ]]; then
+        pass "Rust headless preflight preserves the unit before any host mutation"
+    else
+        fail "Rust headless preflight did not preserve the changed unit"
+    fi
 fi
 assert_refuses "do_remove_crowsnest"  do_remove_crowsnest
 

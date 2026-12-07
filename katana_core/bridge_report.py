@@ -118,14 +118,89 @@ def validate(report, command, status, targets=()):
     return report
 
 
+def render_headless(report, args):
+    """Require the requested sequence, including all read-only plans on success."""
+    if (report.get("profile"), report.get("ui"), report.get("operation")) != (
+        args.profile, args.ui, args.mode
+    ):
+        raise ValueError("headless result does not match request")
+    refused = args.mode == "install" and args.confirmed == "0"
+    if refused != (args.status == 3) or args.status not in (0, 1, 3):
+        raise ValueError("invalid headless exit status")
+    validate(report, "headless", 1 if refused else args.status)
+    checks = report["checks"]
+    if any(c["ok"] == c["fatal"] for c in checks):
+        raise ValueError("ambiguous headless outcome")
+    steps = ["klipper", "moonraker"]
+    if args.profile == "standard" and args.ui != "none":
+        steps.append(args.ui)
+    plans = steps if args.mode == "plan" else steps[2:] + steps[:2]
+    expected = ["plan_" + name for name in plans]
+    if refused:
+        expected = ["confirmation"]
+    elif args.mode == "install" and args.status == 1 and [c["name"] for c in checks] == ["lock"]:
+        expected = ["lock"]
+    elif args.mode == "install":
+        expected += ["environment"] + ["install_" + name for name in steps]
+        if args.status:
+            if not checks[-1]["fatal"] or any(c["fatal"] for c in checks[:-1]):
+                raise ValueError("installation continued after failure")
+            expected = expected[:len(checks)]
+    if [c["name"] for c in checks] != expected:
+        raise ValueError("incomplete or unexpected headless sequence")
+    if args.mode == "plan":
+        ui = "none (profile minimal has no UI)" if args.profile == "minimal" else (
+            "none (--ui none)" if args.ui == "none" else args.ui)
+        print(f"KATANA headless plan\n  profile: {args.profile}\n  ui:      {ui}\n  steps:")
+        for index, (step, check) in enumerate(zip(steps, checks), 1):
+            reason = "" if check["ok"] else "   BLOCKED: " + check["detail"]
+            print(f"    {index}. {step}{reason}")
+        if args.status:
+            print("  result:  BLOCKED — this run would fail; fix the step above first")
+        return
+    for check in checks:
+        name, detail = check["name"], check["detail"]
+        if name == "confirmation":
+            print("KATANA: refusing to install unattended without --yes.", file=sys.stderr)
+            print(f"        Preview the plan first: katanaos.sh install --profile {args.profile} --dry-run", file=sys.stderr)
+        elif name == "lock":
+            print(detail, file=sys.stderr)
+        elif name.startswith("plan_") and check["fatal"]:
+            print(f"KATANA: step '{name[5:]}' is BLOCKED: {detail} — nothing installed.", file=sys.stderr)
+        elif name == "environment":
+            if check["fatal"]:
+                print(detail, "KATANA: environment check failed.", sep="\n", file=sys.stderr)
+            else:
+                print(f"KATANA headless install — profile {args.profile}, ui {args.ui}")
+        elif name.startswith("install_"):
+            step = name[8:]
+            print(f"── {step} ──")
+            if check["fatal"]:
+                print(f"KATANA: step '{step}' aborted — {detail}", file=sys.stderr)
+                print(f"KATANA: step '{step}' failed.", file=sys.stderr)
+            else:
+                print(detail)
+    if args.status == 0:
+        print("KATANA headless install complete.")
+
+
 def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__.splitlines()[0])
-    parser.add_argument("--command", choices=("env-check", "config-check", "install-ui", "plan-ui") + CORE_COMMANDS, required=True)
-    parser.add_argument("--status", type=int, choices=(0, 1), required=True)
+    parser.add_argument("--command", choices=("env-check", "config-check", "install-ui", "plan-ui", "headless") + CORE_COMMANDS, required=True)
+    parser.add_argument("--status", type=int, choices=(0, 1, 3), required=True)
     parser.add_argument("--scope", choices=("moonraker", "printer", "mainsail", "fluidd", "horizon"), action="append", default=[])
+    parser.add_argument("--profile", choices=("minimal", "standard"))
+    parser.add_argument("--ui", choices=("none", "mainsail", "fluidd", "horizon"))
+    parser.add_argument("--mode", choices=("plan", "install"))
+    parser.add_argument("--confirmed", choices=("0", "1"))
     args = parser.parse_args(argv)
     try:
         report = json.load(sys.stdin, object_pairs_hook=_unique_object)
+        if args.command == "headless":
+            if not isinstance(report, dict):
+                raise ValueError("expected a headless report")
+            render_headless(report, args)
+            return 0
         validate(report, args.command, args.status, args.scope)
     except (ValueError, TypeError, OSError) as exc:
         print(f"invalid check report: {exc}", file=sys.stderr)

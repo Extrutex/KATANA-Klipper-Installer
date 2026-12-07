@@ -363,6 +363,7 @@ def test_incomplete_rust_success_report_falls_back_to_full_python_check(sandbox)
 def ui_shell(home, code, selected):
     return shell(home, r'''
 export KATANA_NGINX_DIR="$HOME/nginx" KATANA_NGINX_LOG_DIR="$HOME/logs" KATANA_NONINTERACTIVE=1
+export KATANA_SYSTEMD_DIR="${HOME%/*}/units" KATANA_POLKIT_DIR="${HOME%/*}/polkit"
 source "$KATANA_ROOT/core/integrity.sh"
 source "$KATANA_ROOT/modules/ui/install_ui.sh"
 source "$KATANA_ROOT/core/headless.sh"
@@ -404,6 +405,9 @@ def test_real_ui_bridge_blocked_plan_and_bash_fallback(sandbox, monkeypatch):
     (horizon / ".version").touch()
     proc = ui_shell(sandbox, "headless_ui_blocked_reason horizon", selected)
     assert proc.returncode == 0 and proc.stdout.strip() == "no pinned release"
+    # The complete unattended plan can reuse a managed bundle. A checkout
+    # still requires a pinned release and must survive the refused plan.
+    (horizon / ".git").mkdir()
     plan = ui_shell(sandbox, "headless_print_plan standard horizon", selected)
     assert plan.returncode == 1 and "    3. horizon   BLOCKED: no pinned release" in plan.stdout.splitlines()
     proc = ui_shell(sandbox, "do_install_horizon --yes", selected)
