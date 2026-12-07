@@ -201,7 +201,7 @@ impl Fixture {
         let o = Options {
             unattended: false,
             held_home: None,
-            moonraker_port: 7125,
+            moonraker_port: None,
             ui: ui.into(),
             home: base.join("home"),
             pins: base.join("ui_versions.conf"),
@@ -1210,4 +1210,78 @@ fn unchanged_managed_site_keeps_its_port_when_a_lower_port_becomes_free() {
     .unwrap();
     assert!(f.run(false).unwrap_err().to_string().contains("overwrite"));
     assert!(f.run(true).unwrap().ends_with("port 80"));
+}
+
+#[test]
+fn standalone_reinstall_recovers_only_a_verified_upstream_port() {
+    let mut f = Fixture::new("mainsail");
+    f.o.unattended = true;
+    f.o.moonraker_port = Some(7131);
+    f.run(false).unwrap();
+    let cfg = f.o.nginx.join("sites-available/mainsail");
+    let site = fs::read_to_string(&cfg).unwrap();
+    f.o.unattended = false;
+    f.o.moonraker_port = None;
+    f.o.keep_installed = true;
+    for overwrite in [false, true] {
+        f.run(overwrite).unwrap();
+        let current = fs::read_to_string(&cfg).unwrap();
+        assert_eq!(
+            current.matches("proxy_pass http://localhost:7131").count(),
+            6
+        );
+    }
+
+    let edited = site.replace(":7131/websocket", ":7132/websocket");
+    fs::write(&cfg, &edited).unwrap();
+    assert!(f.run(false).unwrap_err().to_string().contains("overwrite"));
+    assert_eq!(fs::read_to_string(&cfg).unwrap(), edited);
+    f.run(true).unwrap();
+    assert_eq!(
+        fs::read_to_string(cfg)
+            .unwrap()
+            .matches("proxy_pass http://localhost:7125")
+            .count(),
+        6
+    );
+}
+
+#[test]
+fn only_tcp_listeners_conflict_with_moonraker() {
+    let mut f = Fixture::new("mainsail");
+    f.o.unattended = true;
+    f.o.dry_run = true;
+    let main = f.o.nginx.join("nginx.conf");
+    for config in [
+        "stream { server { listen 7125 udp reuseport; } }",
+        "http { server { listen [::]:7125 quic reuseport; } }",
+    ] {
+        fs::write(&main, config).unwrap();
+        f.run(false).unwrap();
+    }
+    fs::write(
+        &main,
+        "stream { server { listen 7125 udp; } server { listen 7125; } }",
+    )
+    .unwrap();
+    assert!(f
+        .run(false)
+        .unwrap_err()
+        .to_string()
+        .contains("Moonraker port 7125"));
+}
+
+#[test]
+fn disabled_site_exceeding_the_read_limit_blocks_even_with_overwrite() {
+    let mut f = Fixture::new("mainsail");
+    f.o.dry_run = true;
+    let cfg = f.o.nginx.join("sites-available/mainsail");
+    let size = (8 << 20) + 1;
+    File::create(&cfg).unwrap().set_len(size).unwrap();
+    for overwrite in [false, true] {
+        let error = f.run(overwrite).unwrap_err().to_string();
+        assert!(error.contains("exceeds 8388608 bytes"), "{error}");
+        assert_eq!(fs::metadata(&cfg).unwrap().len(), size);
+        assert!(!f.o.nginx.join("sites-enabled/mainsail").exists());
+    }
 }

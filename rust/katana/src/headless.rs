@@ -4,6 +4,7 @@ use crate::install_path::resolved_destination;
 use crate::report::{Check, Report};
 use crate::system::{self, Cmd, Host};
 use crate::{env_check, install_ui, json::Json};
+use std::path::Path;
 use std::process::ExitCode;
 use std::time::Duration;
 
@@ -172,6 +173,39 @@ struct Native {
     home: std::cell::RefCell<Option<std::rc::Rc<std::fs::File>>>,
 }
 
+fn checkout_paths_overlap(a: &Path, b: &Path) -> std::io::Result<bool> {
+    use std::fs;
+    use std::io::{ErrorKind, Result};
+    use std::os::unix::fs::MetadataExt;
+
+    if a.starts_with(b) || b.starts_with(a) {
+        return Ok(true);
+    }
+    // At a shared inode, the remaining components are relative to the same
+    // directory even across bind mounts or when the destination is missing.
+    fn ancestors(path: &Path) -> Result<Vec<(fs::Metadata, &Path)>> {
+        let mut existing = Vec::new();
+        for parent in path.ancestors() {
+            match fs::metadata(parent) {
+                Ok(meta) => existing.push((meta, path.strip_prefix(parent).unwrap())),
+                Err(e) if e.kind() == ErrorKind::NotFound => continue,
+                Err(e) => return Err(e),
+            }
+        }
+        Ok(existing)
+    }
+    let left = ancestors(a)?;
+    for (right, suffix) in ancestors(b)? {
+        if left.iter().any(|(meta, tail)| {
+            (meta.dev(), meta.ino()) == (right.dev(), right.ino())
+                && (suffix.starts_with(tail) || tail.starts_with(suffix))
+        }) {
+            return Ok(true);
+        }
+    }
+    Ok(false)
+}
+
 // Each installer checks its own paths. Also check paths shared between steps
 // before planning or applying any one of them.
 fn check_layout(o: &Options) -> Result<(), String> {
@@ -184,11 +218,10 @@ fn check_layout(o: &Options) -> Result<(), String> {
         .collect::<Result<Vec<_>, _>>()?;
     for path in o.moonraker.checkout_paths() {
         let moon = resolve(&path)?;
-        if klipper
-            .iter()
-            .any(|k| k.starts_with(&moon) || moon.starts_with(k))
-        {
-            return Err("Klipper and Moonraker checkout or virtualenv paths overlap".into());
+        for path in &klipper {
+            if checkout_paths_overlap(path, &moon).map_err(|e| e.to_string())? {
+                return Err("Klipper and Moonraker checkout or virtualenv paths overlap".into());
+            }
         }
     }
     if let Some(options) = &o.web {
@@ -238,10 +271,11 @@ impl Native {
                 let mut options = o.web.clone().ok_or("missing selected UI")?;
                 options.held_home = self.home.borrow().clone();
                 options.dry_run = plan;
-                options.moonraker_port = o
-                    .moonraker
-                    .ui_upstream_port(plan)
-                    .map_err(|e| e.to_string())?;
+                options.moonraker_port = Some(
+                    o.moonraker
+                        .ui_upstream_port(plan)
+                        .map_err(|e| e.to_string())?,
+                );
                 ui_install(&options)
             }
             Step::Klipper | Step::Moonraker => {

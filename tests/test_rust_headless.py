@@ -155,6 +155,42 @@ def test_managed_horizon_can_be_reused_without_a_release(binary, host):
     assert not (root / "home/mutation").exists()
 
 
+@pytest.mark.parametrize("plan", [True, False])
+@pytest.mark.parametrize("settings,address", [
+    ("[server]\nhost: 192.0.2.31", "192.0.2.31"),
+    ("[DEFAULT]\nhost: 2001:db8::31\n[server]", "2001:db8::31"),
+    ("[server]\nhost: 127.0.0.2", "127.0.0.2"),
+    ("[server]\nhost: backend.invalid", "backend.invalid"),
+    ("[server]\nhost:", ""),
+])
+def test_unverified_bind_blocks_ui_before_install(binary, host, plan, settings, address):
+    root, env = plan_host(host)
+    config = root / "data/config/moonraker.conf"
+    config.parent.mkdir(parents=True)
+    config.write_text(settings + "\nport: 7131\n")
+    script(root / "bin/systemctl", 'echo queried >> "$CALLS"; exit 91\n')
+    proc = run(binary, env, *argv(root, "standard", "mainsail"),
+               "--dry-run" if plan else "--yes", "--json")
+    checks = json.loads(proc.stdout)["checks"]
+    ui, = (c for c in checks if c["name"] == "plan_mainsail")
+    assert proc.returncode == 1 and ui["fatal"]
+    assert "localhost" in ui["detail"] and f'"{address}"' in ui["detail"]
+    if not plan:
+        assert checks == [ui] and not (root / "calls").exists()
+    assert not (root / "home/mutation").exists()
+
+
+@pytest.mark.parametrize("address", ["localhost", "127.0.0.1", "::1", "0.0.0.0", "::"])
+def test_local_bind_allows_the_ui_plan(binary, host, address):
+    root, env = plan_host(host)
+    config = root / "data/config/moonraker.conf"
+    config.parent.mkdir(parents=True)
+    config.write_text(f"[DEFAULT]\nhost: backend.invalid\n[server]\nhost: {address}\n")
+    proc = run(binary, env, *argv(root, "standard", "mainsail"), "--dry-run", "--json")
+    assert proc.returncode == 0, proc.stdout
+    assert json.loads(proc.stdout)["ready"]
+
+
 def bridge(root, env, binary, command):
     env = dict(env, KATANA_RUST_BIN=binary, KATANA_ROOT=str(ROOT),
                LOG_FILE=str(root / "katana.log"), KATANA_SYSTEMD_DIR=str(root / "systemd"),

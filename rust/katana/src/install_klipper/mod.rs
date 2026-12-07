@@ -299,8 +299,25 @@ impl Options {
                 ));
             }
         }
-        match parsed.and_then(|config| config.server_port()) {
-            Ok(port) => Ok(port),
+        match parsed.and_then(|config| Ok((config.server_port()?, config))) {
+            Ok((port, config)) => {
+                use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
+                let host = config.option("server", "host").unwrap_or("0.0.0.0");
+                if host.eq_ignore_ascii_case("localhost")
+                    || host.parse::<IpAddr>().is_ok_and(|ip| {
+                        ip.is_unspecified()
+                            || ip == Ipv4Addr::LOCALHOST
+                            || ip == Ipv6Addr::LOCALHOST
+                    })
+                {
+                    Ok(port)
+                } else {
+                    fail(format!(
+                        "cannot verify the localhost UI upstream: {} sets [server] host to {host:?}",
+                        path.display()
+                    ))
+                }
+            }
             // The core plan checks consent before regenerating an invalid config.
             Err(_) if planning => Ok(requested),
             Err(error) => Err(error.into()),

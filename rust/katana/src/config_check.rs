@@ -74,13 +74,9 @@ impl Config {
     }
 
     pub(crate) fn server_port(&self) -> Result<u16, String> {
-        let server = self.section("server").ok_or("[server] section missing")?;
+        self.section("server").ok_or("[server] section missing")?;
         // An explicitly empty port is invalid. Only an absent port has a default.
-        let raw = server
-            .values
-            .get("port")
-            .or_else(|| self.section("DEFAULT")?.values.get("port"))
-            .map_or("7125", |s| s.trim());
+        let raw = self.option("server", "port").unwrap_or("7125");
         match number_literal(raw).and_then(|value| value.parse::<i64>().ok()) {
             Some(port @ 1..=65535) => Ok(port as u16),
             Some(port) => Err(format!("port {port} out of range 1-65535")),
@@ -88,12 +84,15 @@ impl Config {
         }
     }
 
-    fn get(&self, section: &str, key: &str) -> &str {
+    pub(crate) fn option(&self, section: &str, key: &str) -> Option<&str> {
         self.section(section)
             .and_then(|s| s.values.get(key))
             .or_else(|| self.section("DEFAULT").and_then(|s| s.values.get(key)))
             .map(|s| s.trim())
-            .unwrap_or("")
+    }
+
+    fn get(&self, section: &str, key: &str) -> &str {
+        self.option(section, key).unwrap_or("")
     }
 
     fn count(&self) -> usize {

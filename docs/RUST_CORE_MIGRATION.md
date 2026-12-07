@@ -865,3 +865,40 @@ The nine selected Python files passed all 409 cases against the final release
 binary in 201.48 seconds. Tests used temporary install prefixes, recording
 commands and local connectivity fixtures. Independent re-review, hosted CI
 and acceptance with live services on a Raspberry Pi remain pending.
+
+### Step 5 review round 3
+
+| Finding | Correction and regression coverage |
+|---|---|
+| A retained bind address could leave every UI proxy route unreachable | UI preflight checks the effective `[server] host`, including inheritance from `[DEFAULT]`. It accepts the default bind, IPv4 and IPv6 wildcard addresses, the standard loopback addresses and `localhost`. Other values block the UI with the config path and address. Release tests cover preview and apply, including an alternate loopback address, a hostname and an empty value. Apply stops before the first core service query. |
+| A standalone UI reinstall lost a custom Moonraker port | The installer recovers the upstream and listener ports only when the complete available site matches the generated template. The reinstall fixture retains port 7131 on all six routes with and without overwrite consent. Changing only the WebSocket upstream makes the site require consent and prevents port recovery. |
+| Bind mounts could make two distinct checkout or virtualenv paths refer to the same directory | The layout check compares device and inode for existing ancestors of both destinations. At a shared inode it compares the remaining path components, including names that have yet to be created. The identity regression checks overlap in both directions and accepts distinct siblings. |
+| A UDP listener on the Moonraker port could block installation | The nginx parser records the transport of each listener. The Moonraker preflight checks TCP listeners in active and retiring sites. A dry-run fixture accepts stream UDP and HTTP/3 QUIC on port 7125 and rejects a configuration that also listens on TCP 7125. |
+| The available-site comparison could read an oversized disabled site | The same bounded reader now checks the available site before template comparison. A sparse file one byte over 8 MiB blocks preview with or without overwrite consent. The fixture checks its size and confirms that it stays disabled. |
+
+#### Local verification of review round 3
+
+The original behavior failed all ten negative bind-address cases and the four
+Rust regressions. An offline AArch64 Linux guest also ran the original and
+corrected release binaries as an unprivileged user with a real bind mount of
+`klippy-env` at `moonraker-env`. The original plan accepted all three steps.
+The corrected plan rejected all three before querying the recording service
+command.
+
+The native format check, strict Clippy check on all targets, 125 Rust tests
+and release build passed offline. ShellCheck at error severity passed on the
+two shell files changed since the step-5 base.
+
+| Shell suite | Release binary selected | Binary unset |
+|---|---:|---:|
+| Web UI | 25 passed | 25 passed |
+| Module integrity | 8 passed | 8 passed |
+| Interaction sweep with closed stdin | 159 passed | 147 passed |
+
+Each module run passed 173 NEXUS cases in both Bash modes and reported the
+existing guarded `run_can_setup` warning. The optional full Python suite
+was skipped. Both interaction sweeps skipped answered PTY cases on macOS.
+
+With the final release binary selected, all 424 cases in the nine requested
+Python files passed in 194.85 seconds. Independent re-review, hosted CI and
+acceptance with live services on a Raspberry Pi remain pending.

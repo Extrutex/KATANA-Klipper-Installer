@@ -158,6 +158,27 @@ fn refusal_never_enters_a_backend() {
 }
 
 #[test]
+fn checkout_aliases_overlap_by_identity_including_missing_descendants() {
+    let root = tempfile::tempdir().unwrap();
+    let env = root.path().join("klippy-env");
+    let alias = root.path().join("moonraker-env");
+    std::fs::create_dir(&env).unwrap();
+    std::fs::create_dir(env.join("bin")).unwrap();
+    // Supply two distinct path spellings with the same directory identity,
+    // as canonicalization does on a bind mount.
+    std::os::unix::fs::symlink(&env, &alias).unwrap();
+    for (a, b) in [
+        (env.clone(), alias.clone()),
+        (env.clone(), alias.join("bin")),
+        (env.join("missing"), alias.join("missing/child")),
+    ] {
+        assert!(checkout_paths_overlap(&a, &b).unwrap());
+        assert!(checkout_paths_overlap(&b, &a).unwrap());
+    }
+    assert!(!checkout_paths_overlap(&env.join("one"), &alias.join("two")).unwrap());
+}
+
+#[test]
 fn standard_apply_publishes_all_three_components_under_the_shared_lock() {
     struct Prefix {
         native: Native,
