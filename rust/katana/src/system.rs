@@ -1,5 +1,6 @@
 //! External programs run through one adapter. Every command carries its own
 //! deadline; a timeout or a non-zero exit is an error, never a success.
+pub mod update_groups;
 use crate::install_klipper::{fail, Result};
 use std::cell::{Cell, RefCell};
 use std::ffi::OsString;
@@ -8,7 +9,7 @@ use std::io::{Read, Write};
 use std::os::unix::process::{CommandExt, ExitStatusExt};
 use std::path::Path;
 use std::process::{Child, Command, ExitStatus, Stdio};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicI32, Ordering};
 use std::time::{Duration, Instant};
 
 // The CLI runs a single installer. The handler only records the request so
@@ -16,7 +17,13 @@ use std::time::{Duration, Instant};
 static INTERRUPTED: AtomicBool = AtomicBool::new(false);
 static CANCELLED: AtomicBool = AtomicBool::new(false);
 
-extern "C" fn cancel(_: libc::c_int) {
+static SIGNAL: AtomicI32 = AtomicI32::new(0);
+pub fn cancellation_signal() -> i32 {
+    SIGNAL.load(Ordering::Relaxed)
+}
+
+extern "C" fn cancel(signal: libc::c_int) {
+    SIGNAL.store(signal, Ordering::Relaxed);
     INTERRUPTED.store(true, Ordering::Relaxed);
     CANCELLED.store(true, Ordering::Relaxed);
 }
@@ -79,6 +86,10 @@ pub struct Cmd {
     term_grace: Duration,
     capture_limit: u64,
     inherit_stderr: bool,
+    inherit_stdout: bool,
+    pub cwd: Option<std::path::PathBuf>,
+    strict_output: bool,
+    capture_diagnostic: bool,
     pub input: Option<Vec<u8>>,
     pub env: Vec<(&'static str, &'static str)>,
 }
@@ -94,6 +105,10 @@ impl Cmd {
             term_grace: Duration::from_secs(10),
             capture_limit: 64 * 1024,
             inherit_stderr: false,
+            inherit_stdout: false,
+            cwd: None,
+            strict_output: false,
+            capture_diagnostic: false,
             input: None,
             env: Vec::new(),
         }
@@ -103,6 +118,11 @@ impl Cmd {
             privileged: true,
             ..Self::new(program, timeout)
         }
+    }
+    pub fn progress_output(mut self) -> Self {
+        self.inherit_stdout = true;
+        self.inherit_stderr = true;
+        self
     }
     pub fn sudo_probe(timeout: Duration) -> Self {
         Self {
@@ -129,6 +149,15 @@ impl Cmd {
     }
     pub fn args<I: IntoIterator<Item = S>, S: Into<OsString>>(mut self, args: I) -> Self {
         self.args.extend(args.into_iter().map(Into::into));
+        self
+    }
+    pub fn diagnostic(mut self) -> Self {
+        self.capture_diagnostic = true;
+        self
+    }
+    pub fn strict_output(mut self, bytes: u64) -> Self {
+        self.capture_limit = bytes;
+        self.strict_output = true;
         self
     }
     pub fn input(mut self, data: &[u8]) -> Self {
@@ -160,6 +189,15 @@ pub struct Output {
 }
 
 pub trait System {
+    fn monitor_update(&self) -> Result<Option<update_groups::GroupMonitor>> {
+        Ok(None)
+    }
+    fn update_download(&self) -> &dyn crate::install_ui::bundle::Download {
+        &crate::install_ui::bundle::Curl
+    }
+    fn update_files(&self) -> &dyn crate::update_api::files::UpdateFiles {
+        &crate::update_api::files::Local
+    }
     fn open_log(&self, path: &Path) -> Result<()>;
     fn euid(&self) -> u32;
     /// Spawn errors and deadline expiry are `Err`; the exit status is in `Output`.
@@ -247,6 +285,7 @@ pub fn wait_for(
     finished: impl Fn() -> bool,
 ) -> Result<ExitStatus> {
     let deadline = Instant::now() + timeout;
+    let mut poll = Duration::from_millis(2);
     loop {
         if let Err(e) = check_cancelled() {
             stop(child, group, term_grace);
@@ -261,9 +300,8 @@ pub fn wait_for(
             stop(child, group, term_grace);
             return fail(format!("{label} timed out after {} s", timeout.as_secs()));
         }
-        std::thread::sleep(
-            Duration::from_millis(100).min(deadline.saturating_duration_since(Instant::now())),
-        );
+        std::thread::sleep(poll.min(deadline.saturating_duration_since(Instant::now())));
+        poll = (poll * 2).min(Duration::from_millis(100));
     }
 }
 
@@ -277,6 +315,7 @@ pub fn stream<T: Send + 'static>(
         + 'static,
 ) -> Result<(ExitStatus, T)> {
     check_cancelled()?;
+    update_groups::register(command);
     let mut child = {
         #[cfg(test)]
         let _guard = crate::INSTALL_FD_GUARD.write().unwrap();
@@ -296,11 +335,27 @@ pub fn stream<T: Send + 'static>(
         Duration::from_secs(1),
         &command.get_program().to_string_lossy(),
         || worker.is_finished(),
-    )?;
+    );
+    update_groups::finished(child.id())?;
+    let status = status?;
     Ok((status, worker.join().map_err(|_| "output reader failed")??))
 }
 
+fn capture_bytes(
+    mut stream: impl Read + Send + 'static,
+    limit: u64,
+) -> std::thread::JoinHandle<std::io::Result<Vec<u8>>> {
+    std::thread::spawn(move || {
+        let mut bytes = Vec::new();
+        (&mut stream).take(limit).read_to_end(&mut bytes)?;
+        std::io::copy(&mut stream, &mut std::io::sink())?;
+        Ok(bytes)
+    })
+}
 impl System for Host {
+    fn monitor_update(&self) -> Result<Option<update_groups::GroupMonitor>> {
+        Ok(Some(update_groups::GroupMonitor::start()?))
+    }
     fn open_log(&self, path: &Path) -> Result<()> {
         *self.log.borrow_mut() = Some(crate::install_klipper::open_log(path)?);
         Ok(())
@@ -341,6 +396,9 @@ impl System for Host {
         if group {
             command.process_group(0);
         }
+        if let Some(dir) = &cmd.cwd {
+            command.current_dir(dir);
+        }
         command.args(&cmd.args);
         if unattended_apt {
             command.args([
@@ -357,27 +415,33 @@ impl System for Host {
             } else {
                 Stdio::null()
             })
-            .stdout(if capture { Stdio::piped() } else { self.sink() })
-            .stderr(if cmd.inherit_stderr {
+            .stdout(if capture {
+                Stdio::piped()
+            } else if cmd.inherit_stdout {
+                Stdio::inherit()
+            } else {
+                self.sink()
+            })
+            .stderr(if cmd.capture_diagnostic {
+                Stdio::piped()
+            } else if cmd.inherit_stderr {
                 Stdio::inherit()
             } else {
                 self.sink()
             });
+        update_groups::register(&mut command);
         let mut child = {
             #[cfg(test)]
             let _guard = crate::INSTALL_FD_GUARD.write().unwrap();
             command.spawn()
         }
         .map_err(|e| format!("cannot start {}: {e}", cmd.program.to_string_lossy()))?;
-        let capture_limit = cmd.capture_limit;
-        let reader = child.stdout.take().map(|mut out| {
-            std::thread::spawn(move || {
-                let mut text = Vec::new();
-                (&mut out).take(capture_limit).read_to_end(&mut text)?;
-                std::io::copy(&mut out, &mut std::io::sink())?;
-                Ok::<_, std::io::Error>(text)
-            })
-        });
+        let capture_limit = cmd.capture_limit + u64::from(cmd.strict_output);
+        let reader = child
+            .stdout
+            .take()
+            .map(|out| capture_bytes(out, capture_limit));
+        let diagnostic = child.stderr.take().map(|out| capture_bytes(out, 4096));
         let writer = child
             .stdin
             .take()
@@ -391,9 +455,12 @@ impl System for Host {
             &cmd.label(),
             || {
                 reader.as_ref().is_none_or(|r| r.is_finished())
+                    && diagnostic.as_ref().is_none_or(|d| d.is_finished())
                     && writer.as_ref().is_none_or(|w| w.is_finished())
             },
-        )?;
+        );
+        update_groups::finished(child.id())?;
+        let status = status?;
         // timeout(1) reports an expired deadline as 124 (137 after KILL).
         if cmd.privileged && matches!(status.code(), Some(124 | 137)) {
             return fail(format!(
@@ -414,14 +481,25 @@ impl System for Host {
         if let Some(writer) = writer {
             writer.join().map_err(|_| "input writer failed")??;
         }
+        if let Some(reader) = diagnostic {
+            let bytes = reader.join().map_err(|_| "diagnostic reader failed")??;
+            if !status.success() && !bytes.is_empty() {
+                return fail(String::from_utf8_lossy(&bytes).trim_end().to_owned());
+            }
+        }
         let stdout = match reader {
             Some(r) => r.join().map_err(|_| "output reader failed")??,
             None => Vec::new(),
         };
-        Ok(Output {
-            status,
-            stdout: String::from_utf8_lossy(&stdout).into_owned(),
-        })
+        let stdout = if cmd.strict_output {
+            if stdout.len() as u64 > cmd.capture_limit {
+                return fail("command output exceeds size limit");
+            }
+            String::from_utf8(stdout)?
+        } else {
+            String::from_utf8_lossy(&stdout).into_owned()
+        };
+        Ok(Output { status, stdout })
     }
 
     fn pause(&self, duration: Duration) {

@@ -250,6 +250,7 @@ us_run() {
                    HOME="$HOME" LANG=C.UTF-8 FLUXRAKER_UPDATE_CONTRACT=fluxraker-update/1)
     [[ -n "${KATANA_UPDATE_CONF:-}" ]] && envv+=(KATANA_UPDATE_CONF="$KATANA_UPDATE_CONF")
     [[ -n "${KATANA_UPDATE_STATE_DIR:-}" ]] && envv+=(KATANA_UPDATE_STATE_DIR="$KATANA_UPDATE_STATE_DIR")
+    [[ -n "${KATANA_RUST_BIN:-}" ]] && envv+=(KATANA_RUST_BIN="$KATANA_RUST_BIN")
     local -a args=("$US_ACTION")
     [[ -n "$US_NAME" ]] && args+=(-- "$US_NAME")
 
@@ -258,11 +259,21 @@ us_run() {
     # and keeps reading after that, so update-api never blocks on a full pipe
     # or dies from SIGPIPE.
     exec 3>>"$log"
-    exec 4> >(LC_ALL=C awk -v max="$US_MAX_LOG_BYTES" '
+    # Open a private FIFO once at each end. This also supplies a waitable
+    # limiter PID on Bash versions which do not set $! for process substitution.
+    local pipe_dir
+    pipe_dir="$(mktemp -d "$US_DIR/.limiter.XXXXXX")" || return 1
+    if ! mkfifo -m 600 "$pipe_dir/output"; then
+        rmdir "$pipe_dir"
+        return 1
+    fi
+    LC_ALL=C awk -v max="$US_MAX_LOG_BYTES" '
         { n += length($0) + 1
           if (n <= max) { print; fflush() }
-          else if (!cut) { print "katana-update: log truncated (more than " max " bytes)"; fflush(); cut = 1 } }' >&3)
+          else if (!cut) { print "katana-update: log truncated (more than " max " bytes)"; fflush(); cut = 1 } }' <"$pipe_dir/output" >&3 &
     local limiter=$!
+    exec 4>"$pipe_dir/output"
+    rm -f "$pipe_dir/output" && rmdir "$pipe_dir" || return 1
 
     trap us_on_signal TERM INT HUP
     if [[ "$US_ACTION" == "refresh" ]]; then
@@ -288,8 +299,8 @@ us_run() {
     done
     _US_CHILD=""
     trap - TERM INT HUP
-    # Close the limiter and wait for its last lines (bash 3.2 cannot wait for
-    # a process substitution), at most 10 s. After a cancellation, grandchildren
+    # Close the limiter and wait for its last lines, at most 10 s.
+    # After a cancellation, grandchildren
     # (without systemd) may still hold the pipe open: then wait only briefly
     # and terminate the limiter.
     exec 4>&-
@@ -423,6 +434,31 @@ us_check_values() {
 # between.
 us_check_code_paths() {
     local uid="$1" p owner
+    if [[ -n "${KATANA_RUST_BIN:-}" ]]; then
+        p="$KATANA_RUST_BIN"
+        if [[ ! "$p" =~ ^/[a-zA-Z0-9_./-]+$ || "$p" == */../* || -L "$p" || ! -f "$p" || ! -x "$p" ]]; then
+            us_err "KATANA_RUST_BIN must name an absolute regular executable"
+            return 1
+        fi
+        while [[ "$p" != "/" ]]; do
+            owner="$(us_owner "$p")" || return 1
+            if [[ -L "$p" ]]; then
+                us_err "$p is a symbolic link – unsafe update binary path"
+                return 1
+            fi
+            if [[ "$owner" != 0 && "$owner" != "$uid" ]]; then
+                us_err "$p belongs to uid $owner, not to the unit user (uid $uid) or root"
+                return 1
+            fi
+            local writable
+            writable="$(find "$p" -maxdepth 0 \( -perm -0020 -o -perm -0002 \) -print)" || return 1
+            if [[ -n "$writable" && ! ( -d "$p" && -k "$p" && "$owner" == 0 ) ]]; then
+                us_err "update binary path is writable by group/others: $p"
+                return 1
+            fi
+            p="$(dirname "$p")" || return 1
+        done
+    fi
     for p in "$US_KATANA_ROOT" "$US_KATANA_ROOT/modules" "$US_KATANA_ROOT/modules/system" \
              "$US_SELF_DIR/update_service.sh" "$US_SELF_DIR/update_api.sh" \
              "$US_KATANA_ROOT/core" "$US_KATANA_ROOT/core/integrity.sh"; do
@@ -521,6 +557,9 @@ us_install() {
     us_check_platform || return 1
     local unit rules
     unit="$(us_render "$US_TPL_UNIT")" || return 1
+    if [[ -n "${KATANA_RUST_BIN:-}" ]]; then
+        unit+=$'\n'"Environment=KATANA_RUST_BIN=$KATANA_RUST_BIN"
+    fi
     rules="$(us_render "$US_TPL_RULES")" || return 1
     if (( US_DRY )); then
         us_say "Plan (nothing is changed):"

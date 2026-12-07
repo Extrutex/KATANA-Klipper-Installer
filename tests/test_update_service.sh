@@ -87,13 +87,13 @@ OUT="$T/out"; ERR="$T/err"; RC=0
 # Invoked like the unit: empty environment, HOME of the service user, no stdin.
 svc() {
     env -i PATH="$BIN:/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin" HOME="$H" LANG=C.UTF-8 \
-        KATANA_UPDATE_SERVICE_ROOT="$ROOT" ${INV:+INVOCATION_ID="$INV"} \
+        KATANA_RUST_BIN="${KATANA_RUST_BIN:-}" KATANA_UPDATE_SERVICE_ROOT="$ROOT" ${INV:+INVOCATION_ID="$INV"} \
         bash "$K/katanaos.sh" update-service "$@" </dev/null >"$OUT" 2>"$ERR"
     RC=$?
 }
 run() {
     env -i PATH="$BIN:/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin" HOME="$H" LANG=C.UTF-8 \
-        ${INV:+INVOCATION_ID="$INV"} \
+        KATANA_RUST_BIN="${KATANA_RUST_BIN:-}" ${INV:+INVOCATION_ID="$INV"} \
         bash "$K/modules/system/update_service.sh" run "$@" </dev/null >"$OUT" 2>"$ERR"
     RC=$?
 }
@@ -335,6 +335,9 @@ expect_rc 0 "install --yes"
 expect_grep "User=$ME" "$UNIT" "Unit: User"
 expect_grep "Group=$(id -gn)" "$UNIT" "Unit: Group"
 expect_grep "ExecStart=/bin/bash $K/modules/system/update_service.sh run %i" "$UNIT" "Unit: ExecStart with %i"
+if [[ -n "${KATANA_RUST_BIN:-}" ]]; then
+    expect_grep "Environment=KATANA_RUST_BIN=$KATANA_RUST_BIN" "$UNIT" "unit retains the selected update backend"
+fi
 expect_grep "CollectMode=inactive-or-failed" "$UNIT" "Unit: CollectMode"
 expect_no_grep "{{" "$UNIT" "Unit: no unresolved placeholders"
 expect_no_grep "PartOf=" "$UNIT" "Unit: not bound to klipper"

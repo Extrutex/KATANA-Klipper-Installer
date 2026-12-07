@@ -2,9 +2,9 @@
 
 The previously validated ARM artifacts contain `version`, `env-check` and
 `config-check`. The current source also builds `install-ui`, `install-klipper`,
-`install-moonraker` and the unattended `install` command. The step-5 ARM
+`install-moonraker`, the unattended `install` command and `update-api`. Both step-6a ARM
 release binaries passed local static ELF verification. Hosted execution of
-this revision and Raspberry Pi acceptance are pending.
+the update API contracts and step-6a Raspberry Pi acceptance are pending.
 
 | Target | Linux userspace | Binary ABI |
 |---|---|---|
@@ -295,6 +295,16 @@ The Bash functions select this backend only with an absolute `KATANA_RUST_BIN`
 Kalico/RatOS variants and the update functions stay in Bash. Destinations come
 from `KATANA_SYSTEMD_DIR` and `KATANA_POLKIT_DIR`, defaulting to
 `/etc/systemd/system` and `/etc/polkit-1`.
+
+## Update API
+
+The standalone command `katana update-api` implements `fluxraker-update/1`.
+For a read-only check, run `katana update-api contract` or
+`katana update-api status`. Set `KATANA_ROOT` to an absolute checkout to
+include KATANA itself in a standalone status report. The Bash bridge supplies
+the checkout and uses the binary only when explicitly selected. The Bash
+update service can persist that selection during unit installation. See the
+[API contract](UPDATE_API.md) and [service setup](UPDATE_SERVICE.md).
 
 ## Artifact contents
 

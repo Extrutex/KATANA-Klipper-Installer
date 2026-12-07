@@ -257,8 +257,9 @@ paths are used.
 | Web UI install | Rust `install-ui`, Bash | Bash | Rust installer contracts native and under QEMU; Bash suite `test_web_ui.sh` | pending: live download, nginx/systemd activation, Raspberry Pi |
 | Web UI removal, menu-based Moonraker registration | Bash | Bash | `test_web_ui.sh` | pending |
 | Klipper + Moonraker install | Rust `install-klipper` / `install-moonraker`, Bash | Bash | Rust installer tests with recording fakes for git, pip, apt, sudo and systemd, native and under QEMU; release-CLI and Bash-bridge contracts | pending: live systemd/polkit, network, Raspberry Pi |
-| Unattended flow | Rust `install`, Bash | Bash | Native plan, preflight, JSON and exit codes, process cancellation, full installation with recording host adapters | pending: hosted step-5 CI, live Debian services and Raspberry Pi |
-| Update API, update service | Bash | Bash | contract tests with local fixtures; systemd and polkit faked | pending |
+| Unattended flow | Rust `install`, Bash | Bash | Native plan, preflight, JSON and exit codes, process cancellation, full installation with recording host adapters | Raspberry Pi 4 on Debian 13, fresh install and repeat run with the standard Mainsail profile |
+| Update API | Rust `update-api`, Bash | Bash | Local wire comparison, Git and web rollback, cancellation and Bash service integration. Native and ARM contract jobs include step 6a. | Hosted step-6a results and Raspberry Pi acceptance pending |
+| Update service | Bash | Bash | Unit rendering, polkit rules and service runner tested with recording commands | Real systemd and polkit pending |
 | Engine switch, instances, backup/restore, uninstaller | Bash | Bash | interaction sweep; engine switch behaviour tests with stubs | pending |
 | Firmware build/flash, Katapult, CAN | Bash, Python flash registry | Bash | interaction sweep with recording stubs; flash registry pytest | **hardware acceptance pending** |
 | Extras (NEXUS A.Z.M., probes, others) | Bash | Bash | NEXUS behaviour tests; probe installers with stubs; others syntax and load checks only | pending |
@@ -364,7 +365,7 @@ cargo test --manifest-path rust/Cargo.toml --locked
 cargo build --manifest-path rust/Cargo.toml --locked
 KATANA_RUST_BIN="$PWD/rust/target/debug/katana" python3 -m pytest -q \
   tests/test_rust_config_check.py tests/test_check_bridge.py tests/test_rust_install_ui.py \
-  tests/test_rust_install_klipper.py
+  tests/test_rust_install_klipper.py tests/test_rust_update_api.py
 ```
 
 The Rust contract tests are skipped in a Python-only run unless
@@ -387,7 +388,7 @@ What the automated tests prove, and what they do not.
 | **Katapult, CAN bus, firmware flash** | nothing is flashed without consent; failures are not reported as success | **firmware arriving on a real board; a real CAN bus coming up** |
 | Engine switch Klipper ↔ Kalico ↔ RatOS | cloned repositories, moved directories, `printer.cfg` untouched (stubs) | switch on a real host |
 | NEXUS A.Z.M. install/remove | behaviour on sample `printer.cfg` files, including interruption | – |
-| Update API / update service | contract behaviour with local git and release fixtures | real systemd and polkit |
+| Update API / update service | Both backends exercised through the Bash bridge. Local Git and release fixtures cover JSON, exit codes, failed updates, interrupted rollback and selection by the Bash service. | Hosted step-6a QEMU run, live downloads, real systemd/polkit and Raspberry Pi acceptance |
 | Rust `env-check`, `config-check`, `install-ui`, `install-klipper`, `install-moonraker` | unit and contract tests, natively and for aarch64/armv7 under QEMU; static ELF verification | Raspberry Pi acceptance |
 | Linux host MCU, diagnostics | syntax and load checks | behaviour |
 

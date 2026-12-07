@@ -1,5 +1,5 @@
 //! Web UI release installation. Only the nginx adapter runs privileged commands.
-mod bundle;
+pub(crate) mod bundle;
 mod host;
 mod nginx;
 

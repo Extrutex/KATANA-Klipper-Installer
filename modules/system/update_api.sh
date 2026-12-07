@@ -24,6 +24,14 @@ set -euo pipefail
 readonly UA_CONTRACT="fluxraker-update/1"
 UA_SELF_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd -P)"
 UA_KATANA_ROOT="$(cd "$UA_SELF_DIR/../.." && pwd -P)"
+if [[ "${BASH_SOURCE[0]}" == "$0" && -n "${KATANA_RUST_BIN:-}" ]]; then
+    if [[ "$KATANA_RUST_BIN" != /* || ! -f "$KATANA_RUST_BIN" || ! -x "$KATANA_RUST_BIN" ]]; then
+        printf 'update-api: KATANA_RUST_BIN must name an absolute executable file\n' >&2
+        exit 1
+    fi
+    export KATANA_ROOT="$UA_KATANA_ROOT"
+    exec "$KATANA_RUST_BIN" update-api "$@"
+fi
 # Checksum and archive checks are shared with the web UI installer
 # (modules/ui/install_ui.sh); one implementation, see core/integrity.sh.
 # shellcheck source=../../core/integrity.sh
@@ -677,10 +685,13 @@ ua_git_unlock_index() {
         ua_say "ERROR: $name: git lock $lockf present and pgrep is missing – make sure no git is running, then remove it by hand"
         return 1
     fi
-    if pgrep -x git >/dev/null 2>&1; then
-        ua_say "ERROR: $name: git lock $lockf present and a git process is running – try again later"
-        return 1
-    fi
+    local probe=0
+    pgrep -x git >/dev/null 2>&1 || probe=$?
+    case "$probe" in
+        0) ua_say "ERROR: $name: git lock $lockf present and a git process is running – try again later"; return 1 ;;
+        1) ;;
+        *) ua_say "ERROR: $name: pgrep could not check for a running git – try again later"; return 1 ;;
+    esac
     mv "$lockf" "$(ua_state_file "$name" "index.lock.$(date +%Y%m%d-%H%M%S)")" || return 1
     ua_say "$name: moved leftover git lock index.lock aside"
 }
@@ -891,8 +902,11 @@ ua_fetch() {
 }
 
 ua_web_upgrade() {
-    local name="$1" tag url zip sum expected payload parent stale trash
+    local name="$1" tag url zip sum expected payload parent trash
     ua_web_probe "$name"
+    if [[ -f "$(ua_state_file "$name" webswap)" && -n "$UA_W_PATH" && "$UA_W_PATH" != / && "$UA_W_PATH" != "$HOME" ]]; then
+        ua_web_recover "$name" || return 1
+    fi
     if (( ! UA_W_VALID )); then
         ua_say "ERROR: $name: ${UA_W_REASON:-invalid}"
         return 1
@@ -909,11 +923,7 @@ ua_web_upgrade() {
         rm -rf "$_UA_STAGE" || { ua_say "ERROR: $name: cannot remove $_UA_STAGE"; return 1; }
     fi
     _UA_STAGE=""
-    for stale in "$parent"/."$(basename "$UA_W_PATH")".katana-stage.*; do
-        if [[ -d "$stale" ]]; then
-            rm -rf "$stale" || { ua_say "ERROR: $name: cannot remove stale $stale"; return 1; }
-        fi
-    done
+    # Another stage may contain the only copy of recovery data.
     ua_say "$name: fetching from $UA_W_BASE"
     ua_web_refresh "$name" || { ua_say "ERROR: $name: fetch failed"; return 1; }
     tag="$(ua_state_get "$(ua_state_file "$name" remote)" version)"
@@ -990,6 +1000,51 @@ ua_web_upgrade() {
     return 0
 }
 
+# The native updater journals a third generation when a rollback bundle
+# already exists. Identifiers are device-inode pairs from the open directories.
+ua_bundle_id() {
+    local path="$1"
+    if [[ -L "$path" ]]; then return 1; fi
+    if [[ ! -e "$path" ]]; then return 0; fi
+    [[ -d "$path" ]] || return 1
+    stat -c '%d-%i' "$path" 2>/dev/null || stat -f '%d-%i' "$path"
+}
+
+ua_web_recover_upgrade() {
+    local name="$1" journal="$2" swap="$3" before after previous live old held saved
+    [[ -d "$swap" && ! -L "$swap" ]] || return 1
+    before="$(ua_state_get "$journal" before)" || return 1
+    after="$(ua_state_get "$journal" after)" || return 1
+    previous="$(ua_state_get "$journal" previous)" || return 1
+    [[ "$before" =~ ^[0-9]+-[0-9]+$ && "$after" =~ ^[0-9]+-[0-9]+$ && "$before" != "$after" ]] || return 1
+    [[ -z "$previous" || "$previous" =~ ^[0-9]+-[0-9]+$ ]] || return 1
+    live="$(ua_bundle_id "$UA_W_PATH")" || return 1
+    old="$(ua_bundle_id "$UA_W_OLD")" || return 1
+    held="$(ua_bundle_id "$swap/bundle")" || return 1
+    saved="$(ua_bundle_id "$swap/previous")" || return 1
+    if [[ "$live" == "$after" ]]; then
+        [[ "$saved" == "$previous" ]] || return 1
+        if [[ -z "$old" && "$held" == "$before" ]]; then
+            mv "$swap/bundle" "$UA_W_OLD" || return 1
+        elif [[ "$old" != "$before" || -n "$held" ]]; then return 1
+        fi
+    else
+        if [[ -z "$live" && "$held" == "$before" ]]; then
+            mv "$swap/bundle" "$UA_W_PATH" || return 1
+        elif [[ "$live" != "$before" || -n "$held" ]]; then return 1
+        fi
+        if [[ -n "$saved" && -z "$old" && "$saved" == "$previous" ]]; then
+            mv "$swap/previous" "$UA_W_OLD" || return 1
+        elif [[ "$old" != "$previous" || -n "$saved" ]]; then return 1
+        fi
+        UA_W_RECOVERED=finished
+        ua_say "$name: undid interrupted upgrade"
+    fi
+    rm -f "$journal" || return 1
+    if [[ ! -e "$swap/previous" ]]; then rmdir "$swap" || return 1; fi
+    ua_web_probe "$name"
+}
+
 # A rollback swap writes a journal first (<name>.webswap). If it is interrupted,
 # the next run derives an unambiguous state from the journal and the directory
 # layout: finish the swap or undo it.
@@ -1003,6 +1058,12 @@ ua_web_recover() {
         "$(dirname "$UA_W_PATH")/.$(basename "$UA_W_PATH").katana-swap."*) ;;
         *) ua_say "ERROR: $name: journal $journal names a foreign path – check by hand"; return 1 ;;
     esac
+    if [[ "$(ua_state_get "$journal" operation)" == upgrade ]]; then
+        local suffix="${swap##*.katana-swap.}"
+        [[ "$suffix" =~ ^[a-zA-Z0-9-]+$ && "$swap" == "$(dirname "$UA_W_PATH")/.$(basename "$UA_W_PATH").katana-swap.$suffix" ]] || return 1
+        ua_web_recover_upgrade "$name" "$journal" "$swap"
+        return $?
+    fi
     bundle="$swap/bundle"
     if [[ -d "$bundle" && ! -L "$bundle" ]]; then
         if [[ -e "$UA_W_PATH" && ! -e "$UA_W_OLD" ]]; then

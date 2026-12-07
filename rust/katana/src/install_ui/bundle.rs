@@ -1,10 +1,14 @@
 //! Only a verified archive reaches the extractor. Its destination is a private,
 //! newly created sibling of the live tree, on the same filesystem.
 use super::{fail, Result};
-use rustix::fs::{renameat_with, RenameFlags, CWD};
+use rustix::fs::{
+    mkdirat, openat, renameat_with, statat, unlinkat, AtFlags, Mode, OFlags, RenameFlags, CWD,
+};
+use rustix::io::Errno;
 use sha2::{Digest, Sha256};
-use std::fs::{self, File, Permissions};
-use std::io::{self, Read, Seek, SeekFrom};
+use std::ffi::OsStr;
+use std::fs::{File, Permissions};
+use std::io::{self, Read, Seek, SeekFrom, Write};
 use std::os::unix::fs::PermissionsExt;
 use std::path::Path;
 use std::process::Command;
@@ -18,8 +22,8 @@ const SUM_LIMIT: u64 = 4096;
 
 pub struct Pin {
     pub version: String,
-    url: String,
-    pub(super) sha: String,
+    pub(crate) url: String,
+    pub(crate) sha: String,
 }
 
 fn digest_valid(value: &str) -> bool {
@@ -93,13 +97,13 @@ impl Pin {
 }
 
 pub trait Download {
-    fn fetch(&self, url: &str, dest: &Path, limit: u64) -> Result<()>;
+    fn fetch(&self, url: &str, output: File, limit: u64) -> Result<()>;
 }
 
 pub struct Curl;
 impl Download for Curl {
-    fn fetch(&self, url: &str, dest: &Path, limit: u64) -> Result<()> {
-        let mut output = File::create_new(dest)?;
+    fn fetch(&self, url: &str, output: File, limit: u64) -> Result<()> {
+        let mut output = output;
         let mut command = Command::new("curl");
         command
             .args([
@@ -162,21 +166,64 @@ impl BundleFs for LocalFs {
 }
 
 pub fn prepare(pin: &Pin, ui: &str, stage: &Path, download: &dyn Download) -> Result<()> {
-    let path = stage.join("bundle.zip");
-    download.fetch(&pin.url, &path, ARCHIVE_LIMIT)?;
-    let mut archive = File::open(&path)?;
+    prepare_at(
+        pin,
+        ui,
+        &File::open(stage)?,
+        download,
+        "managed by KATANA install_ui\n",
+    )
+    .map(drop)
+}
+
+const DIR_FLAGS: OFlags = OFlags::RDONLY
+    .union(OFlags::DIRECTORY)
+    .union(OFlags::NOFOLLOW)
+    .union(OFlags::CLOEXEC);
+
+fn download_file(
+    stage: &File,
+    name: &str,
+    url: &str,
+    limit: u64,
+    download: &dyn Download,
+) -> Result<File> {
+    let mut file = File::from(openat(
+        stage,
+        name,
+        OFlags::RDWR | OFlags::CREATE | OFlags::EXCL | OFlags::CLOEXEC,
+        Mode::RUSR | Mode::WUSR,
+    )?);
+    // Keep only the descriptor. Cancellation cannot leave a partial download
+    // under a name which a later run might read or remove.
+    unlinkat(stage, name, AtFlags::empty())?;
+    download.fetch(url, file.try_clone()?, limit)?;
+    file.rewind()?;
+    Ok(file)
+}
+
+pub(crate) fn prepare_at(
+    pin: &Pin,
+    ui: &str,
+    stage: &File,
+    download: &dyn Download,
+    marker_text: &str,
+) -> Result<File> {
+    let mut archive = download_file(stage, "bundle.zip", &pin.url, ARCHIVE_LIMIT, download)?;
     if !(1..=ARCHIVE_LIMIT).contains(&archive.metadata()?.len()) {
         return fail("empty or oversized download");
     }
     let expected = if pin.sha == "release" {
-        let path = stage.join("bundle.zip.sha256");
-        download
-            .fetch(&format!("{}.sha256", pin.url), &path, SUM_LIMIT)
-            .map_err(|e| format!("cannot retrieve checksum: {e}"))?;
+        let sumfile = download_file(
+            stage,
+            "bundle.zip.sha256",
+            &format!("{}.sha256", pin.url),
+            SUM_LIMIT,
+            download,
+        )
+        .map_err(|e| format!("cannot retrieve checksum: {e}"))?;
         let mut text = String::new();
-        File::open(path)?
-            .take(SUM_LIMIT + 1)
-            .read_to_string(&mut text)?;
+        sumfile.take(SUM_LIMIT + 1).read_to_string(&mut text)?;
         let sum = text
             .lines()
             .next()
@@ -198,27 +245,54 @@ pub fn prepare(pin: &Pin, ui: &str, stage: &Path, download: &dyn Download) -> Re
         return fail("SHA-256 mismatch before extraction");
     }
 
-    let payload = stage.join("payload");
-    extract(archive, &payload, ENTRY_LIMIT, EXPANDED_LIMIT)
-        .map_err(|e| format!("corrupt or unsafe archive: {e}"))?;
-    if !payload.join("index.html").is_file() {
+    let payload = extract_at(
+        archive,
+        stage,
+        OsStr::new("payload"),
+        ENTRY_LIMIT,
+        EXPANDED_LIMIT,
+    )
+    .map_err(|e| format!("corrupt or unsafe archive: {e}"))?;
+    let regular = |name: &str| -> Result<bool> {
+        match statat(&payload, name, AtFlags::SYMLINK_NOFOLLOW) {
+            Ok(st) => Ok(rustix::fs::FileType::from_raw_mode(st.st_mode)
+                == rustix::fs::FileType::RegularFile),
+            Err(Errno::NOENT) => Ok(false),
+            Err(e) => Err(e.into()),
+        }
+    };
+    if !regular("index.html")? {
         return fail("bundle contains no index.html");
     }
     if ui == "horizon" {
-        let version = payload.join(".version");
-        if !version.exists() {
-            fs::write(&version, format!("{}\n", pin.version))?;
+        let flags = OFlags::WRONLY | OFlags::CLOEXEC | OFlags::NOFOLLOW | OFlags::NONBLOCK;
+        match openat(
+            &payload,
+            ".version",
+            flags | OFlags::CREATE | OFlags::EXCL,
+            Mode::RUSR | Mode::WUSR,
+        ) {
+            Ok(fd) => {
+                let mut f = File::from(fd);
+                writeln!(f, "{}", pin.version)?;
+                f.set_permissions(Permissions::from_mode(0o644))?
+            }
+            Err(Errno::EXIST) if regular(".version")? => (),
+            Err(e) => return Err(e.into()),
         }
-        if !version.is_file() {
-            return fail("invalid HORIZON version file");
+        let mut marker = File::from(openat(
+            &payload,
+            ".horizon-install",
+            flags | OFlags::CREATE | OFlags::TRUNC,
+            Mode::RUSR | Mode::WUSR,
+        )?);
+        if !marker.metadata()?.is_file() {
+            return fail("invalid bundle marker");
         }
-        let marker = payload.join(".horizon-install");
-        fs::write(&marker, "managed by KATANA install_ui\n")?;
-        for file in [version, marker] {
-            fs::set_permissions(file, Permissions::from_mode(0o644))?;
-        }
+        marker.write_all(marker_text.as_bytes())?;
+        marker.set_permissions(Permissions::from_mode(0o644))?;
     }
-    Ok(())
+    Ok(payload)
 }
 
 // The index builder allocates from the on-disk entry count, before it
@@ -306,12 +380,26 @@ fn check_directory(file: &mut File, max_entries: usize) -> Result<()> {
     Ok(())
 }
 
-pub(super) fn extract(
+#[cfg(test)]
+pub(super) fn extract(file: File, dest: &Path, max_entries: usize, max_bytes: u64) -> Result<()> {
+    let parent = File::open(dest.parent().ok_or("missing extraction parent")?)?;
+    extract_at(
+        file,
+        &parent,
+        dest.file_name().ok_or("missing extraction name")?,
+        max_entries,
+        max_bytes,
+    )
+    .map(drop)
+}
+
+fn extract_at(
     mut file: File,
-    dest: &Path,
+    parent: &File,
+    name: &OsStr,
     max_entries: usize,
     max_bytes: u64,
-) -> Result<()> {
+) -> Result<File> {
     check_directory(&mut file, max_entries)?;
     let config = zip::read::Config {
         archive_offset: zip::read::ArchiveOffset::Known(0),
@@ -349,34 +437,42 @@ pub(super) fn extract(
             return fail("expanded ZIP exceeds size limit");
         }
     }
-    fs::create_dir(dest)?;
+    mkdirat(parent, name, Mode::RWXU)?;
+    let root = File::from(openat(parent, name, DIR_FLAGS, Mode::empty())?);
+    root.set_permissions(Permissions::from_mode(0o755))?;
     for i in 0..archive.len() {
         let mut entry = archive.by_index(i)?;
-        let path = dest.join(entry.enclosed_name().ok_or("unsafe ZIP entry")?);
-        if entry.is_dir() {
-            fs::create_dir_all(path)?;
-            continue;
+        let path = entry.enclosed_name().ok_or("unsafe ZIP entry")?;
+        let dirs = if entry.is_dir() {
+            path.as_path()
+        } else {
+            path.parent().ok_or("invalid ZIP path")?
+        };
+        let mut dir = root.try_clone()?;
+        for component in dirs.components() {
+            let std::path::Component::Normal(child) = component else {
+                return fail("invalid ZIP directory");
+            };
+            match mkdirat(&dir, child, Mode::RWXU) {
+                Ok(()) | Err(Errno::EXIST) => (),
+                Err(e) => return Err(e.into()),
+            }
+            dir = openat(&dir, child, DIR_FLAGS, Mode::empty())?.into();
+            dir.set_permissions(Permissions::from_mode(0o755))?;
         }
-        fs::create_dir_all(path.parent().ok_or("invalid ZIP path")?)?;
-        let mut out = File::create_new(&path)?;
-        let size = entry.size();
-        if io::copy(&mut (&mut entry).take(size + 1), &mut out)? != size {
-            return fail("invalid expanded size");
+        if !entry.is_dir() {
+            let mut out = File::from(openat(
+                &dir,
+                path.file_name().ok_or("invalid ZIP file")?,
+                OFlags::CREATE | OFlags::EXCL | OFlags::WRONLY | OFlags::CLOEXEC,
+                Mode::RUSR | Mode::WUSR,
+            )?);
+            let size = entry.size();
+            if io::copy(&mut (&mut entry).take(size + 1), &mut out)? != size {
+                return fail("invalid expanded size");
+            }
+            out.set_permissions(Permissions::from_mode(0o644))?;
         }
-        out.set_permissions(Permissions::from_mode(0o644))?;
     }
-    // Set directory permissions explicitly even with a restrictive caller umask.
-    public_directories(dest)?;
-    Ok(())
-}
-
-fn public_directories(path: &Path) -> Result<()> {
-    fs::set_permissions(path, Permissions::from_mode(0o755))?;
-    for child in fs::read_dir(path)? {
-        let child = child?;
-        if child.file_type()?.is_dir() {
-            public_directories(&child.path())?;
-        }
-    }
-    Ok(())
+    Ok(root)
 }

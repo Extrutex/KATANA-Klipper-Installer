@@ -52,7 +52,12 @@ cat >"$BIN/sudo" <<EOF
 echo "\$*" >> "$T/sudo.log"
 exit 1
 EOF
-chmod +x "$BIN/systemctl" "$BIN/sudo"
+cat >"$BIN/pgrep" <<EOF
+#!/bin/sh
+[ "\$*" = "-x git" ] || exit 2
+exit "\$(cat "$T/pgrep.rc" 2>/dev/null || echo 1)"
+EOF
+chmod +x "$BIN/systemctl" "$BIN/sudo" "$BIN/pgrep"
 
 # --- Fixtures ----------------------------------------------------------------
 # new_upstream NAME: bare repo + working clone with a first commit
@@ -133,7 +138,7 @@ write_conf ""
 OUT="$T/out"; ERR="$T/err"; RC=0
 api() {
     env -i PATH="$BIN:/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin" HOME="$H" LANG=C.UTF-8 \
-        FLUXRAKER_UPDATE_CONTRACT=fluxraker-update/1 GIT_ALLOW_PROTOCOL=file GIT_CONFIG_NOSYSTEM=1 \
+        KATANA_RUST_BIN="${KATANA_RUST_BIN:-}" FLUXRAKER_UPDATE_CONTRACT=fluxraker-update/1 GIT_ALLOW_PROTOCOL=file GIT_CONFIG_NOSYSTEM=1 \
         "$H/KATANA/katanaos.sh" update-api "$@" </dev/null >"$OUT" 2>"$ERR"
     RC=$?
 }
@@ -261,6 +266,9 @@ api upgrade -- klipper
 expect_rc 1 "restart not possible: exit 1"
 expect_grep "could not restart" "$OUT" "restart not possible: named"
 expect_grep "systemctl --no-block restart klipper" "$T/sudo.log" "restart: sudo -n as the second route"
+if [[ -n "${KATANA_RUST_BIN:-}" ]]; then
+    expect_eq "$(tail -1 "$T/sudo.log")" "-n -k -- systemctl --no-block restart klipper" "restart: exact passwordless sudoers command without cached credentials"
+fi
 rm -f "$T/systemctl.rc"
 api rollback -- klipper
 expect_rc 0 "rollback after a failed restart"
@@ -377,29 +385,31 @@ api rollback -- fluxraker
 expect_rc 1 "young index.lock: rollback waits"
 if [[ -e "$H/FLUXRAKER/.git/index.lock" ]]; then pass "young index.lock stays in place"; else fail "young index.lock removed"; fi
 touch -t 202001010000 "$H/FLUXRAKER/.git/index.lock"
-if command -v pgrep >/dev/null 2>&1 && ! pgrep -x git >/dev/null 2>&1; then
-    api rollback -- fluxraker
-    expect_rc 0 "old index.lock: moved aside, rollback runs"
-    expect_eq "$(head_of "$H/FLUXRAKER")" "$OLD_F" "old index.lock: previous state"
-    if find "$SD" -name 'fluxraker.index.lock.*' | grep -q .; then pass "index.lock kept instead of deleted"; else fail "index.lock not kept"; fi
-else
-    # Without pgrep a running git cannot be ruled out: refuse.
-    api rollback -- fluxraker
-    expect_rc 1 "old index.lock without pgrep: refused"
-    expect_grep "pgrep" "$OUT" "old index.lock without pgrep: reason named"
-    rm -f "$H/FLUXRAKER/.git/index.lock"
-    api rollback -- fluxraker
-    expect_rc 0 "after removal by hand: rollback runs"
-fi
+echo 0 >"$T/pgrep.rc"
+api rollback -- fluxraker
+expect_rc 1 "old index.lock with a running git: refused"
+echo 3 >"$T/pgrep.rc"
+api rollback -- fluxraker
+expect_rc 1 "failed process enumeration: refused"
+expect_grep "pgrep" "$OUT" "failed process enumeration: reason named"
+if [[ -f "$H/FLUXRAKER/.git/index.lock" ]]; then pass "uncertain index.lock stays in place"; else fail "uncertain index.lock removed"; fi
+rm -f "$T/pgrep.rc"
+api rollback -- fluxraker
+expect_rc 0 "old index.lock: moved aside, rollback runs"
+expect_eq "$(head_of "$H/FLUXRAKER")" "$OLD_F" "old index.lock: previous state"
+if find "$SD" -name 'fluxraker.index.lock.*' | grep -q .; then pass "index.lock kept instead of deleted"; else fail "index.lock not kept"; fi
 
 # ==============================================================================
 section "web (HORIZON)"
+mkdir "$H/.horizon.katana-stage.foreign"
+echo keep >"$H/.horizon.katana-stage.foreign/private"
 echo v0.2.0 >"$REL/LATEST"
 api refresh -- horizon
 expect_rc 0 "refresh -- horizon"
 expect_eq "$(js 'v["horizon"]["remote_version"]')" "v0.2.0" "refresh: remote_version"
 api upgrade -- horizon
 expect_rc 0 "upgrade -- horizon"
+expect_eq "$(cat "$H/.horizon.katana-stage.foreign/private")" "keep" "upgrade preserves stages from other runs"
 expect_eq "$(cat "$H/horizon/.version")" "v0.2.0" "upgrade: new bundle active"
 expect_eq "$(cat "$H/horizon.old/.version")" "v0.1.0" "upgrade: old state in horizon.old"
 api status
@@ -437,6 +447,23 @@ if [[ -f "$T/mv.fail" && "\${!#}" == "\$(cat "$T/mv.fail")" ]]; then rm -f "$T/m
 exec /bin/mv "\$@"
 EOF
 chmod +x "$BIN/mv"
+# Native renames bypass PATH. Replace the selected directory during download
+# with an identical copy and require the release binary to preserve both
+# versions. The Rust filesystem recorder fails each rename after publication
+# begins and verifies the recovery path separately.
+if [[ -n "${KATANA_RUST_BIN:-}" ]]; then
+    cat >"$BIN/curl" <<EOF
+#!/bin/bash
+if [[ -f "$T/mv.fail" ]]; then
+    dst="\$(cat "$T/mv.fail")"
+    rm "$T/mv.fail" || exit 1
+    /bin/mv "\$dst" "\$dst.fixture-original" || exit 1
+    cp -R "\$dst.fixture-original" "\$dst" || exit 1
+fi
+exec "$(command -v curl)" "\$@"
+EOF
+    chmod +x "$BIN/curl"
+fi
 printf '%s' "$H/horizon" >"$T/mv.fail"
 api upgrade -- horizon
 expect_rc 1 "swap: new bundle cannot be moved in -> failure"
@@ -447,7 +474,7 @@ api upgrade -- horizon
 expect_rc 1 "swap: current bundle cannot be moved aside -> failure"
 expect_eq "$(cat "$H/horizon/.version")" "v0.1.0" "swap failure (aside): bundle unchanged"
 expect_eq "$(cat "$H/horizon.old/.version")" "v0.2.0" "swap failure (aside): horizon.old unchanged"
-rm -f "$T/mv.fail" "$BIN/mv"
+rm -f "$T/mv.fail" "$BIN/mv" "$BIN/curl"
 
 # Rollback swap interrupted after the second rename (journal present)
 api upgrade -- horizon

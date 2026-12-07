@@ -1,0 +1,10 @@
+Usage: katanaos.sh update-api <subcommand> [-- NAME]
+
+  contract              print the contract identifier (fluxraker-update/1)
+  status                state of all components as JSON (no network access)
+  refresh [-- NAME]     sync with the source, then print the state as JSON
+  upgrade [-- NAME]     update (without NAME: all), saving a rollback point first
+  rollback -- NAME      restore the state before the last upgrade
+
+Exit codes: 0 ok | 1 a step failed or busy | 2 bad invocation
+Configuration: ~/.config/katana/update.conf (see docs/UPDATE_API.md)

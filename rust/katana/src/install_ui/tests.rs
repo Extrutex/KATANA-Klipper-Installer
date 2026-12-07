@@ -164,12 +164,17 @@ struct Release {
     calls: RefCell<Vec<String>>,
 }
 impl Download for Release {
-    fn fetch(&self, url: &str, dest: &Path, _: u64) -> Result<()> {
+    fn fetch(&self, url: &str, mut dest: File, _: u64) -> Result<()> {
         self.calls.borrow_mut().push(url.to_owned());
         if url.ends_with(".sha256") {
-            fs::write(dest, self.sum.as_ref().ok_or("missing checksum asset")?)?;
+            dest.write_all(
+                self.sum
+                    .as_ref()
+                    .ok_or("missing checksum asset")?
+                    .as_bytes(),
+            )?;
         } else {
-            fs::write(dest, &self.bytes)?;
+            dest.write_all(&self.bytes)?;
         }
         Ok(())
     }

@@ -10,6 +10,7 @@ mod install_ui;
 mod json;
 mod report;
 mod system;
+mod update_api;
 
 use std::process::ExitCode;
 
@@ -18,13 +19,19 @@ use std::process::ExitCode;
 #[cfg(test)]
 static INSTALL_FD_GUARD: std::sync::RwLock<()> = std::sync::RwLock::new(());
 
-const USAGE: &str = "usage: katana <command> [--json]\n\ncommands:\n  env-check   host preflight check (reports only, installs nothing)\n  config-check --printer PATH | --moonraker PATH [--json]\n              validate explicit config files (read-only)\n  install --profile {minimal|standard} --ui {mainsail|fluidd|horizon|none} [--dry-run] [--json] [--yes]\n              see katana install --help for required paths and exit codes\n  install-ui --ui {mainsail|fluidd|horizon} --versions-file PATH --home DIR --nginx-dir DIR --nginx-log-dir DIR [--dry-run] [--json] [--yes]\n  install-klipper --home DIR --data-dir DIR --service NAME --user NAME --systemd-dir DIR --log-file PATH [--dry-run] [--json] [--yes]\n  install-moonraker --home DIR --data-dir DIR --service NAME --user NAME --port N --systemd-dir DIR --polkit-dir DIR --log-file PATH [--dry-run] [--json] [--yes]\n  version     print the version\n";
+const USAGE: &str = "usage: katana <command> [--json]\n\ncommands:\n  env-check   host preflight check (reports only, installs nothing)\n  config-check --printer PATH | --moonraker PATH [--json]\n              validate explicit config files (read-only)\n  install --profile {minimal|standard} --ui {mainsail|fluidd|horizon|none} [--dry-run] [--json] [--yes]\n              see katana install --help for required paths and exit codes\n  install-ui --ui {mainsail|fluidd|horizon} --versions-file PATH --home DIR --nginx-dir DIR --nginx-log-dir DIR [--dry-run] [--json] [--yes]\n  install-klipper --home DIR --data-dir DIR --service NAME --user NAME --systemd-dir DIR --log-file PATH [--dry-run] [--json] [--yes]\n  install-moonraker --home DIR --data-dir DIR --service NAME --user NAME --port N --systemd-dir DIR --polkit-dir DIR --log-file PATH [--dry-run] [--json] [--yes]\n  update-api <contract|status|refresh|upgrade|rollback> [-- NAME]\n  version     print the version\n";
 
 fn main() -> ExitCode {
-    let args: Vec<String> = std::env::args().skip(1).collect();
+    let Ok(args) = std::env::args_os()
+        .skip(1)
+        .map(|a| a.into_string())
+        .collect::<Result<Vec<_>, _>>()
+    else {
+        return usage_error("command arguments must be valid UTF-8");
+    };
     if matches!(
         args.first().map(String::as_str),
-        Some("env-check" | "install-ui")
+        Some("env-check" | "install-ui" | "update-api")
     ) {
         if let Err(e) = system::handle_cancellation() {
             eprintln!("cannot register signal handlers: {e}");
@@ -36,6 +43,7 @@ fn main() -> ExitCode {
             println!("katana {}", env!("CARGO_PKG_VERSION"));
             ExitCode::SUCCESS
         }
+        Some("update-api") => update_api::command(&args[1..]),
         Some("install") => headless::command(&args[1..]),
         Some("--help" | "-h") if args.len() == 1 => {
             print!("{USAGE}\n{}", headless::HELP);

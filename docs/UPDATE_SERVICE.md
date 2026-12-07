@@ -80,6 +80,13 @@ this purpose.
 
 ## Unit
 
+With an absolute executable `KATANA_RUST_BIN` selected during unit installation,
+the service records that path in its environment and checks the executable and
+its ancestors before use. The binary must be owned by root or the unit user.
+Symlinks and group- or world-writable locations are refused, except for
+root-owned sticky directories in the path. Reinstall the unit to change the
+selection. An unset selector uses the Bash update API.
+
 - `Type=exec`, fixed `User=`/`Group=`, `UMask=0077`, `StandardInput=null`,
   `KillMode=control-group`, `TimeoutStopSec=60`, `RuntimeMaxSec=4h`,
   `CollectMode=inactive-or-failed` (no leftover "failed" instances).
@@ -117,8 +124,9 @@ and writes `state: failed`, `cancelled: true`. If `run` ends unexpectedly after
 `running` was written, an EXIT trap writes `failed`. Only after SIGKILL does
 `running` remain; FLUXRAKER detects that through `systemctl show -p ActiveState`.
 
-Environment for update-api as in the contract: only `PATH`, `HOME`, `LANG=C.UTF-8`,
-`FLUXRAKER_UPDATE_CONTRACT`, no stdin.
+The runner starts update-api with closed stdin, a fixed `PATH`, `HOME`,
+`LANG=C.UTF-8` and `FLUXRAKER_UPDATE_CONTRACT`. It also passes explicit
+`KATANA_UPDATE_CONF`, `KATANA_UPDATE_STATE_DIR` and `KATANA_RUST_BIN` settings.
 
 ## Security boundary
 

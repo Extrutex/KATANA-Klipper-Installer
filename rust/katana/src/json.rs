@@ -1,6 +1,8 @@
 //! Minimaler JSON-Schreiber (keine Abhängigkeiten). Nur das, was die Berichte brauchen.
 
 pub enum Json {
+    Null,
+    Number(u64),
     Bool(bool),
     Str(String),
     Arr(Vec<Json>),
@@ -18,8 +20,32 @@ impl Json {
         out
     }
 
+    pub fn compact(&self) -> String {
+        match self {
+            Self::Obj(items) => format!(
+                "{{{}}}",
+                items
+                    .iter()
+                    .map(|(k, v)| format!("{}:{}", Self::str(*k).render(), v.compact()))
+                    .collect::<Vec<_>>()
+                    .join(",")
+            ),
+            Self::Arr(items) => format!(
+                "[{}]",
+                items
+                    .iter()
+                    .map(Self::compact)
+                    .collect::<Vec<_>>()
+                    .join(",")
+            ),
+            _ => self.render(),
+        }
+    }
+
     fn write(&self, out: &mut String, depth: usize) {
         match self {
+            Json::Null => out.push_str("null"),
+            Json::Number(n) => out.push_str(&n.to_string()),
             Json::Bool(b) => out.push_str(if *b { "true" } else { "false" }),
             Json::Str(s) => escape_into(s, out),
             Json::Arr(items) if items.is_empty() => out.push_str("[]"),

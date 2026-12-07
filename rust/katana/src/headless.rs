@@ -174,7 +174,7 @@ struct Native {
     home: std::cell::RefCell<Option<std::rc::Rc<std::fs::File>>>,
 }
 
-fn paths_overlap(a: &Path, b: &Path) -> std::io::Result<bool> {
+pub(crate) fn paths_overlap(a: &Path, b: &Path) -> std::io::Result<bool> {
     use std::fs;
     use std::io::{ErrorKind, Result};
     use std::os::unix::fs::MetadataExt;

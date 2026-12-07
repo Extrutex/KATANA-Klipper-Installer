@@ -12,6 +12,12 @@ command = "/home/pi/KATANA-Klipper-Installer/katanaos.sh"
 args = ["update-api"]
 ```
 
+The bridge uses Bash by default. An absolute executable `KATANA_RUST_BIN`
+selects `katana update-api`; an unusable explicit selection is an error. For
+a direct binary invocation, set `KATANA_ROOT` to the absolute source checkout
+or set `path` in the `[katana]` section to include KATANA itself. The bridge
+supplies its checkout automatically.
+
 ## Invocations
 
 | Invocation | stdout | Exit code |
@@ -136,7 +142,8 @@ blocks the upgrade without `build`), `releases` and `asset` (web), `enabled`
 
 After all components, as the last step, all services in **one** call and
 without waiting: `systemctl --no-ask-password --no-block restart <services…>` (polkit),
-otherwise `sudo -n systemctl --no-block restart <services…>`. `klipper` and
+otherwise passwordless `sudo -n systemctl --no-block restart <services…>`.
+The Rust backend adds `-k` to ignore cached credentials. `klipper` and
 `fluxraker*` go to the end of the list because systemctl queues the jobs in
 order. If neither works: exit 1 with the command to run by hand. Without
 `systemctl` (no systemd) only a note.
@@ -146,6 +153,11 @@ Klipper restarts FLUXRAKER. In the update service (`katana-update@…`) this pro
 runs in its own group and survives that; as a child process of FLUXRAKER
 (development) it would be terminated along with it. That is why everything else is
 done before.
+
+Rust retains an existing older rollback bundle when publishing a new web
+release and prints the retained path. Check available disk space when keeping
+several releases. If a recorded directory has been replaced, recovery stops
+and keeps the journal and directories for inspection.
 
 ## Limits (state of this branch)
 
@@ -162,8 +174,8 @@ done before.
 - `pip install -r` needs network access; a failure there triggers the automatic rollback.
 - `status` stays below 1 MiB: subject at most 200, author 100 characters, at most
   30 commits per component; should it still be larger, the commit lists are dropped
-  (the count stays); if it is still too large, exit 1. Invalid UTF-8 from commit
-  texts is passed through; FLUXRAKER reads it lossily (`from_utf8_lossy`); strictly
+  (the count stays); if it is still too large, exit 1. The Bash backend passes invalid UTF-8 from commit
+  texts through; FLUXRAKER reads it lossily (`from_utf8_lossy`); strictly
   speaking the output is then not valid UTF-8 JSON.
 - The restarts are not queued atomically: if FLUXRAKER ends in the middle of the
   systemctl call, later restarts are missing; running `rollback` again or a

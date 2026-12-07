@@ -1002,3 +1002,65 @@ Local regression tests cover four follow-up fixes.
   index over loopback within five attempts. Failure triggers rollback. If the
   site changed, rollback preserves the edit and reports the recovery directory.
   An unchanged rerun produces a byte-identical site.
+
+## Step 6a — Update API
+
+The opt-in `katana update-api` implements `fluxraker-update/1`. Its five
+verbs share the Bash configuration, status records, PID lock and rollback
+points. The bridge provides the checkout root and replaces itself with the
+selected executable so service cancellation reaches the updater. The service
+runner, unit installation and polkit setup remain Bash for step 6b.
+
+- `status` reads local Git and release state. `refresh` returns the status
+  object and exits 1 if a fetch fails. The configured upgrade and rollback
+  actions collect restarts and submit them together after component work.
+- Git checks the working tree, its upstream and the stored rollback point.
+  An unfinished upgrade keeps its original recovery point. A failed build
+  triggers restoration and still returns failure. Rollback preserves local
+  patches and refuses to discard obstructing files.
+- Web upgrades verify the checksum and extract into a private directory
+  through open descriptors. A journal records the identity of each bundle
+  before rotation. Both backends can recover a Rust rotation. An ambiguous
+  identity leaves the journal and bundles available for inspection. When
+  an older rollback generation already exists, Rust reports its retained path.
+- With Debian-style group write permissions, the Linux updater checks the
+  user-private group and access ACL before trusting a path. Host commands have
+  deadlines. Update children run in separate process groups. A monitor can
+  terminate the active group after the caller receives SIGKILL. A service
+  restart through sudo requests fresh noninteractive authorization for the
+  exact systemctl command.
+
+### Local verification
+
+The offline native unit suite passed all 137 tests with the normal mask and
+all 137 with `umask 0002`. The targeted Python suites passed 486 cases,
+including 38 in the new update API contract suite. Bash suites exercised
+the API, service, web UI, module loading and interaction sweep both with the
+release binary and with the selector unset. The headless shell suite ran with
+stdin closed. Native and aarch64-musl Clippy, formatting and shell checks passed.
+Both locked ARM release builds passed offline. ELF inspection confirmed a
+statically linked 64-bit AArch64 binary and a statically linked 32-bit ARM binary.
+
+| Shell suite | Rust selected | Bash default |
+|---|---:|---:|
+| Update API | 144 | 143 |
+| Update service | 114 | 113 |
+| Web UI | 25 | 25 |
+| Module integrity | 8 | 8 |
+| Interaction sweep | 159 | 147 |
+
+The additional Rust assertions check the exact passwordless restart command
+and the binary selection recorded in the service unit. The separate headless
+suite passed 52 cases. The interaction harness skips answered PTY cases on macOS.
+
+The wire tests compare parsed status objects, invocation diagnostics and exit
+codes with Bash. Fixtures include real local Git repositories, recording host
+commands, failed downloads, a replaced staging directory and an interruption
+at each web rotation boundary. The release CLI tests also kill the caller's
+process group and check that its child cannot continue writing.
+
+Hosted CI passed 8/8 on the base revision `257677c`. The branch adds the new
+contract tests to the native job and both ARM QEMU jobs. Hosted results for
+these changes, real remote downloads, real systemd/polkit/sudo authorization
+and a Raspberry Pi run are pending. The local permission-mask run took place
+on macOS. Debian user-private group handling still needs host acceptance.

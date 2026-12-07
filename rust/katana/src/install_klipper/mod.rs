@@ -634,7 +634,7 @@ fn primary_gid(uid: u32) -> Option<u32> {
 }
 
 // Any access ACL, or an error while checking for one, counts as present.
-fn has_access_acl(dir: &File) -> Result<bool> {
+pub(crate) fn has_access_acl(dir: &File) -> Result<bool> {
     #[cfg(target_os = "linux")]
     {
         match rustix::fs::fgetxattr(dir, "system.posix_acl_access", &mut [0u8; 0][..]) {
