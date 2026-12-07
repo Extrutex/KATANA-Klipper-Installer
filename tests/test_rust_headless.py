@@ -109,6 +109,51 @@ def test_known_blockers_precede_packages_and_services(binary, host, fault):
 
 
 @pytest.mark.parametrize("plan", [True, False])
+def test_ui_and_core_file_alias_blocks_before_core(binary, host, plan):
+    root, env = plan_host(host)
+    args = argv(root, "standard", "mainsail")
+    pins = root / "pins"
+    original = (ROOT / "configs/ui_versions.conf").read_bytes()
+    pins.write_bytes(original)
+    os.link(pins, root / "install.log")
+    args[args.index("--versions-file") + 1] = str(pins)
+    script(root / "bin/systemctl", 'echo queried >> "$CALLS"; exit 91\n')
+    proc = run(binary, env, *args, "--dry-run" if plan else "--yes", "--json")
+    checks = json.loads(proc.stdout)["checks"]
+    assert proc.returncode == 1
+    assert all(c["fatal"] and "overlaps" in c["detail"] and str(pins) in c["detail"]
+               for c in checks)
+    assert not (root / "calls").exists() and pins.read_bytes() == original
+
+
+@pytest.mark.parametrize("host_address,listen,blocked", [
+    ("127.0.0.1", "192.0.2.31:7125", False),
+    ("::1", "127.0.0.1:7125", False),
+    ("::1", "[::1]:7125", True),
+    ("127.0.0.1", "[::ffff:127.0.0.1]:7125", True),
+    ("127.0.0.1", "[::]:7125", True),
+    ("::1", "*:7125", True),
+    ("0.0.0.0", "192.0.2.31:7125", True),
+    ("::", "192.0.2.31:7125", True),
+    ("127.0.0.1", "unresolved.invalid:7125", True),
+])
+def test_moonraker_and_nginx_bind_overlap(binary, host, host_address, listen, blocked):
+    root, env = plan_host(host)
+    config = root / "data/config/moonraker.conf"
+    config.parent.mkdir(parents=True)
+    config.write_text(f"[server]\nhost: {host_address}\nport: 7125\n")
+    enabled = root / "nginx/sites-enabled"
+    enabled.mkdir()
+    (enabled / "other").write_text(f"server {{ listen {listen}; }}\n")
+    proc = run(binary, env, *argv(root, "standard", "mainsail"), "--dry-run", "--json")
+    assert proc.returncode == int(blocked), proc.stdout
+    ui = json.loads(proc.stdout)["checks"][-1]
+    assert ui["name"] == "plan_mainsail" and ui["fatal"] is blocked
+    if blocked:
+        assert "Moonraker port 7125" in ui["detail"]
+
+
+@pytest.mark.parametrize("plan", [True, False])
 @pytest.mark.parametrize("source", ["include", "other", "default", "mainsail"])
 def test_uncertain_or_occupied_upstream_blocks_before_core(binary, host, plan, source):
     root, env = plan_host(host)

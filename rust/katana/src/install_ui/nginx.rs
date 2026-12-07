@@ -3,10 +3,12 @@ use super::{
     host::{Admin, Enablement},
     kind, Options, Result,
 };
+use crate::install_klipper::MoonrakerEndpoint;
 use md5::{Digest, Md5};
 use std::collections::BTreeSet;
 use std::fs;
 use std::io::Read;
+use std::net::IpAddr;
 use std::path::{Path, PathBuf};
 
 pub struct Plan {
@@ -27,20 +29,48 @@ fn read_site(path: &Path) -> std::io::Result<String> {
     crate::install_path::read_text(path, 8 << 20)
 }
 
-// Address-only listeners use nginx's default HTTP port. A compound port
-// expression cannot be treated as an address with an omitted port.
-fn listener_port(addr: &str) -> Result<u16> {
-    let port = if addr.ends_with(']') {
-        return Ok(80);
-    } else if let Some((_, port)) = addr.rsplit_once(':') {
-        port
-    } else if addr.contains(['$', '\\']) || addr.bytes().all(|b| b.is_ascii_digit() || b == b'-') {
-        addr
-    } else {
-        return Ok(80);
-    };
-    port.parse()
-        .map_err(|_| format!("cannot select a port: unsupported nginx listener {addr}").into())
+#[derive(Clone, Copy, Eq, Ord, PartialEq, PartialOrd)]
+struct Listener {
+    // An unresolved name, like a wildcard, cannot prove a disjoint bind.
+    address: Option<IpAddr>,
+    port: u16,
+    transport: Transport,
+}
+
+impl Listener {
+    fn parse(addr: &str, transport: Transport) -> Result<Self> {
+        let (host, port) = if addr.ends_with(']') {
+            (addr, "80")
+        } else if let Some(pair) = addr.rsplit_once(':') {
+            pair
+        } else if addr.contains(['$', '\\'])
+            || addr.bytes().all(|b| b.is_ascii_digit() || b == b'-')
+        {
+            ("*", addr)
+        } else {
+            (addr, "80")
+        };
+        let host = host
+            .strip_prefix('[')
+            .and_then(|s| s.strip_suffix(']'))
+            .unwrap_or(host);
+        Ok(Self {
+            address: host.parse::<IpAddr>().ok().map(|ip| ip.to_canonical()),
+            port: port
+                .parse()
+                .map_err(|_| format!("cannot select a port: unsupported nginx listener {addr}"))?,
+            transport,
+        })
+    }
+
+    fn conflicts(self, moonraker: MoonrakerEndpoint) -> bool {
+        self.transport == Transport::Tcp
+            && self.port == moonraker.port
+            && match (self.address, moonraker.bind) {
+                (Some(a), Some(b)) => a.is_unspecified() || b.is_unspecified() || a == b,
+                _ => true,
+            }
+    }
 }
 
 fn unresolved_include<T>(pattern: &str) -> Result<T> {
@@ -59,7 +89,7 @@ enum Transport {
 // nothing about the default port of its neighbour.
 fn used_ports(
     text: &str,
-    used: &mut BTreeSet<(u16, Transport)>,
+    used: &mut BTreeSet<Listener>,
     mut include: impl FnMut(&str) -> Result<()>,
 ) -> Result<()> {
     let mut blocks = Vec::new();
@@ -119,7 +149,7 @@ fn used_ports(
                             .ok_or("cannot select a port: unmatched nginx brace")?
                             == Some(false)
                         {
-                            used.insert((80, Transport::Tcp));
+                            used.insert(Listener::parse("80", Transport::Tcp)?);
                         }
                     }
                     ';' if directive == Some("listen") => {
@@ -138,7 +168,7 @@ fn used_ports(
                             } else {
                                 Transport::Tcp
                             };
-                            used.insert((listener_port(addr)?, transport));
+                            used.insert(Listener::parse(addr, transport)?);
                         }
                     }
                     ';' if directive == Some("include") => match &words[..] {
@@ -161,7 +191,12 @@ fn used_ports(
 
 const PROBE_PREFIX: &str = "    location = /.katana-install { return 200 ";
 
-fn render_site(o: &Options, port: u16, moonraker_port: u16, nonce: Option<&str>) -> String {
+fn render_site(
+    o: &Options,
+    port: u16,
+    (host, moonraker_port): (&str, u16),
+    nonce: Option<&str>,
+) -> String {
     let listener = if port == 80 {
         "80 default_server".to_owned()
     } else {
@@ -170,6 +205,7 @@ fn render_site(o: &Options, port: u16, moonraker_port: u16, nonce: Option<&str>)
     format!(
         include_str!("site.conf"),
         ui = o.ui,
+        moonraker_host = host,
         moonraker_port = moonraker_port,
         listener = listener,
         root = o.web().display(),
@@ -179,8 +215,8 @@ fn render_site(o: &Options, port: u16, moonraker_port: u16, nonce: Option<&str>)
     )
 }
 
-// Both ports and the optional probe marker are candidates until every byte matches.
-fn managed_site_ports(o: &Options, site: &str) -> Option<(u16, u16)> {
+// Only trust the listener and proxy target after the complete template matches.
+fn managed_site<'a>(o: &Options, site: &'a str) -> Option<(u16, (&'a str, u16))> {
     let listener = site
         .lines()
         .find_map(|line| line.strip_prefix("    listen "))?;
@@ -198,13 +234,14 @@ fn managed_site_ports(o: &Options, site: &str) -> Option<(u16, u16)> {
         (value.len() == 32 && value.bytes().all(|b| b.is_ascii_hexdigit())).then_some(value)
     });
     let upstream = site.lines().find_map(|line| {
-        line.strip_prefix("        proxy_pass http://localhost:")?
+        let (host, port) = line
+            .strip_prefix("        proxy_pass http://")?
             .strip_suffix(';')?
-            .parse::<u16>()
-            .ok()
+            .rsplit_once(':')?;
+        let port = port.parse::<u16>().ok()?;
+        (port != 0 && matches!(host, "localhost" | "127.0.0.1" | "[::1]")).then_some((host, port))
     })?;
-    (port >= 80 && upstream != 0 && site == render_site(o, port, upstream, nonce))
-        .then_some((port, upstream))
+    (port >= 80 && site == render_site(o, port, upstream, nonce)).then_some((port, upstream))
 }
 
 impl Plan {
@@ -311,37 +348,39 @@ impl Plan {
                 used_ports(&text, listeners, unresolved_include)?;
             }
         }
-        let managed = if old_cfg.is_some() {
-            managed_site_ports(o, &read_site(&cfg)?)
+        let existing = old_cfg.map(|_| read_site(&cfg)).transpose()?;
+        let managed = existing.as_deref().and_then(|site| managed_site(o, site));
+        let upstream = if o.unattended {
+            let moonraker = o.moonraker.ok_or("missing verified Moonraker endpoint")?;
+            if used
+                .iter()
+                .chain(&retiring)
+                .any(|listener| listener.conflicts(moonraker))
+            {
+                return fail(format!(
+                    "nginx already listens on Moonraker port {}",
+                    moonraker.port
+                ));
+            }
+            (moonraker.proxy_host(), moonraker.port)
         } else {
-            None
+            managed
+                .map(|(_, upstream)| upstream)
+                .unwrap_or(("localhost", 7125))
         };
-        let moonraker_port = o
-            .moonraker_port
-            .or_else(|| managed.map(|(_, upstream)| upstream))
-            .unwrap_or(7125);
-        let upstream_socket = (moonraker_port, Transport::Tcp);
-        if o.unattended && (used.contains(&upstream_socket) || retiring.contains(&upstream_socket))
-        {
-            return fail(format!(
-                "nginx already listens on Moonraker port {moonraker_port}"
-            ));
-        }
         // Keep UI port allocation conservative across both transports.
-        let mut used: BTreeSet<u16> = used.into_iter().map(|(port, _)| port).collect();
-        used.insert(moonraker_port);
-        let managed_port = managed
-            .filter(|(_, upstream)| *upstream == moonraker_port)
-            .map(|(port, _)| port);
+        let mut used: BTreeSet<u16> = used.into_iter().map(|listener| listener.port).collect();
+        used.insert(upstream.1);
+        let managed_port = managed.map(|(port, _)| port);
         let port = managed_port
             .filter(|p| !used.contains(p))
             .or_else(|| (80..=u16::MAX).find(|p| !used.contains(p)))
             .ok_or("no available port")?;
-        let changed_site = old_cfg.is_some() && managed_port != Some(port);
+        let changed_site = old_cfg.is_some() && managed != Some((port, upstream));
         let mut random = [0; 16];
         fs::File::open("/dev/urandom")?.read_exact(&mut random)?;
         let nonce = format!("{:032x}", u128::from_be_bytes(random));
-        let config = render_site(o, port, moonraker_port, Some(&nonce));
+        let config = render_site(o, port, upstream, Some(&nonce));
         let write_link = old_link.is_none() || {
             let target = fs::read_link(&link)?;
             target != cfg && target != Path::new("../sites-available").join(&o.ui)

@@ -172,10 +172,10 @@ fn checkout_aliases_overlap_by_identity_including_missing_descendants() {
         (env.clone(), alias.join("bin")),
         (env.join("missing"), alias.join("missing/child")),
     ] {
-        assert!(checkout_paths_overlap(&a, &b).unwrap());
-        assert!(checkout_paths_overlap(&b, &a).unwrap());
+        assert!(paths_overlap(&a, &b).unwrap());
+        assert!(paths_overlap(&b, &a).unwrap());
     }
-    assert!(!checkout_paths_overlap(&env.join("one"), &alias.join("two")).unwrap());
+    assert!(!paths_overlap(&env.join("one"), &alias.join("two")).unwrap());
 }
 
 #[test]
@@ -204,7 +204,13 @@ fn standard_apply_publishes_all_three_components_under_the_shared_lock() {
             panic!("unexpected package installation")
         }
     }
-    for existing_port in [None, Some(7131)] {
+    for (existing_port, host, proxy) in [
+        (Some(7131), "::1", "[::1]"),
+        (Some(7131), "::", "[::1]"),
+        (Some(7131), "127.0.0.1", "127.0.0.1"),
+        (Some(7131), "localhost", "localhost"),
+        (None, "0.0.0.0", "127.0.0.1"),
+    ] {
         let prefix = Prefix {
             native: Native::default(),
             ui: install_ui::tests::Fixture::new("mainsail"),
@@ -215,7 +221,14 @@ fn standard_apply_publishes_all_three_components_under_the_shared_lock() {
             std::fs::create_dir_all(root.join("data/config")).unwrap();
             std::fs::write(
                 root.join("data/config/moonraker.conf"),
-                format!("[server]\nport = {port} # local\n"),
+                format!("[DEFAULT]\nhost = {host}\n[server]\nport = {port} # local\n"),
+            )
+            .unwrap();
+        }
+        if host == "127.0.0.1" {
+            std::fs::write(
+                root.join("nginx/sites-enabled/lan"),
+                "server { listen 192.0.2.31:7131; }",
             )
             .unwrap();
         }
@@ -258,8 +271,8 @@ fn standard_apply_publishes_all_three_components_under_the_shared_lock() {
             .lines()
             .filter_map(|line| line.trim().strip_prefix("proxy_pass "))
             .collect();
-        let http = format!("http://localhost:{port};");
-        let websocket = format!("http://localhost:{port}/websocket;");
+        let http = format!("http://{proxy}:{port};");
+        let websocket = format!("http://{proxy}:{port}/websocket;");
         assert_eq!(upstreams, [&http, &http, &http, &websocket, &http, &http]);
     }
 }

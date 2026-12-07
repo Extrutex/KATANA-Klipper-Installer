@@ -902,3 +902,41 @@ was skipped. Both interaction sweeps skipped answered PTY cases on macOS.
 With the final release binary selected, all 424 cases in the nine requested
 Python files passed in 194.85 seconds. Independent re-review, hosted CI and
 acceptance with live services on a Raspberry Pi remain pending.
+
+### Step 5 review round 4
+
+| Finding | Correction and regression coverage |
+|---|---|
+| A bind mount could put a core log under the web root | UI and core destinations now use the same device, inode and relative-path comparison as checkout pairs. For missing destinations the comparison starts at the nearest existing ancestor. The release fixture gives the UI pins and core log different names for one inode and checks that preview and apply stop before a service query. |
+| An IPv6-only Moonraker could receive no proxied requests | The headless renderer uses the verified bind family for all five HTTP routes and the WebSocket route. Numeric IPv4 binds, including the default wildcard, produce `127.0.0.1`. Numeric IPv6 binds produce `[::1]`. A configured `localhost` retains that name. The standard-profile install fixture checks the six emitted URLs. Standalone reinstall also recognizes the previous `localhost` template and both literal forms by comparing the complete site. |
+| An nginx listener on a separate address could block Moonraker | Preflight compares TCP addresses at the Moonraker port in active and retiring sites. Wildcards and unresolved addresses still block a same-port TCP bind. Release tests cover disjoint addresses, matching addresses, mapped IPv4 and wildcard conflicts. A recorded install also completes with a LAN listener on the IPv4 loopback backend's port. |
+| Changing the upstream port could move the UI from port 81 to 80 | The existing managed listener is the first allocation candidate. Replacing the upstream still requires overwrite consent. The reinstall fixture frees port 80, checks that refusal preserves the old site, then authorizes the move from backend port 7125 to 7131 and verifies both UI listeners stay on 81. |
+
+#### Local verification of review round 4
+
+Each finding reproduced on `834d0c8`. Both file-alias cases and both
+disjoint-bind cases failed against the original native release. In the
+recorded installs, the old site used `localhost` for the IPv6-only backend
+and the authorized port change moved the UI to 80.
+
+An offline AArch64 Linux guest bind-mounted the web root at a second
+directory and selected a missing `install.log` below that alias. The
+original release accepted the plan and queried both core services. The
+corrected release blocked all three preview steps and stopped apply at UI
+preflight. The service recorder stayed empty and the log stayed absent.
+
+Native formatting, strict Clippy on all targets, all 126 Rust tests and the
+release build passed offline. The nine selected Python files passed all 435
+cases against the absolute release binary. ShellCheck at error severity
+passed for both shell files changed since the step-5 base.
+
+| Shell suite | Release binary selected | Binary unset |
+|---|---:|---:|
+| Web UI | 25 passed | 25 passed |
+| Module integrity | 8 passed | 8 passed |
+| Interaction sweep with closed stdin | 159 passed | 147 passed |
+
+Both module runs passed 173 NEXUS cases in each Bash mode, reported the
+existing guarded `run_can_setup` warning and skipped the optional full
+Python suite. Both interaction sweeps skipped answered PTY cases on macOS.
+Hosted CI and acceptance with live services on a Raspberry Pi remain pending.

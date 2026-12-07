@@ -11,6 +11,7 @@ use sha2::{Digest, Sha256};
 use std::collections::BTreeMap;
 use std::fs::{self, File, OpenOptions};
 use std::io::{ErrorKind, IsTerminal, Read, Write};
+use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
 use std::os::unix::fs::{FileTypeExt, MetadataExt, OpenOptionsExt, PermissionsExt};
 use std::path::{Component as PathPart, Path, PathBuf};
 use std::time::Duration;
@@ -64,6 +65,23 @@ const PRINTER_CFG: &str = include_str!("templates/printer.cfg");
 const MOONRAKER_CONF: &str = include_str!("templates/moonraker.conf");
 const POLKIT_RULES: &str = include_str!("templates/moonraker.rules");
 const POLKIT_PKLA: &str = include_str!("templates/moonraker.pkla");
+
+#[derive(Clone, Copy)]
+pub struct MoonrakerEndpoint {
+    // A configured localhost name has no verified numeric address family.
+    pub bind: Option<IpAddr>,
+    pub port: u16,
+}
+
+impl MoonrakerEndpoint {
+    pub fn proxy_host(self) -> &'static str {
+        match self.bind {
+            Some(IpAddr::V4(_)) => "127.0.0.1",
+            Some(IpAddr::V6(_)) => "[::1]",
+            None => "localhost",
+        }
+    }
+}
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum Component {
@@ -283,9 +301,12 @@ impl Options {
         Ok(std::rc::Rc::new(home))
     }
 
-    pub fn ui_upstream_port(&self, planning: bool) -> Result<u16> {
+    pub fn ui_endpoint(&self, planning: bool) -> Result<MoonrakerEndpoint> {
         let path = self.config_path();
-        let requested = self.port.ok_or("missing Moonraker port")?;
+        let requested = MoonrakerEndpoint {
+            bind: Some(Ipv4Addr::UNSPECIFIED.into()),
+            port: self.port.ok_or("missing Moonraker port")?,
+        };
         if planning && kind(&path)?.is_none() {
             return Ok(requested);
         }
@@ -301,22 +322,16 @@ impl Options {
         }
         match parsed.and_then(|config| Ok((config.server_port()?, config))) {
             Ok((port, config)) => {
-                use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
                 let host = config.option("server", "host").unwrap_or("0.0.0.0");
-                if host.eq_ignore_ascii_case("localhost")
-                    || host.parse::<IpAddr>().is_ok_and(|ip| {
-                        ip.is_unspecified()
-                            || ip == Ipv4Addr::LOCALHOST
-                            || ip == Ipv6Addr::LOCALHOST
-                    })
-                {
-                    Ok(port)
-                } else {
-                    fail(format!(
+                let bind = match host.parse::<IpAddr>() {
+                    Ok(ip) if ip.is_unspecified() || ip == Ipv4Addr::LOCALHOST || ip == Ipv6Addr::LOCALHOST => Some(ip),
+                    _ if host.eq_ignore_ascii_case("localhost") => None,
+                    _ => return fail(format!(
                         "cannot verify the localhost UI upstream: {} sets [server] host to {host:?}",
                         path.display()
-                    ))
-                }
+                    )),
+                };
+                Ok(MoonrakerEndpoint { bind, port })
             }
             // The core plan checks consent before regenerating an invalid config.
             Err(_) if planning => Ok(requested),

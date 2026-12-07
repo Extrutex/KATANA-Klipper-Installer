@@ -22,7 +22,7 @@ fn fail<T>(message: impl Into<String>) -> Result<T> {
 pub struct Options {
     pub unattended: bool,
     pub held_home: Option<std::rc::Rc<File>>,
-    pub moonraker_port: Option<u16>,
+    pub moonraker: Option<crate::install_klipper::MoonrakerEndpoint>,
     ui: String,
     pins: PathBuf,
     home: PathBuf,
@@ -77,7 +77,7 @@ impl Options {
         Ok(Self {
             unattended: false,
             held_home: None,
-            moonraker_port: None,
+            moonraker: None,
             ui: ui.to_owned(),
             pins: path("--versions-file")?,
             home: path("--home")?,

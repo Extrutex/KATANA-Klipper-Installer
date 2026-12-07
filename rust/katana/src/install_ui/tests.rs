@@ -201,7 +201,7 @@ impl Fixture {
         let o = Options {
             unattended: false,
             held_home: None,
-            moonraker_port: None,
+            moonraker: None,
             ui: ui.into(),
             home: base.join("home"),
             pins: base.join("ui_versions.conf"),
@@ -1213,43 +1213,85 @@ fn unchanged_managed_site_keeps_its_port_when_a_lower_port_becomes_free() {
 }
 
 #[test]
-fn standalone_reinstall_recovers_only_a_verified_upstream_port() {
+fn upstream_change_keeps_the_available_ui_listener_with_consent() {
     let mut f = Fixture::new("mainsail");
+    let other = f.o.nginx.join("sites-enabled/other");
+    fs::write(&other, "server { listen 80; }").unwrap();
     f.o.unattended = true;
-    f.o.moonraker_port = Some(7131);
-    f.run(false).unwrap();
-    let cfg = f.o.nginx.join("sites-available/mainsail");
-    let site = fs::read_to_string(&cfg).unwrap();
-    f.o.unattended = false;
-    f.o.moonraker_port = None;
+    f.o.moonraker = Some(crate::install_klipper::MoonrakerEndpoint {
+        bind: Some(std::net::Ipv6Addr::LOCALHOST.into()),
+        port: 7125,
+    });
+    assert!(f.run(false).unwrap().ends_with("port 81"));
+    fs::remove_file(other).unwrap();
+    let site = f.o.nginx.join("sites-enabled/mainsail");
+    let previous = fs::read(&site).unwrap();
+    f.o.moonraker = Some(crate::install_klipper::MoonrakerEndpoint {
+        bind: Some(std::net::Ipv6Addr::LOCALHOST.into()),
+        port: 7131,
+    });
     f.o.keep_installed = true;
-    for overwrite in [false, true] {
-        f.run(overwrite).unwrap();
-        let current = fs::read_to_string(&cfg).unwrap();
+    for dry_run in [true, false] {
+        f.o.dry_run = dry_run;
+        assert!(f.run(false).unwrap_err().to_string().contains("overwrite"));
+        assert_eq!(fs::read(&site).unwrap(), previous);
+    }
+    assert!(f.run(true).unwrap().ends_with("port 81"));
+    let updated = fs::read_to_string(site).unwrap();
+    assert!(updated.contains("listen 81;") && updated.contains("listen [::]:81;"));
+    assert_eq!(updated.matches(":7131").count(), 6);
+}
+
+#[test]
+fn standalone_reinstall_recovers_only_a_verified_upstream_port() {
+    for (bind, proxy) in [
+        (None, "localhost"),
+        (Some(std::net::Ipv4Addr::LOCALHOST.into()), "127.0.0.1"),
+        (Some(std::net::Ipv6Addr::LOCALHOST.into()), "[::1]"),
+    ] {
+        let mut f = Fixture::new("mainsail");
+        f.o.unattended = true;
+        f.o.moonraker = Some(crate::install_klipper::MoonrakerEndpoint { bind, port: 7131 });
+        f.run(false).unwrap();
+        let cfg = f.o.nginx.join("sites-available/mainsail");
+        let site = fs::read_to_string(&cfg).unwrap();
+        f.o.unattended = false;
+        f.o.moonraker = None;
+        f.o.keep_installed = true;
+        for overwrite in [false, true] {
+            f.run(overwrite).unwrap();
+            let current = fs::read_to_string(&cfg).unwrap();
+            assert_eq!(
+                current
+                    .matches(&format!("proxy_pass http://{proxy}:7131"))
+                    .count(),
+                6
+            );
+        }
+
+        let edited = site.replace(":7131/websocket", ":7132/websocket");
+        fs::write(&cfg, &edited).unwrap();
+        assert!(f.run(false).unwrap_err().to_string().contains("overwrite"));
+        assert_eq!(fs::read_to_string(&cfg).unwrap(), edited);
+        f.run(true).unwrap();
         assert_eq!(
-            current.matches("proxy_pass http://localhost:7131").count(),
+            fs::read_to_string(cfg)
+                .unwrap()
+                .matches("proxy_pass http://localhost:7125")
+                .count(),
             6
         );
     }
-
-    let edited = site.replace(":7131/websocket", ":7132/websocket");
-    fs::write(&cfg, &edited).unwrap();
-    assert!(f.run(false).unwrap_err().to_string().contains("overwrite"));
-    assert_eq!(fs::read_to_string(&cfg).unwrap(), edited);
-    f.run(true).unwrap();
-    assert_eq!(
-        fs::read_to_string(cfg)
-            .unwrap()
-            .matches("proxy_pass http://localhost:7125")
-            .count(),
-        6
-    );
 }
 
 #[test]
 fn only_tcp_listeners_conflict_with_moonraker() {
     let mut f = Fixture::new("mainsail");
     f.o.unattended = true;
+    f.o.moonraker = Some(crate::install_klipper::MoonrakerEndpoint {
+        bind: Some(std::net::Ipv4Addr::UNSPECIFIED.into()),
+        port: 7125,
+    });
     f.o.dry_run = true;
     let main = f.o.nginx.join("nginx.conf");
     for config in [

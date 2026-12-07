@@ -173,7 +173,7 @@ struct Native {
     home: std::cell::RefCell<Option<std::rc::Rc<std::fs::File>>>,
 }
 
-fn checkout_paths_overlap(a: &Path, b: &Path) -> std::io::Result<bool> {
+fn paths_overlap(a: &Path, b: &Path) -> std::io::Result<bool> {
     use std::fs;
     use std::io::{ErrorKind, Result};
     use std::os::unix::fs::MetadataExt;
@@ -219,7 +219,7 @@ fn check_layout(o: &Options) -> Result<(), String> {
     for path in o.moonraker.checkout_paths() {
         let moon = resolve(&path)?;
         for path in &klipper {
-            if checkout_paths_overlap(path, &moon).map_err(|e| e.to_string())? {
+            if paths_overlap(path, &moon).map_err(|e| e.to_string())? {
                 return Err("Klipper and Moonraker checkout or virtualenv paths overlap".into());
             }
         }
@@ -241,15 +241,14 @@ fn check_layout(o: &Options) -> Result<(), String> {
             .chain(configs)
         {
             let core = resolve(&path)?;
-            if let Some(ui) = ui_paths
-                .iter()
-                .find(|ui| ui.starts_with(&core) || core.starts_with(ui))
-            {
-                return Err(format!(
-                    "UI destination {} overlaps {}",
-                    ui.display(),
-                    path.display()
-                ));
+            for ui in &ui_paths {
+                if paths_overlap(ui, &core).map_err(|e| e.to_string())? {
+                    return Err(format!(
+                        "UI destination {} overlaps {}",
+                        ui.display(),
+                        path.display()
+                    ));
+                }
             }
         }
     }
@@ -271,11 +270,7 @@ impl Native {
                 let mut options = o.web.clone().ok_or("missing selected UI")?;
                 options.held_home = self.home.borrow().clone();
                 options.dry_run = plan;
-                options.moonraker_port = Some(
-                    o.moonraker
-                        .ui_upstream_port(plan)
-                        .map_err(|e| e.to_string())?,
-                );
+                options.moonraker = Some(o.moonraker.ui_endpoint(plan).map_err(|e| e.to_string())?);
                 ui_install(&options)
             }
             Step::Klipper | Step::Moonraker => {
