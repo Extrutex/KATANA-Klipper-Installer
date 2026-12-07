@@ -1671,3 +1671,69 @@ fn unattended_package_failures_stop_each_component_before_clone() {
         }
     }
 }
+
+#[test]
+fn registration_preserves_extended_config_metadata() {
+    let env = Env::new();
+    let o = env.options(Component::Moonraker, &[]);
+    let path = o.config_path();
+    fs::create_dir_all(path.parent().unwrap()).unwrap();
+    fs::write(&path, "[server]\n").unwrap();
+    let file = File::open(&path).unwrap();
+    let key = "user.katana-test";
+    rustix::fs::fsetxattr(&file, key, b"private", rustix::fs::XattrFlags::empty()).unwrap();
+    let result = o.register_web_ui("mainsail");
+    let live = File::open(&path).unwrap();
+    let mut value = [0; 32];
+    let len = rustix::fs::fgetxattr(&live, key, &mut value[..]).unwrap();
+    assert_eq!(&value[..len], b"private");
+    if let Err(e) = result {
+        assert!(e.to_string().contains("extended"));
+        assert_eq!(
+            file.metadata().unwrap().ino(),
+            live.metadata().unwrap().ino()
+        );
+        assert_eq!(fs::read(&path).unwrap(), b"[server]\n");
+    } else {
+        assert!(fs::read_to_string(path)
+            .unwrap()
+            .contains("[update_manager Mainsail]"));
+    }
+}
+
+#[test]
+#[cfg(target_os = "linux")]
+fn registration_leaves_a_named_posix_acl_on_its_original_inode() {
+    let env = Env::new();
+    let o = env.options(Component::Moonraker, &[]);
+    let path = o.config_path();
+    fs::create_dir_all(path.parent().unwrap()).unwrap();
+    fs::write(&path, "[server]\n").unwrap();
+    let file = File::open(&path).unwrap();
+    // Linux ACL xattr format v2: owner, named user, owning group, mask, other.
+    let mut acl = 2u32.to_le_bytes().to_vec();
+    for (tag, perm, id) in [
+        (1u16, 6u16, u32::MAX),
+        (2, 4, 12345),
+        (4, 0, u32::MAX),
+        (16, 4, u32::MAX),
+        (32, 0, u32::MAX),
+    ] {
+        acl.extend(tag.to_le_bytes());
+        acl.extend(perm.to_le_bytes());
+        acl.extend(id.to_le_bytes());
+    }
+    let key = "system.posix_acl_access";
+    rustix::fs::fsetxattr(&file, key, &acl, rustix::fs::XattrFlags::empty()).unwrap();
+    let error = o.register_web_ui("mainsail").unwrap_err();
+    assert!(error.to_string().contains("ACL"));
+    let live = File::open(&path).unwrap();
+    assert_eq!(
+        file.metadata().unwrap().ino(),
+        live.metadata().unwrap().ino()
+    );
+    let mut bytes = vec![0; acl.len()];
+    let len = rustix::fs::fgetxattr(&live, key, &mut bytes[..]).unwrap();
+    assert_eq!(&bytes[..len], acl);
+    assert_eq!(fs::read(path).unwrap(), b"[server]\n");
+}

@@ -290,9 +290,16 @@ impl Options {
             return Ok(requested);
         }
         let bytes = read_config_snapshot(&path)?;
-        match crate::config_check::parse(&String::from_utf8_lossy(&bytes))
-            .and_then(|config| config.server_port())
-        {
+        let parsed = crate::config_check::parse(&String::from_utf8_lossy(&bytes));
+        if let Ok(config) = &parsed {
+            if let Some(section) = config.include_section() {
+                return fail(format!(
+                    "cannot determine the Moonraker port: {} contains [{section}]",
+                    path.display()
+                ));
+            }
+        }
+        match parsed.and_then(|config| config.server_port()) {
             Ok(port) => Ok(port),
             // The core plan checks consent before regenerating an invalid config.
             Err(_) if planning => Ok(requested),
@@ -361,6 +368,7 @@ impl Options {
             )?;
         }
         staged.set_permissions(meta.permissions())?;
+        preserve_registration_metadata(&file, &staged)?;
         staged.sync_all()?;
         let candidate = fs::read(&backup)?;
         let report = crate::config_check::moonraker_snapshot(&candidate);
@@ -372,11 +380,19 @@ impl Options {
         }
         let matches_original = |p: &Path| -> Result<bool> {
             let actual = p.symlink_metadata()?;
-            Ok((actual.dev(), actual.ino(), actual.mode(), actual.nlink())
-                == (meta.dev(), meta.ino(), meta.mode(), 1)
+            #[cfg(target_os = "linux")]
+            require_plain_metadata(&file)?;
+            Ok((actual.dev(), actual.ino()) == (meta.dev(), meta.ino())
+                && actual.nlink() == 1
+                && actual.mode() == meta.mode()
+                && actual.uid() == meta.uid()
+                && actual.gid() == meta.gid()
                 && config_matches(p, text.as_bytes())?)
         };
-        if !matches_original(&path)? {
+        let current = file.metadata()?;
+        if (current.ctime(), current.ctime_nsec()) != (meta.ctime(), meta.ctime_nsec())
+            || !matches_original(&path)?
+        {
             return fail("Moonraker config changed during registration");
         }
         rename(&backup, &path, RenameFlags::EXCHANGE)?;
@@ -475,6 +491,52 @@ impl Options {
         MOONRAKER_CONF
             .replace("{{PORT}}", &self.port.unwrap_or_default().to_string())
             .replace("{{DATA_DIR}}", path_str(&self.data_dir))
+    }
+}
+
+// Linux exposes named POSIX access ACLs as system.posix_acl_access.
+#[cfg(target_os = "linux")]
+fn require_plain_metadata(file: &File) -> Result<()> {
+    match rustix::fs::flistxattr_query(file) {
+        Ok(0) => Ok(()),
+        Ok(_) => fail("cannot preserve extended ACLs or attributes on the Moonraker config"),
+        Err(e) => fail(format!(
+            "cannot inspect extended Moonraker config metadata: {e}"
+        )),
+    }
+}
+
+fn preserve_registration_metadata(original: &File, staged: &File) -> Result<()> {
+    #[cfg(target_os = "linux")]
+    {
+        require_plain_metadata(original)?;
+        // A default ACL on the staging parent can also change the access policy.
+        require_plain_metadata(staged)
+    }
+    #[cfg(target_os = "macos")]
+    {
+        use std::os::fd::AsRawFd;
+        // SAFETY: both owned descriptors are open. Only metadata is copied.
+        let rc = unsafe {
+            libc::fcopyfile(
+                original.as_raw_fd(),
+                staged.as_raw_fd(),
+                std::ptr::null_mut(),
+                libc::COPYFILE_ACL | libc::COPYFILE_XATTR,
+            )
+        };
+        if rc != 0 {
+            return fail(format!(
+                "cannot preserve extended Moonraker config metadata: {}",
+                std::io::Error::last_os_error()
+            ));
+        }
+        Ok(())
+    }
+    #[cfg(not(any(target_os = "linux", target_os = "macos")))]
+    {
+        let _ = (original, staged);
+        fail("cannot verify extended Moonraker config metadata on this platform")
     }
 }
 

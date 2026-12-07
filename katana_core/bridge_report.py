@@ -177,6 +177,8 @@ def render_headless(report, args):
             if check["fatal"]:
                 print(detail, "KATANA: environment check failed.", sep="\n", file=sys.stderr)
             else:
+                if detail != "ready":
+                    print(f"KATANA: warning: {detail}", file=sys.stderr)
                 print(f"KATANA headless install — profile {args.profile}, ui {args.ui}")
         elif name.startswith("install_"):
             step = name[8:]

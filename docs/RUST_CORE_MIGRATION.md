@@ -829,3 +829,39 @@ used the matching fixture and binary throughout. Python host probes used
 local fixtures with DNS and outbound connections disabled. Independent
 re-review, hosted CI, ARM execution and live service and hardware acceptance
 remain pending for this revision.
+
+### Step 5 review round 2
+
+| Finding | Correction and regression coverage |
+|---|---|
+| A retained Moonraker config could set the UI upstream port in an include | UI planning and apply reject a parsed include section and identify the config and section in the error. A release fixture puts port 7131 in a wildcard include and checks that preview and apply both block the UI. |
+| nginx could already own the Moonraker port | Headless preflight checks the configured listeners before reserving the upstream port. This includes the default site and the UI site scheduled for replacement, since both are still active when Moonraker starts. Release cases put port 8080 in each of those sites and in a third enabled site. Apply stops before the first core query. |
+| Registering the UI could change access to the config | On Linux, extended attributes on the original or staged inode, including a named POSIX ACL, cause the optional registration to return a warning. On macOS, registration copies ACLs and extended attributes between the open descriptors before exchange. Tests check a user attribute and verify the original inode, config bytes and named ACL on Linux. |
+| Repeated cancellation could interrupt nginx rollback | Signal delivery is deferred from the first nginx restore through service restoration. Each command keeps its deadline. A release fixture sends TERM during reload, default-site restoration and service stop. It checks the original default link, removal of the new site and bundle, service disablement and transaction cleanup. |
+| Dependency preflight discarded package diagnostics | Both package commands inherit stderr through the noninteractive privilege wrapper. A failing recording executable distinguishes the diagnostic stream from stdout for update and install. |
+| Successful preflight hid environment warnings | Native text and the Bash bridge print nonfatal environment detail on stderr. A recorded unsynchronized clock is visible in both paths and installation can still complete with exit 0. |
+
+#### Local verification of review round 2
+
+All six regressions failed with the previous behavior. The native format
+check, strict Clippy check on all targets, 121 Rust tests and the release
+build passed offline. The test executables also built for both ARM musl
+targets. In an isolated AArch64 Linux guest, the named ACL and user
+attribute tests both failed against the original registration code and all
+six registration tests passed with the correction.
+
+| Shell suite | Release binary selected | Binary unset |
+|---|---:|---:|
+| Web UI | 25 passed | 25 passed |
+| Module integrity | 8 passed | 8 passed |
+| Interaction sweep with closed stdin | 159 passed | 147 passed |
+
+Both module runs passed 173 NEXUS cases in each Bash mode and reported the
+existing guarded `run_can_setup` warning. The optional full Python suite
+was skipped. Both sweeps skipped answered PTY cases on macOS. ShellCheck at
+error severity passed on the two shell files changed since the step-5 base.
+
+The nine selected Python files passed all 409 cases against the final release
+binary in 201.48 seconds. Tests used temporary install prefixes, recording
+commands and local connectivity fixtures. Independent re-review, hosted CI
+and acceptance with live services on a Raspberry Pi remain pending.

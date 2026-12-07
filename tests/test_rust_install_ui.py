@@ -95,7 +95,7 @@ def test_noninteractive_consent(binary, env, tmp_path):
     assert not (tmp_path / "calls").exists()
 
 
-@pytest.mark.parametrize("failure", ["", "curl", "nginx", "cancel-mkdir", "stale", "redirect", "old-worker", "stale-generation"])
+@pytest.mark.parametrize("failure", ["", "curl", "nginx", "cancel-mkdir", "cancel-rollback", "stale", "redirect", "old-worker", "stale-generation"])
 def test_real_cli_with_recording_commands(binary, env, tmp_path, failure):
     release = tmp_path / "fixture.zip"
     with zipfile.ZipFile(release, "w", zipfile.ZIP_DEFLATED) as archive:
@@ -107,6 +107,11 @@ def test_real_cli_with_recording_commands(binary, env, tmp_path, failure):
         (nginx / d).mkdir(parents=True)
     (nginx / "nginx.conf").write_text("events {} http { include sites-enabled/*; }")
     env.update(FIXTURE=str(release), FAIL=failure)
+    if failure == "cancel-rollback":
+        default = nginx / "sites-available/default"
+        default.write_text("server { listen 80; }")
+        (nginx / "sites-enabled/default").symlink_to(default)
+        env["KATANA_ALLOW_DESTRUCTIVE"] = "overwrite"
     script(tmp_path / "bin/systemctl", """#!/bin/sh
 [ "$1" = show ] || exit 98
 if [ -n "${OLD_NONCE:-}" ]; then
@@ -144,7 +149,7 @@ cat "$FIXTURE" || exit 1
 [ "$FAIL" != curl ]
 ''')
     script(tmp_path / "bin/sudo", f"#!{sys.executable}\n" + '''
-import os, sys
+import os, signal, sys, time
 from pathlib import Path
 a = sys.argv[1:]
 assert a[:5] == ["-n", "--", "timeout", "-k", "10"] and a[5] == "120s"
@@ -154,6 +159,12 @@ assert all(root in Path(p).parents for p in args if p.startswith("/"))
 calls = Path(os.environ["CALLS"])
 with calls.open("a") as out:
     print(cmd, *args, file=out)
+if os.environ["FAIL"] == "cancel-rollback" and (
+    (cmd == "systemctl" and args[0] in ("reload", "stop")) or
+    (cmd == "mv" and Path(args[-1]).name == "default" and Path(args[-2]).parent.name == ".katana-install-ui")
+):
+    os.kill(os.getppid(), signal.SIGTERM)
+    time.sleep(.3)
 if cmd == "mkdir":
     Path(args[-1]).mkdir()
     if os.environ["FAIL"] == "cancel-mkdir" and Path(args[-1]).name == ".katana-install-ui":
@@ -213,6 +224,13 @@ else:
         assert calls.count("curl") == 1 and calls.count("systemctl reload nginx") == 2
         assert (nginx / "sites-enabled/fluidd").read_text() == previous
         assert (tmp_path / "fluidd/index.html").read_bytes() == b"fixture"
+    elif failure == "cancel-rollback":
+        assert "cancelled" in detail and "restored to its previous state" in detail
+        assert (nginx / "sites-enabled/default").readlink() == default
+        assert not (nginx / "sites-enabled/fluidd").is_symlink()
+        assert not (nginx / "sites-available/fluidd").exists()
+        assert calls.index("systemctl stop nginx") < calls.index("systemctl disable nginx")
+        assert not (nginx / ".katana-install-ui").exists() and not (tmp_path / "fluidd").exists()
     else:
         assert not (tmp_path / "fluidd").exists()
         assert list((nginx / "sites-enabled").iterdir()) == []

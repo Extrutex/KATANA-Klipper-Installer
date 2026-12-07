@@ -301,23 +301,32 @@ impl Backend for Native {
 
     fn install_missing(&self, packages: &[&str]) -> Result<(), String> {
         let host = Host::new(true);
-        for (verb, seconds) in [("update", 600), ("install", 1800)] {
-            let mut cmd = Cmd::sudo("apt-get", Duration::from_secs(seconds)).args([
+        for command in dependency_commands(packages) {
+            system::run(&host, command)
+                .map_err(|e| format!("Dependency installation failed: {e}"))?;
+        }
+        Ok(())
+    }
+}
+
+fn dependency_commands(packages: &[&str]) -> [Cmd; 2] {
+    let apt = |verb, seconds| {
+        Cmd::sudo("apt-get", Duration::from_secs(seconds))
+            .inherit_stderr()
+            .args([
                 "-o",
                 "DPkg::Lock::Timeout=60",
                 "-o",
                 "APT::Update::Error-Mode=any",
                 verb,
-            ]);
-            if verb == "install" {
-                cmd = cmd
-                    .args(["-y", "--no-remove"])
-                    .args(packages.iter().copied());
-            }
-            system::run(&host, cmd).map_err(|e| format!("Dependency installation failed: {e}"))?;
-        }
-        Ok(())
-    }
+            ])
+    };
+    [
+        apt("update", 600),
+        apt("install", 1800)
+            .args(["-y", "--no-remove"])
+            .args(packages.iter().copied()),
+    ]
 }
 
 fn preflight(backend: &dyn Backend) -> Result<String, String> {
@@ -497,9 +506,14 @@ fn execute(o: &Options, backend: &dyn Backend) -> Outcome {
         return out;
     }
     let result = preflight(backend);
-    if let Err(e) = &result {
-        out.stderr
-            .extend([e.clone(), "KATANA: environment check failed.".into()]);
+    match &result {
+        Ok(detail) if detail != "ready" => out
+            .stderr
+            .push(format!("KATANA: warning: {}", detail.escape_debug())),
+        Err(e) => out
+            .stderr
+            .extend([e.clone(), "KATANA: environment check failed.".into()]),
+        _ => (),
     }
     if !out.record("environment", result) {
         return out;

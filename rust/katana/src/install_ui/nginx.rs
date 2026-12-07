@@ -217,7 +217,9 @@ impl Plan {
                     read_site(&default)
                         .is_ok_and(|bytes| format!("{:x}", Md5::digest(bytes.as_bytes())) == want)
                 }));
-        let mut used = BTreeSet::from([o.moonraker_port]);
+        let mut used = BTreeSet::new();
+        // These listeners go away during UI activation, after Moonraker starts.
+        let mut retiring = BTreeSet::new();
         let pending_package = provisioning && o.nginx == admin.nginx_package_dir();
         let package_config = |name| -> Result<String> {
             let path = o.nginx.join(name);
@@ -272,10 +274,11 @@ impl Plan {
                 let item = item?;
                 let name = item.file_name();
                 let name = name.to_string_lossy();
-                if name.starts_with('.')
-                    || (sites && (name == o.ui || (disable_default && name == "default")))
-                    || (!sites && !name.ends_with(".conf"))
-                {
+                if name.starts_with('.') || (!sites && !name.ends_with(".conf")) {
+                    continue;
+                }
+                let replaced = sites && (name == o.ui || (disable_default && name == "default"));
+                if replaced && !o.unattended {
                     continue;
                 }
                 let path = item.path();
@@ -285,9 +288,19 @@ impl Plan {
                         path.display()
                     )
                 })?;
-                used_ports(&text, &mut used, unresolved_include)?;
+                let listeners = if replaced { &mut retiring } else { &mut used };
+                used_ports(&text, listeners, unresolved_include)?;
             }
         }
+        if o.unattended
+            && (used.contains(&o.moonraker_port) || retiring.contains(&o.moonraker_port))
+        {
+            return fail(format!(
+                "nginx already listens on Moonraker port {}",
+                o.moonraker_port
+            ));
+        }
+        used.insert(o.moonraker_port);
         let managed_port = if old_cfg.is_some() {
             managed_site_port(o, &fs::read(&cfg)?)
         } else {
@@ -396,59 +409,61 @@ impl Plan {
             admin.verify_site(self.port, index, &self.nonce)
         })();
         if let Err(cause) = apply {
-            let mut errors = Vec::new();
-            let mut restore = |res: Result<()>| {
-                if let Err(e) = res {
-                    errors.push(e.to_string());
+            return crate::system::defer_cancellation(|| {
+                let mut errors = Vec::new();
+                let mut restore = |res: Result<()>| {
+                    if let Err(e) = res {
+                        errors.push(e.to_string());
+                    }
+                };
+                if disabled {
+                    restore(move_to(&tx.join("default"), &self.default));
                 }
-            };
-            if disabled {
-                restore(move_to(&tx.join("default"), &self.default));
-            }
-            if link_changed {
-                restore(if self.old_link {
-                    move_to(&tx.join("old-link"), &self.link)
-                } else {
-                    remove(&self.link)
-                });
-            }
-            if cfg_changed {
-                restore(if self.old_cfg {
-                    move_to(&tx.join("old-site"), &self.cfg)
-                } else {
-                    remove(&self.cfg)
-                });
-            }
-            for dir in created_dirs.iter().rev() {
-                restore(cmd("rmdir", &["--".as_ref(), dir]));
-            }
-            let valid = validate();
-            if state.active && reloading && valid.is_ok() {
-                restore(service("reload"));
-            }
-            restore(valid);
-            if starting {
-                restore(service("stop"));
-            }
-            if enabling {
-                restore(service("disable"));
-                if state.enablement == Enablement::Runtime {
-                    restore(cmd(
-                        "systemctl",
-                        &["--runtime".as_ref(), "enable".as_ref(), "nginx".as_ref()],
-                    ));
+                if link_changed {
+                    restore(if self.old_link {
+                        move_to(&tx.join("old-link"), &self.link)
+                    } else {
+                        remove(&self.link)
+                    });
                 }
-            }
-            if !errors.is_empty() {
-                return Err(Box::new(RollbackFailure(format!(
-                    "{cause}; rollback failed: {}; backups at {}",
-                    errors.join(", "),
-                    tx.display()
-                ))));
-            }
-            return fail(format!(
-                "{cause}; nginx configuration restored to its previous state"
-            ));
+                if cfg_changed {
+                    restore(if self.old_cfg {
+                        move_to(&tx.join("old-site"), &self.cfg)
+                    } else {
+                        remove(&self.cfg)
+                    });
+                }
+                for dir in created_dirs.iter().rev() {
+                    restore(cmd("rmdir", &["--".as_ref(), dir]));
+                }
+                let valid = validate();
+                if state.active && reloading && valid.is_ok() {
+                    restore(service("reload"));
+                }
+                restore(valid);
+                if starting {
+                    restore(service("stop"));
+                }
+                if enabling {
+                    restore(service("disable"));
+                    if state.enablement == Enablement::Runtime {
+                        restore(cmd(
+                            "systemctl",
+                            &["--runtime".as_ref(), "enable".as_ref(), "nginx".as_ref()],
+                        ));
+                    }
+                }
+                if !errors.is_empty() {
+                    return Err(Box::new(RollbackFailure(format!(
+                        "{cause}; rollback failed: {}; backups at {}",
+                        errors.join(", "),
+                        tx.display()
+                    ))));
+                }
+                fail(format!(
+                    "{cause}; nginx configuration restored to its previous state"
+                ))
+            });
         }
         Ok(())
     }

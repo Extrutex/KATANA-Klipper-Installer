@@ -6,6 +6,7 @@ struct Recorder {
     calls: RefCell<Vec<String>>,
     failure: Option<&'static str>,
     missing: bool,
+    unsynchronized: bool,
     malformed: bool,
 }
 
@@ -35,13 +36,14 @@ impl Backend for Recorder {
         } else {
             vec![]
         });
-        let mut checks: Vec<_> = ["not_root", "os", "disk_space", "time_sync"]
+        let mut checks: Vec<_> = ["not_root", "os", "disk_space"]
             .into_iter()
             .map(|name| Check::new(name, true, false, "fixture".into()))
             .collect();
         let mut packages = Check::new("apt_packages", true, false, "fixture".into());
         packages.missing = Some(Vec::new());
         checks.extend([
+            env_check::check_time_sync(Ok(if self.unsynchronized { "no" } else { "yes" }.into())),
             Check::new("connectivity", ok, !ok, "fixture".into()),
             deps,
             packages,
@@ -239,4 +241,59 @@ fn standard_apply_publishes_all_three_components_under_the_shared_lock() {
         let websocket = format!("http://localhost:{port}/websocket;");
         assert_eq!(upstreams, [&http, &http, &http, &websocket, &http, &http]);
     }
+}
+
+#[test]
+fn successful_preflight_renders_nonfatal_findings() {
+    let backend = Recorder {
+        unsynchronized: true,
+        ..Default::default()
+    };
+    let out = execute(&options(), &backend);
+    assert_eq!(out.code, 0);
+    assert!(out
+        .stderr
+        .iter()
+        .any(|line| line.contains("time_sync: clock NOT synchronized")));
+    let clean = execute(&options(), &Recorder::default());
+    assert!(clean.stderr.is_empty());
+}
+
+#[test]
+fn dependency_preflight_inherits_diagnostics_from_both_commands() {
+    use std::os::unix::fs::PermissionsExt;
+    use system::System;
+
+    // The host log makes the default destination observable. A failed
+    // command sends its diagnostic to the operator and its stdout to the log.
+    let dir = tempfile::tempdir().unwrap();
+    let stub = dir.path().join("package-stub");
+    std::fs::write(
+        &stub,
+        r#"#!/bin/sh
+echo "$@"
+echo "package fixture: access refused" >&2
+exit 1
+"#,
+    )
+    .unwrap();
+    std::fs::set_permissions(&stub, std::fs::Permissions::from_mode(0o755)).unwrap();
+    let log = dir.path().join("commands");
+    let host = Host::new(true);
+    host.open_log(&log).unwrap();
+    for mut cmd in dependency_commands(&["git"]) {
+        assert!(cmd.privileged);
+        assert_eq!(cmd.program, "apt-get");
+        cmd.program = stub.as_os_str().into();
+        cmd.privileged = false;
+        assert!(system::run(&host, cmd).is_err());
+    }
+    let recorded = std::fs::read_to_string(log).unwrap();
+    assert!(!recorded.contains("access refused"));
+    assert!(recorded.lines().next().unwrap().ends_with("update"));
+    assert!(recorded
+        .lines()
+        .nth(1)
+        .unwrap()
+        .ends_with("install -y --no-remove git"));
 }

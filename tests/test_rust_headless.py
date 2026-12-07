@@ -108,6 +108,39 @@ def test_known_blockers_precede_packages_and_services(binary, host, fault):
         os.close(lock)
 
 
+@pytest.mark.parametrize("plan", [True, False])
+@pytest.mark.parametrize("source", ["include", "other", "default", "mainsail"])
+def test_uncertain_or_occupied_upstream_blocks_before_core(binary, host, plan, source):
+    root, env = plan_host(host)
+    args = argv(root, "standard", "mainsail")
+    args[args.index("--port") + 1] = "8080"
+    if source == "include":
+        config = root / "data/config"
+        config.mkdir(parents=True)
+        (config / "moonraker.conf").write_text("[server]\n[include ports/*.conf] # local\n")
+        (config / "ports").mkdir()
+        (config / "ports/instance.conf").write_text("[server]\nport: 7131\n")
+        reason = "include"
+    else:
+        enabled = root / "nginx/sites-enabled"
+        enabled.mkdir()
+        site = root / "nginx/site"
+        site.write_text("server { listen 0.0.0.0:8080; }\n")
+        (enabled / source).symlink_to(site)
+        env["KATANA_ALLOW_DESTRUCTIVE"] = "overwrite"
+        reason = "8080"
+    # Stop an incorrect apply at the first core query, before environment probes.
+    script(root / "bin/systemctl", 'echo queried >> "$CALLS"; exit 91\n')
+    proc = run(binary, env, *args, "--dry-run" if plan else "--yes", "--json")
+    assert proc.returncode == 1
+    checks = json.loads(proc.stdout)["checks"]
+    ui, = (c for c in checks if c["name"] == "plan_mainsail")
+    assert ui["fatal"] and reason in ui["detail"] and "port" in ui["detail"]
+    if not plan:
+        assert checks == [ui] and not (root / "calls").exists()
+    assert not (root / "home/mutation").exists()
+
+
 def test_managed_horizon_can_be_reused_without_a_release(binary, host):
     root, env = plan_host(host)
     web = root / "home/horizon"
@@ -215,6 +248,8 @@ def test_bridge_renders_only_confirmed_apply_results(host, failed, interrupted):
         names.append("install_moonraker")
     checks = [dict(name=name, ok=not (failed and name == names[-1]),
                    fatal=failed and name == names[-1], detail="recorded") for name in names]
+    warning = "time_sync: clock NOT synchronized"
+    checks[2]["detail"] = warning
     if failed:
         checks[-1]["detail"] = "rollback failed; inspect " + str(root / "recovery")
     report = dict(ready=not failed, fatal_checks=[names[-1]] if failed else [], checks=checks,
@@ -233,6 +268,8 @@ run_headless_install minimal none 1 0
     assert ("install complete." in shell.stdout) is (not failed and not interrupted)
     args = (root / "home/args").read_text().splitlines()
     assert args[0] == "install" and "--yes" in args and "--json" in args
+    if not interrupted:
+        assert warning in shell.stderr
     if interrupted:
         assert "installation cancelled" in shell.stderr
     if failed:

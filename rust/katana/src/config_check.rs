@@ -62,6 +62,17 @@ impl Config {
         self.section(name).is_some()
     }
 
+    pub(crate) fn include_section(&self) -> Option<&str> {
+        self.sections
+            .iter()
+            .map(|section| section.name.as_str())
+            .find(|name| {
+                name.split_whitespace()
+                    .next()
+                    .is_some_and(|word| word.eq_ignore_ascii_case("include"))
+            })
+    }
+
     pub(crate) fn server_port(&self) -> Result<u16, String> {
         let server = self.section("server").ok_or("[server] section missing")?;
         // An explicitly empty port is invalid. Only an absent port has a default.
