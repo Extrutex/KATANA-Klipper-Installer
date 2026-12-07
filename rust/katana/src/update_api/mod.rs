@@ -21,9 +21,9 @@ pub(super) fn strings(list: Vec<String>) -> Json {
     Json::Arr(list.into_iter().map(Json::str).collect())
 }
 fn old_bundle(p: &Path) -> PathBuf {
-    let mut name = p.as_os_str().to_owned();
+    let mut name = p.file_name().unwrap_or_default().to_owned();
     name.push(".old");
-    PathBuf::from(name)
+    p.with_file_name(name)
 }
 fn valid_name(s: &str) -> bool {
     s.len() <= 64
@@ -322,7 +322,7 @@ fn execute(system: &dyn System, paths: Paths, sub: &str, name: Option<&str>) -> 
             ("refresh", _) => Ok(false),
             ("rollback", "git_repo") => git::rollback(&api, c),
             ("rollback", "web") => web::rollback(&api, c),
-            ("upgrade", kind) => {
+            ("upgrade", kind) => (|| {
                 let reason = match kind {
                     "git_repo" => git::Probe::read(&api, c)?.reason,
                     "web" => web::upgrade_reason(&api, c)?,
@@ -330,7 +330,7 @@ fn execute(system: &dyn System, paths: Paths, sub: &str, name: Option<&str>) -> 
                 };
                 if !reason.is_empty() && name.is_none() {
                     println!("{}: skipped ({reason})", c.name);
-                    continue;
+                    return Ok(false);
                 }
                 attempted = true;
                 match kind {
@@ -339,7 +339,7 @@ fn execute(system: &dyn System, paths: Paths, sub: &str, name: Option<&str>) -> 
                     "web" => web::upgrade(&api, c),
                     _ => unreachable!(),
                 }
-            }
+            })(),
             _ => fail(format!("{}: unknown type", c.name)),
         };
         if system::interrupted() {

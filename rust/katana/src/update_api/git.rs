@@ -11,7 +11,7 @@ struct Repo<'a> {
     dir: PathBuf,
 }
 impl Repo<'_> {
-    fn exec(&self, args: &[&str], limit: u64) -> Result<Output> {
+    fn command(&self, args: &[&str]) -> Cmd {
         let cmd = Cmd::new(
             "git",
             Duration::from_secs(if args.first() == Some(&"fetch") {
@@ -32,8 +32,7 @@ impl Repo<'_> {
         .args(args.iter().copied())
         .env("GIT_TERMINAL_PROMPT", "0")
         .env("GIT_NO_LAZY_FETCH", "1")
-        .env("GIT_PAGER", "cat")
-        .strict_output(limit);
+        .env("GIT_PAGER", "cat");
         let cmd = if std::env::var_os("GIT_SSH_COMMAND").is_none_or(|s| s.is_empty()) {
             cmd.env(
                 "GIT_SSH_COMMAND",
@@ -42,12 +41,16 @@ impl Repo<'_> {
         } else {
             cmd
         };
-        let cmd = if args.first() == Some(&"fetch") {
+        if args.first() == Some(&"fetch") {
             cmd.diagnostic()
         } else {
             cmd.env("GIT_ALLOW_PROTOCOL", "")
-        };
-        self.api.system.exec(&cmd, true)
+        }
+    }
+    fn exec(&self, args: &[&str], limit: u64) -> Result<Output> {
+        self.api
+            .system
+            .exec(&self.command(args).strict_output(limit), true)
     }
     fn output(&self, args: &[&str]) -> Result<String> {
         let out = self.exec(args, 1 << 20)?;
@@ -240,15 +243,21 @@ impl Probe {
         };
         let mut commits = Vec::new();
         if with_commits && self.behind > 0 {
-            let lines = r.output(&[
-                "log",
-                "-n",
-                "30",
-                "--format=%H%x1f%an%x1f%ct%x1f%s",
-                &format!("HEAD..{}", self.upstream),
-            ])?;
-            for line in lines.lines() {
-                let mut cols = line.splitn(4, '\x1f');
+            let cmd = r
+                .command(&[
+                    "log",
+                    "-n",
+                    "30",
+                    "--format=%H%x00%an%x00%ct%x00%s",
+                    &format!("HEAD..{}", self.upstream),
+                ])
+                .optional_display_output(1 << 20);
+            let log = api.system.exec(&cmd, true)?;
+            if !log.status.success() {
+                return fail(format!("git log failed ({})", log.status));
+            }
+            for line in log.stdout.lines() {
+                let mut cols = line.splitn(4, '\0');
                 let sha = cols.next().unwrap_or("");
                 let author = cols.next().ok_or("invalid git log")?;
                 let date = cols.next().ok_or("invalid git log")?;
@@ -526,6 +535,15 @@ pub(super) fn upgrade(api: &Api, c: &Component) -> Result<bool> {
             "{name}: local commits that do not exist upstream – no fast-forward, upgrade refused"
         ));
     }
+    // Ask Git's two-tree checkout about obstructions before replacing a
+    // prior rollback point. Repeat the same check after a refused merge:
+    // a partially written new path may still be untracked in the old index.
+    let checkout_check = ["read-tree", "--dry-run", "-u", "-m", old, new];
+    if !r.exec(&checkout_check, 65536)?.status.success() {
+        return fail(format!(
+            "{name}: git merge --ff-only refused by checkout preflight"
+        ));
+    }
     let mut point = Point {
         commit: old.clone(),
         to: new.clone(),
@@ -548,14 +566,33 @@ pub(super) fn upgrade(api: &Api, c: &Component) -> Result<bool> {
         r.desc(new)?,
         next.behind
     );
-    r.output(&[
-        "merge",
-        "--ff-only",
-        "--no-overwrite-ignore",
-        "--quiet",
-        new,
-    ])
-    .map_err(|_| format!("{name}: git merge --ff-only failed"))?;
+    let merge = r.exec(
+        &[
+            "merge",
+            "--ff-only",
+            "--no-overwrite-ignore",
+            "--quiet",
+            new,
+        ],
+        1 << 20,
+    )?;
+    if !merge.status.success() {
+        // Only a normal refusal with the original clean checkout can close
+        // the point. Failed probes and partial merges leave recovery pending.
+        if !system::interrupted()
+            && matches!(merge.status.code(), Some(1 | 128))
+            && r.output(&["rev-parse", "HEAD"])? == *old
+            && r.output(&["symbolic-ref", "--short", "HEAD"])? == point.branch
+            && api.fs.kind(&p.git_dir.join("index.lock"))?.is_none()
+            && api.fs.kind(&p.git_dir.join("MERGE_HEAD"))?.is_none()
+            && r.output(&["status", "--porcelain", "--untracked-files=no"])?
+                .is_empty()
+            && r.exec(&checkout_check, 65536)?.status.success()
+        {
+            point.save(api, c, "restored")?;
+        }
+        return fail(format!("{name}: git merge --ff-only failed"));
+    }
     if let Err(e) = post(&r, c, old, new) {
         if system::interrupted() {
             return Err(e);

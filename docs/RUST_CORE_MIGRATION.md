@@ -1064,3 +1064,41 @@ contract tests to the native job and both ARM QEMU jobs. Hosted results for
 these changes, real remote downloads, real systemd/polkit/sudo authorization
 and a Raspberry Pi run are pending. The local permission-mask run took place
 on macOS. Debian user-private group handling still needs host acceptance.
+
+### Step 6a review round 1 on `feadaab`
+
+| Finding | Change and regression coverage |
+|---|---|
+| Default HORIZON disappeared during rotation | Both backends discover HORIZON from its pending journal and attempt recovery during bulk upgrade. Tests omit the HORIZON config section and cover the interval when neither bundle is at its usual path. |
+| A trailing slash put the rollback copy inside the web root | The last directory name determines the sibling `.old` path. The release fixture upgrades and rolls back a path with trailing slashes. |
+| A later probe error bypassed queued restarts | Bulk upgrade reports the component error, continues with the remaining components and submits accumulated restarts. The fixtures break a checkout symlink or Git index between two successful upgrades and check the recorded restart arguments. |
+| Rollback recovery accepted a substituted bundle | New Bash and Rust journals record both device/inode pairs before the first rename. Recovery checks live, old and held bundles against the recorded layout before moving a bundle or clearing the journal. Tests substitute managed-looking copies and compare all remaining identities. |
+| Bash repeated a completed native rollback | Both readers recognize the final layout, including an older native journal that records only the target identity. The fixtures cover all three renames and interrupted journal cleanup. With a legacy path-only journal and no held bundle, both readers preserve the indistinguishable initial/final layout for inspection. |
+| A refused fast-forward left an unfinished upgrade | A Git checkout dry run catches obstructions before replacing a prior rollback point. After a merge refusal, both backends check HEAD, branch, tracked files, Git locks and the checkout dry run before marking the point restored. Tests retry with the other backend and cover partially written tracked and newly created files. |
+| Commit display text could prevent status output | Both backends replace invalid UTF-8 in display fields and omit the list when the raw log exceeds 1 MiB. Status and post-fetch refresh tests check the count, replacement characters and truncation after decoding. |
+| The unit could select an executable hidden by `PrivateTmp` | Installation rejects selectors below `/tmp` and `/var/tmp` before writing the unit or polkit rule. Tests check the diagnostic and both destinations. |
+
+The baseline checks used the release binary and Bash module from `feadaab`.
+Of 57 focused Python cases, 38 failed on that revision. The other cases
+cover interruption states it already recovered correctly. The shell fixtures
+also reproduced the nested rollback directory and the missing `PrivateTmp`
+diagnostic. These checks use local repositories, bundle directories and
+recording service commands.
+
+The native Rust suite passed all 138 tests with the normal mask and with
+`umask 0002`. Formatting, offline native and aarch64-musl Clippy, the offline
+release build and ShellCheck at error severity passed. Locked ARM release
+builds also passed ELF verification for static AArch64 and ARMv7 linkage.
+The headless shell suite passed 52 checks. Local interaction coverage on
+macOS excludes answered Linux PTY cases. Hosted CI, QEMU execution and
+Raspberry Pi acceptance are pending for this revision.
+
+The requested Python selection passed all 533 cases, including all 85 update
+API cases. With Bash / Rust selected, the shell suites passed 143 / 144
+update API checks, 120 / 121 update service checks, 25 / 25 web UI checks,
+8 / 8 module checks and 147 / 159 interaction checks.
+
+One concurrent service-suite run missed the cancellation flag and log line.
+The runner publishes its running status before installing its signal trap.
+Both isolated service-suite reruns passed. Cancellation during that startup
+interval remains a service-runner risk for step 6b.

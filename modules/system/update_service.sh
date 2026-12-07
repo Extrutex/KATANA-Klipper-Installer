@@ -422,6 +422,11 @@ us_check_values() {
         us_err "KATANA path '$US_KATANA_ROOT' contains characters that are not safe in a unit"
         return 1
     fi
+    # PrivateTmp mounts hide these host paths from the installed unit.
+    if [[ "${KATANA_RUST_BIN:-}" =~ ^/+(\./+)*(var/+(\./+)*)?tmp/ ]]; then
+        us_err "PrivateTmp hides $KATANA_RUST_BIN – install the binary at a stable path visible inside the unit"
+        return 1
+    fi
     us_check_code_paths "$(id -u "$US_USER")" || return 1
 }
 

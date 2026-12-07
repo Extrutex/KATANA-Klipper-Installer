@@ -16,6 +16,13 @@ pub(super) struct Probe {
     pub reason: String,
     interrupted: bool,
 }
+fn valid_id(id: &str) -> bool {
+    id.split_once('-').is_some_and(|(dev, ino)| {
+        [dev, ino]
+            .iter()
+            .all(|n| !n.is_empty() && n.bytes().all(|b| b.is_ascii_digit()))
+    })
+}
 fn version(api: &Api, path: &Path) -> Result<String> {
     let s = api.text(&path.join(".version"), 4096)?.unwrap_or_default();
     let v = s.lines().next().unwrap_or("");
@@ -256,11 +263,11 @@ impl Probe {
         let mut old = fs.identity(&self.old)?;
         let held = fs.identity(&bundle)?;
         let saved = fs.identity(&retained)?;
-        let id = |s: &str| {
-            s.split_once('-')
-                .is_some_and(|(dev, ino)| dev.parse::<u64>().is_ok() && ino.parse::<u64>().is_ok())
-        };
-        if !id(before) || !id(after) || before == after || (!previous.is_empty() && !id(previous)) {
+        if !valid_id(before)
+            || !valid_id(after)
+            || before == after
+            || (!previous.is_empty() && !valid_id(previous))
+        {
             return fail("invalid web upgrade journal");
         }
         let published = live.as_deref() == Some(after);
@@ -331,24 +338,51 @@ impl Probe {
             return self.recover_upgrade(api, c, swap, &record);
         }
         let bundle = swap.join("bundle");
-        let mut finished = false;
-        if api.fs.kind(&bundle)?.is_some() {
-            if !managed(api, &bundle)? {
+        let before = record.lines().find_map(|s| s.strip_prefix("before="));
+        let after = record.lines().find_map(|s| s.strip_prefix("after="));
+        if before.is_some_and(|id| !valid_id(id) || after.is_none() || Some(id) == after)
+            || after.is_some_and(|id| !valid_id(id))
+        {
+            return fail("invalid web rollback journal");
+        }
+        let fs = api.fs;
+        let bundle_id = |p: &Path| -> Result<Option<String>> {
+            let id = fs.identity(p)?;
+            if id.is_some() && !managed(api, p)? {
                 return fail("journal contains an unmanaged bundle – check by hand");
             }
-            if api.fs.kind(&self.path)?.is_none() {
-                api.fs.move_new(&bundle, &self.path)?;
-                println!("{}: undid interrupted rollback", c.name)
-            } else if managed(api, &self.path)? && api.fs.kind(&self.old)?.is_none() {
-                api.fs.move_new(&bundle, &self.old)?;
-                finished = true;
-                println!("{}: completed interrupted rollback", c.name)
-            } else {
-                return fail(format!("{}: ambiguous state, check by hand", c.name));
-            }
-        } else if let Some(after) = record.lines().find_map(|s| s.strip_prefix("after=")) {
-            finished = api.fs.identity(&self.path)?.as_deref() == Some(after);
+            Ok(id)
+        };
+        let live = bundle_id(&self.path)?;
+        let old = bundle_id(&self.old)?;
+        let held = bundle_id(&bundle)?;
+        // A path-only journal with no held bundle looks identical before the
+        // first rename and after the last. Leave that layout for inspection.
+        if after.is_none() && held.is_none() {
+            return fail("ambiguous path-only rollback journal – check by hand");
         }
+        let original = |id: &str| before.is_none_or(|b| b == id) && after != Some(id);
+        let target = |id: &str| after.is_none_or(|a| a == id);
+        let finished = match (live.as_deref(), old.as_deref(), held.as_deref()) {
+            (Some(l), Some(o), None) if original(l) && target(o) => false,
+            (None, Some(o), Some(h)) if original(h) && target(o) => {
+                fs.move_new(&bundle, &self.path)?;
+                println!("{}: undid interrupted rollback", c.name);
+                false
+            }
+            (Some(l), None, Some(h)) if target(l) && original(h) => {
+                fs.move_new(&bundle, &self.old)?;
+                println!("{}: completed interrupted rollback", c.name);
+                true
+            }
+            (Some(l), Some(o), None) if target(l) && original(o) => true,
+            _ => {
+                return fail(format!(
+                    "{}: ambiguous rollback layout – check by hand",
+                    c.name
+                ))
+            }
+        };
         // Keep a foreign/nonempty directory intact if recovery cannot finish.
         if api.fs.kind(swap)?.is_some() {
             api.fs.remove(swap, true)?
@@ -415,7 +449,7 @@ fn activate(
 }
 pub(super) fn upgrade(api: &Api, c: &Component) -> Result<bool> {
     let mut p = Probe::read(api, c)?;
-    if p.interrupted {
+    if p.interrupted && p.safe_path(api)? {
         p.recover(api, c)?;
         p = Probe::read(api, c)?
     }
@@ -502,6 +536,7 @@ pub(super) fn rollback(api: &Api, c: &Component) -> Result<bool> {
             p.path.display()
         ));
     }
+    let before = api.fs.identity(&p.path)?.ok_or("live bundle disappeared")?;
     let after = api
         .fs
         .identity(&p.old)?
@@ -510,7 +545,7 @@ pub(super) fn rollback(api: &Api, c: &Component) -> Result<bool> {
     api.save(
         c,
         "webswap",
-        &format!("swap={}\nafter={after}\n", swap.display()),
+        &format!("swap={}\nbefore={before}\nafter={after}\n", swap.display()),
     )?;
     println!("{name}: {} → {} (rollback)", p.version, p.rollback);
     api.fs.move_new(&p.path, &swap.join("bundle"))?;

@@ -127,6 +127,7 @@ write_conf() {
     cat >"$H/.config/katana/update.conf" <<EOF
 # test configuration
 [horizon]
+path = ~/horizon//
 releases = file://$REL
 
 $1

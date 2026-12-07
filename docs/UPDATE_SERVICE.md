@@ -84,7 +84,8 @@ With an absolute executable `KATANA_RUST_BIN` selected during unit installation,
 the service records that path in its environment and checks the executable and
 its ancestors before use. The binary must be owned by root or the unit user.
 Symlinks and group- or world-writable locations are refused, except for
-root-owned sticky directories in the path. Reinstall the unit to change the
+root-owned sticky directories in the path. Install the binary outside `/tmp`
+and `/var/tmp`, which the unit hides with `PrivateTmp=yes`. Reinstall the unit to change the
 selection. An unset selector uses the Bash update API.
 
 - `Type=exec`, fixed `User=`/`Group=`, `UMask=0077`, `StandardInput=null`,

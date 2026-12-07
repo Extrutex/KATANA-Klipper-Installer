@@ -284,6 +284,15 @@ svc install --dry-run
 expect_rc 0 "install --dry-run"
 expect_grep "User=$ME" "$OUT" "dry-run shows the unit"
 if [[ ! -e "$UNIT" && ! -e "$RULES" ]]; then pass "dry-run writes nothing"; else fail "dry-run wrote files"; fi
+tmp_selector="$(mktemp /tmp/katana-private-tmp.XXXXXX)" || exit 1
+chmod 0700 "$tmp_selector"
+for selected in "$tmp_selector" /var/tmp/katana /./var//tmp/katana; do
+    KATANA_RUST_BIN="$selected" svc install --yes
+    expect_rc 1 "install refuses selector $selected"
+    expect_grep "PrivateTmp" "$ERR" "refusal explains the unit's private temporary directories"
+done
+rm -f "$tmp_selector"
+if [[ ! -e "$UNIT" && ! -e "$RULES" ]]; then pass "hidden selector writes nothing"; else fail "hidden selector installed"; fi
 svc install --user root --yes
 expect_rc 2 "install --user root: refused"
 svc install --user 'a b' --yes

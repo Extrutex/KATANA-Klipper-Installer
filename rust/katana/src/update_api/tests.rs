@@ -329,3 +329,21 @@ fn git_queries_fail_closed_and_retry_preserves_unfinished_point() {
         .iter()
         .any(|s| matches!(s.as_str(), "fetch" | "reset" | "merge"))));
 }
+
+#[test]
+fn rollback_records_both_identities_before_the_first_rename() {
+    let f = Fixture::new();
+    let r = Recorder::default();
+    let live = f.home.join("horizon");
+    let old = f.home.join("horizon.old");
+    let before = Local.identity(&live).unwrap().unwrap();
+    let after = Local.identity(&old).unwrap().unwrap();
+    r.fail_move.set(1);
+    assert_eq!(f.run(&r, "rollback").unwrap(), 1);
+    let journal = fs::read_to_string(f.paths().state.join("horizon.webswap")).unwrap();
+    assert_eq!(field(&journal, "before"), before);
+    assert_eq!(field(&journal, "after"), after);
+    assert_eq!(f.run(&r, "rollback").unwrap(), 0);
+    assert_eq!(Local.identity(&live).unwrap().unwrap(), after);
+    assert_eq!(Local.identity(&old).unwrap().unwrap(), before);
+}

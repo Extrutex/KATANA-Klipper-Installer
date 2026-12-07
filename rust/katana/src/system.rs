@@ -76,6 +76,13 @@ pub fn check_cancelled() -> Result<()> {
     Ok(())
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum CaptureMode {
+    Truncate,
+    Strict,
+    OmitOnOverflow,
+}
+
 pub struct Cmd {
     pub program: OsString,
     pub args: Vec<OsString>,
@@ -88,7 +95,7 @@ pub struct Cmd {
     inherit_stderr: bool,
     inherit_stdout: bool,
     pub cwd: Option<std::path::PathBuf>,
-    strict_output: bool,
+    capture_mode: CaptureMode,
     capture_diagnostic: bool,
     pub input: Option<Vec<u8>>,
     pub env: Vec<(&'static str, &'static str)>,
@@ -107,7 +114,7 @@ impl Cmd {
             inherit_stderr: false,
             inherit_stdout: false,
             cwd: None,
-            strict_output: false,
+            capture_mode: CaptureMode::Truncate,
             capture_diagnostic: false,
             input: None,
             env: Vec::new(),
@@ -157,7 +164,12 @@ impl Cmd {
     }
     pub fn strict_output(mut self, bytes: u64) -> Self {
         self.capture_limit = bytes;
-        self.strict_output = true;
+        self.capture_mode = CaptureMode::Strict;
+        self
+    }
+    pub fn optional_display_output(mut self, bytes: u64) -> Self {
+        self.capture_limit = bytes;
+        self.capture_mode = CaptureMode::OmitOnOverflow;
         self
     }
     pub fn input(mut self, data: &[u8]) -> Self {
@@ -436,7 +448,8 @@ impl System for Host {
             command.spawn()
         }
         .map_err(|e| format!("cannot start {}: {e}", cmd.program.to_string_lossy()))?;
-        let capture_limit = cmd.capture_limit + u64::from(cmd.strict_output);
+        let capture_limit =
+            cmd.capture_limit + u64::from(cmd.capture_mode != CaptureMode::Truncate);
         let reader = child
             .stdout
             .take()
@@ -491,13 +504,12 @@ impl System for Host {
             Some(r) => r.join().map_err(|_| "output reader failed")??,
             None => Vec::new(),
         };
-        let stdout = if cmd.strict_output {
-            if stdout.len() as u64 > cmd.capture_limit {
-                return fail("command output exceeds size limit");
-            }
-            String::from_utf8(stdout)?
-        } else {
-            String::from_utf8_lossy(&stdout).into_owned()
+        let overflow = stdout.len() as u64 > cmd.capture_limit;
+        let stdout = match cmd.capture_mode {
+            CaptureMode::Strict if overflow => return fail("command output exceeds size limit"),
+            CaptureMode::Strict => String::from_utf8(stdout)?,
+            CaptureMode::OmitOnOverflow if overflow => String::new(),
+            _ => String::from_utf8_lossy(&stdout).into_owned(),
         };
         Ok(Output { status, stdout })
     }

@@ -206,6 +206,7 @@ pub(super) fn components(api: &Api) -> Result<Vec<Component>> {
         if c.explicit
             || api.fs.kind(&p)?.is_some()
             || api.fs.kind(&super::old_bundle(&p))?.is_some()
+            || (c.get("type") == "web" && api.fs.kind(&api.state(&c, "webswap"))?.is_some())
         {
             reported.push(c)
         }

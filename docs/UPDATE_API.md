@@ -43,7 +43,8 @@ one minute. A run only ever cleans up its own lock.
 
 ## Components
 
-Without configuration, `status` reports each of these components whose directory exists:
+Without configuration, `status` reports installed components. A pending web
+swap journal also keeps HORIZON discoverable while its directories are moving.
 
 | Name | Type | Location | after a change |
 |---|---|---|---|
@@ -70,7 +71,11 @@ error (exit 1).
   (`~/.local/state/katana/update/<name>.rollback` and `refs/katana/rollback` in the
   repository), then `git fetch` and `git merge --ff-only`. If a follow-up step
   (pip, `build`) fails afterwards, the previous commit is restored automatically
-  and rebuilt; exit 1.
+  and rebuilt; exit 1. A dry-run checkout detects obstructing paths before
+  replacing the previous rollback point. A refused merge with the original HEAD, branch and clean
+  tracked files closes the rollback point as `restored` when no merge or index
+  lock remains and the checkout dry run still succeeds. Move the obstruction aside and retry. A partial merge keeps the
+  point in `started` for explicit rollback.
 - **rollback**: `git reset --keep` to the saved commit, then the same
   follow-up steps (computed against the state of the last upgrade), then phase
   `rolled_back`. "Already done" only applies in this phase with a clean
@@ -103,8 +108,12 @@ previous one in `DIR.old`, version in `DIR/.version`.
 - **rollback** swaps `DIR` and `DIR.old` through an exclusive temp directory
   and a journal (`<name>.webswap`); an interrupted swap is finished or undone on
   the next `rollback`/`upgrade`; a completed rollback counts as done (no second
-  swap). After an upgrade interrupted between the two renames, it restores `DIR`
-  from `DIR.old`. Only a directory recognisable as a bundle (`.horizon-install`
+  swap). Both writers record the identities of the two bundle directories.
+  Recovery verifies each occupied slot before finishing the swap. If an older
+  journal records only the swap path and the held bundle is gone, the initial
+  and final layouts look identical. Both backends keep the journal and request
+  manual inspection. After an upgrade interrupted between the two renames,
+  rollback restores `DIR` from `DIR.old`. Only a directory recognisable as a bundle (`.horizon-install`
   or `index.html` + `.version`) is ever replaced or removed, never a symlink.
 
 ## Configuration `~/.config/katana/update.conf`
@@ -174,9 +183,9 @@ and keeps the journal and directories for inspection.
 - `pip install -r` needs network access; a failure there triggers the automatic rollback.
 - `status` stays below 1 MiB: subject at most 200, author 100 characters, at most
   30 commits per component; should it still be larger, the commit lists are dropped
-  (the count stays); if it is still too large, exit 1. The Bash backend passes invalid UTF-8 from commit
-  texts through; FLUXRAKER reads it lossily (`from_utf8_lossy`); strictly
-  speaking the output is then not valid UTF-8 JSON.
+  (the count stays); if it is still too large, exit 1. Both backends replace invalid
+  UTF-8 in commit display text. A raw commit log larger than 1 MiB yields an
+  empty list for that component and preserves its count.
 - The restarts are not queued atomically: if FLUXRAKER ends in the middle of the
   systemctl call, later restarts are missing; running `rollback` again or a
   restart by hand catches up on them. An independent job (`systemd-run`) would

@@ -258,7 +258,7 @@ paths are used.
 | Web UI removal, menu-based Moonraker registration | Bash | Bash | `test_web_ui.sh` | pending |
 | Klipper + Moonraker install | Rust `install-klipper` / `install-moonraker`, Bash | Bash | Rust installer tests with recording fakes for git, pip, apt, sudo and systemd, native and under QEMU; release-CLI and Bash-bridge contracts | pending: live systemd/polkit, network, Raspberry Pi |
 | Unattended flow | Rust `install`, Bash | Bash | Native plan, preflight, JSON and exit codes, process cancellation, full installation with recording host adapters | Raspberry Pi 4 on Debian 13, fresh install and repeat run with the standard Mainsail profile |
-| Update API | Rust `update-api`, Bash | Bash | Local wire comparison, Git and web rollback, cancellation and Bash service integration. Native and ARM contract jobs include step 6a. | Hosted step-6a results and Raspberry Pi acceptance pending |
+| Update API | Rust `update-api`, Bash | Bash | Local wire comparison, cross-backend web recovery at each rename, refused Git merges, queued restarts, cancellation and Bash service binary selection. Native and ARM contract jobs include step 6a. | Hosted step-6a results and Raspberry Pi acceptance pending |
 | Update service | Bash | Bash | Unit rendering, polkit rules and service runner tested with recording commands | Real systemd and polkit pending |
 | Engine switch, instances, backup/restore, uninstaller | Bash | Bash | interaction sweep; engine switch behaviour tests with stubs | pending |
 | Firmware build/flash, Katapult, CAN | Bash, Python flash registry | Bash | interaction sweep with recording stubs; flash registry pytest | **hardware acceptance pending** |

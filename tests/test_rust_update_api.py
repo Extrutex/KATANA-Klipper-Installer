@@ -168,10 +168,16 @@ def test_cancellation_reaps_descendants(binary, layout, sig):
             proc.wait()
 
 
+def identity(path):
+    st = path.stat()
+    return f"{st.st_dev}-{st.st_ino}"
+
+
 @pytest.mark.parametrize("native", [False, True])
 @pytest.mark.parametrize("boundary", range(5))
 def test_interrupted_web_rotation_keeps_all_generations(binary, layout, boundary, native):
     home, env = layout
+    (home / "update.conf").write_text("[katana]\nenabled=no\n")
     state = home / "state"
     state.mkdir(mode=0o700)
     live, old = home / "horizon", home / "horizon.old"
@@ -184,10 +190,6 @@ def test_interrupted_web_rotation_keeps_all_generations(binary, layout, boundary
         path.mkdir()
         (path / ".version").write_text(version + "\n")
         (path / "index.html").write_text(version)
-
-    def identity(path):
-        st = path.stat()
-        return f"{st.st_dev}-{st.st_ino}"
 
     journal = state / "horizon.webswap"
     journal.write_text(f"swap={swap}\noperation=upgrade\nbefore={identity(live)}\n"
@@ -230,3 +232,219 @@ def test_checked_out_git_status_matches_the_reference(binary, layout):
     assert json.loads(native.stdout) == json.loads(bash.stdout)
     assert "password" not in native.stdout
     assert json.loads(native.stdout)["version_info"]["demo"]["commits_behind_count"] == 1
+
+
+@pytest.mark.parametrize("native", [False, True])
+def test_bulk_upgrade_discovers_journal_without_live_or_old(binary, layout, native):
+    home, env = layout
+    (home / "update.conf").write_text("[katana]\nenabled=no\n")
+    live = home / "horizon"
+    swap = home / ".horizon.katana-swap.test"
+    swap.mkdir()
+    live.rename(swap / "bundle")
+    state = home / "state"
+    state.mkdir(mode=0o700)
+    journal = state / "horizon.webswap"
+    journal.write_text(f"swap={swap}\noperation=upgrade\nbefore={identity(swap / 'bundle')}\n"
+                       f"after={identity(home)}\nprevious=\n")
+    curl = home / "curl"
+    curl.write_text("#!/bin/sh\nprintf %s https://example.invalid/tag/v1\n")
+    curl.chmod(0o755)
+    env.update(KATANA_RUST_BIN=binary if native else "", PATH=str(home) + os.pathsep + env["PATH"])
+    result = invoke(["bash", MODULE, "upgrade"], env)
+    assert result.returncode == 0 and not journal.exists(), (result.stdout, result.stderr)
+    assert (live / ".version").read_text() == "v1\n"
+
+
+@pytest.mark.parametrize("native", [False, True])
+@pytest.mark.parametrize("boundary,replace,identities", [
+    (0, None, "both"), (1, None, "both"), (2, None, "both"), (3, None, "both"), (4, None, "both"),
+    (3, None, "after"), (3, None, "none"),
+    (0, "old", "both"), (1, "old", "both"), (1, "held", "both"),
+    (2, "live", "both"), (2, "held", "both"), (3, "old", "both"),
+])
+def test_rollback_journal_layout(binary, layout, boundary, replace, identities, native):
+    home, env = layout
+    live, old = home / "horizon", home / "horizon.old"
+    shutil.copytree(live, old)
+    (old / ".version").write_text("v0\n")
+    swap = home / ".horizon.katana-swap.test"
+    swap.mkdir()
+    held = swap / "bundle"
+    state = home / "state"
+    state.mkdir(mode=0o700)
+    journal = state / "horizon.webswap"
+    before, after = identity(live), identity(old)
+    record = f"swap={swap}\n"
+    if identities == "both":
+        record += f"before={before}\n"
+    if identities != "none":
+        record += f"after={after}\n"
+    journal.write_text(record)
+    for src, dst in [(live, held), (old, live), (held, old)][:boundary]:
+        src.rename(dst)
+    if boundary == 4:
+        swap.rmdir()
+    paths = {"live": live, "old": old, "held": held}
+    if replace:
+        path = paths[replace]
+        path.rename(home / "original")
+        shutil.copytree(home / "original", path)
+    prior = {p: identity(p) for p in paths.values() if p.exists()}
+    env["KATANA_RUST_BIN"] = binary if native else ""
+    result = invoke(["bash", MODULE, "rollback", "--", "horizon"], env)
+    if replace or identities == "none":
+        assert result.returncode == 1 and journal.exists(), (result.stdout, result.stderr)
+        assert prior == {p: identity(p) for p in paths.values() if p.exists()}
+    else:
+        assert result.returncode == 0 and not journal.exists(), (result.stdout, result.stderr)
+        assert (identity(live), identity(old)) == (after, before)
+
+
+def test_bash_records_both_rollback_identities(layout):
+    home, env = layout
+    live, old = home / "horizon", home / "horizon.old"
+    shutil.copytree(live, old)
+    before, after = identity(live), identity(old)
+    mv = home / "mv"
+    mv.write_text('#!/bin/sh\nif [ "$1" = "$HOME/horizon" ]; then\n'
+                  '    cp "$HOME/state/horizon.webswap" "$HOME/journal" || exit 1\nfi\n'
+                  'exec /bin/mv "$@"\n')
+    mv.chmod(0o755)
+    env.update(KATANA_RUST_BIN="", PATH=str(home) + os.pathsep + env["PATH"])
+    assert invoke(["bash", MODULE, "rollback", "--", "horizon"], env).returncode == 0
+    journal = (home / "journal").read_text().splitlines()
+    assert f"before={before}" in journal and f"after={after}" in journal
+
+
+@pytest.fixture
+def checkout(layout):
+    home, env = layout
+    env.update(GIT_AUTHOR_NAME="Fixture", GIT_COMMITTER_NAME="Fixture",
+               GIT_AUTHOR_EMAIL="a@example.invalid", GIT_COMMITTER_EMAIL="a@example.invalid")
+    upstream = home / "upstream"
+    upstream.mkdir()
+
+    def git(repo, *args, data=None):
+        return subprocess.run(["git", "-C", repo, *args], input=data, capture_output=True,
+                              env=env, check=True).stdout.strip()
+
+    git(upstream, "init", "--initial-branch=main")
+    (upstream / "tracked").write_text("original")
+    git(upstream, "add", "tracked")
+    git(upstream, "commit", "-m", "First release")
+    git(home, "clone", str(upstream), "klipper")
+    (upstream / "new").write_text("upstream")
+    git(upstream, "add", "new")
+    git(upstream, "commit", "-m", "New file")
+    (home / "update.conf").write_text("[katana]\nenabled=no\n[horizon]\nenabled=no\n")
+    systemctl = home / "systemctl"
+    systemctl.write_text('#!/bin/sh\necho "$*" >> "$HOME/restarts"\n')
+    systemctl.chmod(0o755)
+    env["PATH"] = str(home) + os.pathsep + env["PATH"]
+    return home, env, git
+
+
+@pytest.mark.parametrize("native", [False, True])
+@pytest.mark.parametrize("error", ["dangling", "index"])
+def test_probe_error_still_runs_later_components_and_restarts(binary, checkout, error, native):
+    home, env, git = checkout
+    git(home, "clone", str(home / "upstream"), "last")
+    git(home / "last", "reset", "--keep", "HEAD^")
+    if error == "dangling":
+        (home / "broken").symlink_to(home / "absent")
+    else:
+        git(home, "clone", str(home / "upstream"), "broken")
+        (home / "broken/.git/index").write_bytes(b"invalid index")
+    with (home / "update.conf").open("a") as conf:
+        conf.write("[bad]\ntype=git_repo\npath=~/broken\n"
+                   "[last]\ntype=git_repo\npath=~/last\nservice=last\n")
+    env["KATANA_RUST_BIN"] = binary if native else ""
+    result = invoke(["bash", MODULE, "upgrade"], env)
+    assert result.returncode == 1
+    assert git(home / "last", "rev-parse", "HEAD") == git(home / "upstream", "rev-parse", "HEAD")
+    assert (home / "restarts").read_text().split()[-3:] == ["restart", "last", "klipper"]
+
+
+@pytest.mark.parametrize("native", [False, True])
+def test_refused_merge_can_be_retried_without_rebuilding(binary, checkout, native):
+    home, env, git = checkout
+    env["KATANA_RUST_BIN"] = binary if native else ""
+    with (home / "update.conf").open("a") as conf:
+        conf.write("[klipper]\nbuild=echo built >> ~/builds\n")
+    repo = home / "klipper"
+    state = home / "state"
+    state.mkdir(mode=0o700)
+    original = git(repo, "rev-parse", "HEAD").decode()
+    record = state / "klipper.rollback"
+    previous = f"type=git_repo\ncommit={original}\nto={original}\nbranch=main\nphase=done\ntime=1\n"
+    record.write_text(previous)
+    obstruction = repo / "new"
+    obstruction.write_text("local")
+    cmd = ["bash", MODULE, "upgrade", "--", "klipper"]
+    assert invoke(cmd, env).returncode == 1
+    assert obstruction.read_text() == "local" and not (home / "builds").exists()
+    assert record.read_text() == previous
+    obstruction.rename(home / "kept")
+    retry = invoke(cmd, env)
+    assert retry.returncode == 0, (retry.stdout, retry.stderr)
+    assert git(repo, "rev-parse", "HEAD") == git(home / "upstream", "rev-parse", "HEAD")
+    assert (home / "builds").read_text() == "built\n"
+
+
+@pytest.mark.parametrize("native", [False, True])
+@pytest.mark.parametrize("filename", [None, "tracked", "new"], ids=["clean", "tracked", "new"])
+def test_failed_merge_phase_matches_checkout(binary, checkout, native, filename):
+    home, env, _ = checkout
+    git = home / "git"
+    change = f'echo partial > "$HOME/klipper/{filename}"\n' if filename else ""
+    git.write_text('#!/bin/sh\ncase " $* " in *" merge --ff-only "*)\n'
+                   f'{change}exit 1 ;;\nesac\n'
+                   f'exec {shlex.quote(shutil.which("git"))} "$@"\n')
+    git.chmod(0o755)
+    cmd = ["bash", MODULE, "upgrade", "--", "klipper"]
+    env["KATANA_RUST_BIN"] = binary if native else ""
+    assert invoke(cmd, env).returncode == 1
+    point = (home / "state/klipper.rollback").read_text()
+    git.unlink()
+    env["KATANA_RUST_BIN"] = "" if native else binary
+    if filename is None:
+        assert "phase=restored\n" in point
+        assert invoke(cmd, env).returncode == 0
+        return
+    assert "phase=started\n" in point
+    partial = home / "klipper" / filename
+    assert partial.read_text() == "partial\n"
+    if filename == "tracked":
+        partial.write_text("original")
+    else:
+        partial.unlink()
+    retry = invoke(cmd, env)
+    assert retry.returncode == 1 and "unfinished" in retry.stdout
+    assert (home / "state/klipper.rollback").read_text() == point
+
+
+@pytest.mark.parametrize("native", [False, True])
+@pytest.mark.parametrize("subject", [b"fix\xfftext", b"x" * (1 + 2**20), b"\xff" * 500000],
+                         ids=["invalid", "overflow", "fits-before-decoding"])
+def test_commit_display_preserves_status_and_count(binary, checkout, subject, native):
+    home, env, git = checkout
+    env["KATANA_RUST_BIN"] = binary if native else ""
+    upstream = home / "upstream"
+    header = git(upstream, "cat-file", "commit", "HEAD").split(b"\n\n")[0]
+    header = header.replace(b"author Fixture", b"author Fix\xffture")
+    commit = git(upstream, "hash-object", "-w", "-t", "commit", "--stdin",
+                 data=header + b"\n\n" + subject + b"\n")
+    git(upstream, "update-ref", "refs/heads/main", commit)
+    for args in [["refresh", "--", "klipper"], ["status"]]:
+        result = invoke(["bash", MODULE, *args], env)
+        assert result.returncode == 0, result.stderr
+        entry = json.loads(result.stdout)["version_info"]["klipper"]
+        assert entry["commits_behind_count"] == 1
+        commits = entry["commits_behind"]
+        if len(subject) > 2**20:
+            assert commits == []
+        else:
+            assert [(c["author"], c["subject"]) for c in commits] == [
+                ("Fix�ture", subject[:200].decode("utf-8", errors="replace"))
+            ]

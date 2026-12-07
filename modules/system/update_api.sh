@@ -225,7 +225,8 @@ ua_components() {
             *" $name "*) out+="$name " ; continue ;;
         esac
         path="$(ua_expand_path "$(ua_cfg_get "$name" path)")"
-        if [[ -n "$path" && ( -e "$path" || -e "${path}.old" ) ]]; then
+        if [[ -n "$path" && ( -e "$path" || -L "$path" || -e "${path}.old" ) ]] ||
+           [[ "$(ua_type "$name")" == web && -f "$(ua_state_file "$name" webswap)" ]]; then
             out+="$name "
         fi
     done
@@ -346,13 +347,14 @@ ua_clean_url() {
 
 # Sets UA_G_* for component $1 (read-only).
 ua_git_probe() {
-    local name="$1" top
+    local name="$1" top changes
     UA_G_PATH="$(ua_expand_path "$(ua_cfg_get "$name" path)")"
-    UA_G_VALID=0; UA_G_CORRUPT=0; UA_G_DETACHED=0; UA_G_DIRTY=0
+    UA_G_PROBE_ERROR=0; UA_G_VALID=0; UA_G_CORRUPT=0; UA_G_DETACHED=0; UA_G_DIRTY=0
     UA_G_HEAD=""; UA_G_BRANCH="?"; UA_G_UPSTREAM=""; UA_G_REMOTE="?"; UA_G_REMOTE_HASH=""
     UA_G_URL="?"; UA_G_BEHIND=0; UA_G_AHEAD=0; UA_G_WARN=""; UA_G_REASON=""
 
     if [[ -z "$UA_G_PATH" || ! -d "$UA_G_PATH" ]]; then
+        [[ ! -L "$UA_G_PATH" ]] || UA_G_PROBE_ERROR=1
         UA_G_REASON="directory ${UA_G_PATH:-?} is missing"
         UA_G_WARN+="$UA_G_REASON"$'\n'
         return 0
@@ -395,7 +397,13 @@ ua_git_probe() {
     elif (( ! UA_G_DETACHED )); then
         UA_G_WARN+="Branch ${UA_G_BRANCH} has no upstream branch"$'\n'
     fi
-    if [[ -n "$(ua_git status --porcelain --untracked-files=no 2>/dev/null || true)" ]]; then
+    if ! changes="$(ua_git status --porcelain --untracked-files=no 2>/dev/null)"; then
+        UA_G_PROBE_ERROR=1
+        UA_G_REASON="cannot inspect tracked files in $UA_G_PATH"
+        UA_G_WARN+="$UA_G_REASON"$'\n'
+        return 0
+    fi
+    if [[ -n "$changes" ]]; then
         UA_G_DIRTY=1
         UA_G_WARN+="Local changes to tracked files"$'\n'
     fi
@@ -432,7 +440,7 @@ ua_engine_of() {
 
 ua_git_json() {
     local name="$1" owner="?" repo="?" stripped version rversion rbversion rb
-    local commits="" sha author date subject first=1 out dirty_suffix=""
+    local commits="[]" out dirty_suffix=""
     ua_git_probe "$name"
     if [[ "$UA_G_URL" != "?" ]]; then
         stripped="${UA_G_URL%/}"; stripped="${stripped%.git}"
@@ -453,11 +461,24 @@ ua_git_json() {
         rbversion="$(ua_git_describe "$rb")"
     fi
     if [[ -n "$UA_G_REMOTE_HASH" && "$UA_G_BEHIND" -gt 0 && "$UA_MAX_COMMITS" -gt 0 ]]; then
-        while IFS=$'\x1f' read -r sha author date subject; do
-            [[ -n "$sha" ]] || continue
-            if (( first )); then first=0; else commits+=","; fi
-            commits+="{\"sha\":$(ua_json_str "$sha"),\"author\":$(ua_json_str "${author:0:100}"),\"date\":$(ua_json_str "$date"),\"subject\":$(ua_json_str "${subject:0:200}"),\"message\":\"\",\"tag\":null}"
-        done < <(ua_git log -n "$UA_MAX_COMMITS" --format='%H%x1f%an%x1f%ct%x1f%s' "HEAD..${UA_G_REMOTE_HASH}" 2>/dev/null || true)
+        # Decode display text before truncating by characters. Drain oversized
+        # logs so git can finish, retaining only the count for this component.
+        commits="$(ua_git log -n "$UA_MAX_COMMITS" --format='%H%x00%an%x00%ct%x00%s' "HEAD..${UA_G_REMOTE_HASH}" |
+            perl -MEncode=decode -MJSON::PP=encode_json -e '
+                my $n = read STDIN, my $log, 1048577;
+                defined $n or die $!;
+                my @commits;
+                if ($n > 1048576) {
+                    1 while read STDIN, my $discard, 65536;
+                } else {
+                    for my $line (split /\n/, decode("UTF-8", $log)) {
+                        my ($sha, $author, $date, $subject) = split /\0/, $line, 4;
+                        push @commits, {sha => $sha, author => substr($author, 0, 100),
+                            date => $date, subject => substr($subject, 0, 200), message => "", tag => undef};
+                    }
+                }
+                print encode_json(\@commits);
+            ')" || commits='[]'
     fi
     if (( UA_G_DIRTY )); then dirty_suffix="-dirty"; fi
     out="{\"configured_type\":\"git_repo\",\"detected_type\":\"git_repo\",\"channel\":\"dev\""
@@ -467,7 +488,7 @@ ua_git_json() {
     out+=",\"version\":$(ua_json_str "$version"),\"full_version_string\":$(ua_json_str "$version$dirty_suffix")"
     out+=",\"remote_version\":$(ua_json_str "$rversion"),\"rollback_version\":$(ua_json_str "$rbversion")"
     out+=",\"current_hash\":$(ua_json_str "${UA_G_HEAD:-?}"),\"remote_hash\":$(ua_json_str "${UA_G_REMOTE_HASH:-?}")"
-    out+=",\"commits_behind_count\":${UA_G_BEHIND},\"commits_behind\":[${commits}]"
+    out+=",\"commits_behind_count\":${UA_G_BEHIND},\"commits_behind\":${commits}"
     out+=",\"branch\":$(ua_json_str "$UA_G_BRANCH"),\"remote_alias\":$(ua_json_str "$UA_G_REMOTE")"
     out+=",\"owner\":$(ua_json_str "$owner"),\"repo_name\":$(ua_json_str "$repo")"
     out+=",\"remote_url\":$(ua_json_str "$UA_G_URL"),\"recovery_url\":$(ua_json_str "$UA_G_URL")"
@@ -572,7 +593,7 @@ ua_git_set_phase() {
 }
 
 ua_git_upgrade() {
-    local name="$1" old new
+    local name="$1" old new phase gitdir changes rc
     ua_git_probe "$name"
     if (( ! UA_G_VALID )); then
         ua_say "ERROR: $name: ${UA_G_REASON:-invalid}"
@@ -584,10 +605,15 @@ ua_git_upgrade() {
         ua_say "ERROR: $name: local changes in $UA_G_PATH – upgrade refused (save or discard them first)"
         return 1
     fi
+    phase="$(ua_state_get "$(ua_state_file "$name" rollback)" phase)" || return 1
+    if [[ "$phase" == started || "$phase" == rolling_back ]]; then
+        ua_say "ERROR: $name: unfinished rollback point – run rollback first"
+        return 1
+    fi
     ua_say "$name: fetching from $UA_G_REMOTE"
     ua_git_refresh "$name" || { ua_say "ERROR: $name: fetch failed"; return 1; }
     ua_git_probe "$name"
-    if (( UA_G_DIRTY )); then
+    if (( ! UA_G_VALID || UA_G_DIRTY )); then
         ua_say "ERROR: $name: changed locally during the fetch – upgrade refused"
         return 1
     fi
@@ -600,6 +626,12 @@ ua_git_upgrade() {
         ua_say "ERROR: $name: local commits that do not exist upstream – no fast-forward, upgrade refused"
         return 1
     fi
+    # Check for obstructing paths before replacing the previous rollback point.
+    local checkout_check=(read-tree --dry-run -u -m "$old" "$new")
+    if ! ua_git "${checkout_check[@]}" 2>&1; then
+        ua_say "ERROR: $name: git merge --ff-only refused by checkout preflight"
+        return 1
+    fi
     if ! ua_git_save_rollback "$name" started "$new"; then
         ua_say "ERROR: $name: cannot save rollback point – upgrade aborted"
         return 1
@@ -607,9 +639,18 @@ ua_git_upgrade() {
     git -C "$UA_G_PATH" update-ref -m "katana update-api: rollback point" refs/katana/rollback "$old" || true
     ua_say "$name: rollback point saved: $(ua_git_describe "$old")"
     ua_say "$name: $(ua_git_describe "$old") → $(ua_git_describe "$new") (${UA_G_BEHIND} Commits)"
-    if ! git -C "$UA_G_PATH" merge --ff-only --quiet "$new" 2>&1; then
+    rc=0
+    git -C "$UA_G_PATH" merge --ff-only --no-overwrite-ignore --quiet "$new" 2>&1 || rc=$?
+    if (( rc != 0 )); then
         ua_say "ERROR: $name: git merge --ff-only failed"
-        ua_git_restore "$name" "$old" "$new" || true
+        if [[ "$rc" == 1 || "$rc" == 128 ]] &&
+           [[ "$(ua_git rev-parse HEAD)" == "$old" && "$(ua_git symbolic-ref --short HEAD)" == "$UA_G_BRANCH" ]] &&
+           gitdir="$(ua_git rev-parse --absolute-git-dir)" &&
+           [[ ! -e "$gitdir/index.lock" && ! -L "$gitdir/index.lock" && ! -e "$gitdir/MERGE_HEAD" && ! -L "$gitdir/MERGE_HEAD" ]] &&
+           changes="$(ua_git status --porcelain --untracked-files=no)" && [[ -z "$changes" ]] &&
+           ua_git "${checkout_check[@]}" 2>&1; then
+            ua_git_set_phase "$name" restored || return 1
+        fi
         return 1
     fi
     if ! ua_git_post "$name" "$old" "$new"; then
@@ -791,7 +832,9 @@ ua_web_version_of() {
 ua_web_probe() {
     local name="$1"
     UA_W_PATH="$(ua_expand_path "$(ua_cfg_get "$name" path)")"
-    UA_W_PATH="${UA_W_PATH%/}"
+    while [[ "$UA_W_PATH" == */ || "$UA_W_PATH" == */. ]]; do
+        UA_W_PATH="${UA_W_PATH%/*}"
+    done
     UA_W_OLD="${UA_W_PATH}.old"
     UA_W_BASE="$(ua_cfg_get "$name" releases)"
     UA_W_BASE="${UA_W_BASE%/}"
@@ -1054,37 +1097,71 @@ ua_web_recover() {
     journal="$(ua_state_file "$name" webswap)"
     [[ -f "$journal" ]] || return 0
     swap="$(ua_state_get "$journal" swap)"
-    case "$swap" in
-        "$(dirname "$UA_W_PATH")/.$(basename "$UA_W_PATH").katana-swap."*) ;;
-        *) ua_say "ERROR: $name: journal $journal names a foreign path – check by hand"; return 1 ;;
-    esac
+    local suffix="${swap##*.katana-swap.}"
+    if [[ ! "$suffix" =~ ^[a-zA-Z0-9-]+$ || -L "$swap" ||
+          "$swap" != "$(dirname "$UA_W_PATH")/.$(basename "$UA_W_PATH").katana-swap.$suffix" ]]; then
+        ua_say "ERROR: $name: journal $journal names a foreign path – check by hand"
+        return 1
+    fi
     if [[ "$(ua_state_get "$journal" operation)" == upgrade ]]; then
-        local suffix="${swap##*.katana-swap.}"
-        [[ "$suffix" =~ ^[a-zA-Z0-9-]+$ && "$swap" == "$(dirname "$UA_W_PATH")/.$(basename "$UA_W_PATH").katana-swap.$suffix" ]] || return 1
         ua_web_recover_upgrade "$name" "$journal" "$swap"
         return $?
     fi
     bundle="$swap/bundle"
-    if [[ -d "$bundle" && ! -L "$bundle" ]]; then
-        if [[ -e "$UA_W_PATH" && ! -e "$UA_W_OLD" ]]; then
-            mv "$bundle" "$UA_W_OLD" || return 1
-            UA_W_RECOVERED="finished"
-            [[ -n "$quiet" ]] || ua_say "$name: completed interrupted rollback"
-        elif [[ ! -e "$UA_W_PATH" ]]; then
-            mv "$bundle" "$UA_W_PATH" || return 1
-            [[ -n "$quiet" ]] || ua_say "$name: undid interrupted rollback"
-        else
-            ua_say "ERROR: $name: $bundle, $UA_W_PATH and $UA_W_OLD all exist – ambiguous state, check by hand"
-            return 1
+    local before after live old held path
+    before="$(ua_state_get "$journal" before)" || return 1
+    after="$(ua_state_get "$journal" after)" || return 1
+    if grep -q '^before=' "$journal"; then
+        [[ "$before" =~ ^[0-9]+-[0-9]+$ && -n "$after" && "$before" != "$after" ]] || return 1
+    fi
+    if grep -q '^after=' "$journal"; then
+        [[ "$after" =~ ^[0-9]+-[0-9]+$ ]] || return 1
+    fi
+    live="$(ua_bundle_id "$UA_W_PATH")" || return 1
+    old="$(ua_bundle_id "$UA_W_OLD")" || return 1
+    held="$(ua_bundle_id "$bundle")" || return 1
+    for path in "$UA_W_PATH" "$UA_W_OLD" "$bundle"; do
+        [[ ! -e "$path" ]] || katana_web_bundle_managed "$path" || return 1
+    done
+    # Without a held bundle or a recorded target, the initial and final
+    # layouts of a legacy swap are indistinguishable.
+    if [[ -z "$after" && -z "$held" ]]; then
+        ua_say "ERROR: $name: ambiguous path-only rollback journal – check by hand"
+        return 1
+    fi
+    after="${after:-${old:-$live}}"
+    if [[ -z "$before" ]]; then
+        if [[ -n "$held" ]]; then before="$held"
+        elif [[ "$live" == "$after" ]]; then before="$old"
+        else before="$live"
         fi
     fi
-    rmdir "$swap" 2>/dev/null || true
-    rm -f "$journal"
+    if [[ -z "$before" || -z "$after" || "$before" == "$after" ]]; then
+        ua_say "ERROR: $name: missing or conflicting rollback identities – check by hand"
+        return 1
+    fi
+    if [[ "$live" == "$before" && "$old" == "$after" && -z "$held" ]]; then
+        : # Journal written before the first rename.
+    elif [[ -z "$live" && "$old" == "$after" && "$held" == "$before" ]]; then
+        mv "$bundle" "$UA_W_PATH" || return 1
+        [[ -n "$quiet" ]] || ua_say "$name: undid interrupted rollback"
+    elif [[ "$live" == "$after" && -z "$old" && "$held" == "$before" ]]; then
+        mv "$bundle" "$UA_W_OLD" || return 1
+        UA_W_RECOVERED=finished
+        [[ -n "$quiet" ]] || ua_say "$name: completed interrupted rollback"
+    elif [[ "$live" == "$after" && "$old" == "$before" && -z "$held" ]]; then
+        UA_W_RECOVERED=finished
+    else
+        ua_say "ERROR: $name: ambiguous rollback layout – check by hand"
+        return 1
+    fi
+    if [[ -e "$swap" ]]; then rmdir "$swap" || return 1; fi
+    rm -f "$journal" || return 1
     ua_web_probe "$name"
 }
 
 ua_web_rollback() {
-    local name="$1" swap parent from_v to_v
+    local name="$1" swap parent from_v to_v before after
     ua_web_probe "$name"
     parent="$(dirname "$UA_W_PATH")"
     ua_writable "$parent" || return 1
@@ -1110,8 +1187,10 @@ ua_web_rollback() {
         ua_queue_restart "$name"
         return 0
     fi
+    before="$(ua_bundle_id "$UA_W_PATH")" && [[ -n "$before" ]] || return 1
+    after="$(ua_bundle_id "$UA_W_OLD")" && [[ -n "$after" ]] || return 1
     swap="$(mktemp -d "$parent/.$(basename "$UA_W_PATH").katana-swap.XXXXXX")" || return 1
-    if ! printf 'swap=%s\n' "$swap" | ua_write_atomic "$(ua_state_file "$name" webswap)"; then
+    if ! printf 'swap=%s\nbefore=%s\nafter=%s\n' "$swap" "$before" "$after" | ua_write_atomic "$(ua_state_file "$name" webswap)"; then
         rmdir "$swap"
         ua_say "ERROR: $name: journal not writable – nothing changed"
         return 1
@@ -1174,12 +1253,14 @@ ua_valid_for_upgrade() {
     case "$(ua_type "$1")" in
         git_repo)
             ua_git_probe "$1"
-            (( UA_G_VALID )) && return 0
+            # Let the component report a failed probe as an upgrade error.
+            (( UA_G_VALID || UA_G_PROBE_ERROR )) && return 0
             UA_SKIP_REASON="${UA_G_REASON:-invalid}"
             ;;
         web)
             ua_web_probe "$1"
             (( UA_W_VALID )) && return 0
+            [[ -f "$(ua_state_file "$1" webswap)" ]] && return 0
             UA_SKIP_REASON="${UA_W_REASON:-invalid}"
             ;;
         *) UA_SKIP_REASON="unknown type" ;;
