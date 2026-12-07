@@ -164,6 +164,7 @@ name = "katana"
 version = "0.1.0"
 dependencies = [
  "glob",
+ "libc",
  "md-5",
  "rustix",
  "sha2",
