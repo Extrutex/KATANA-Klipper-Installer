@@ -303,15 +303,22 @@ from `KATANA_SYSTEMD_DIR` and `KATANA_POLKIT_DIR`, defaulting to
 For a new config, `install-moonraker` and `install` query
 `ip -j -4 route show default`. All default routes must identify the same
 interface. For each eligible address on that interface, the installer selects
-the most specific direct route containing it from `ip -j -4 route show dev` or
-`ip -j -6 route show dev` for that interface. The route supplies the prefix
-length, including for addresses configured with `noprefixroute`. Link-local,
-temporary and deprecated addresses and routes through a gateway are excluded.
+the most specific direct route in the main table containing that address on
+the selected interface. The route supplies the prefix length, including for
+addresses configured with `noprefixroute`. IPv6 device routes can use any
+protocol label, including `static`, and can omit the scope. Every next hop
+must lead directly to the selected link. Link-local, temporary and deprecated
+addresses are excluded.
 
 Automatic trust requires the entire prefix to fit in an RFC 1918 IPv4 range or
-the IPv6 unique-local range (`fc00::/7`). The preview lists confirmed public
-prefixes with override instructions. If no eligible private prefix remains or
-discovery fails, the list contains only `127.0.0.1` and `::1`.
+the IPv6 unique-local range (`fc00::/7`). The installer checks
+`ip -j -4 route show table all` or `ip -j -6 route show table all` across
+interfaces. A more specific route within a candidate prefix that uses a
+gateway or otherwise leaves the selected link excludes the entire prefix.
+The warning identifies the candidate and the conflicting subnet. The preview
+lists confirmed public prefixes with override instructions. If no eligible
+private prefix remains or discovery fails, the list contains only `127.0.0.1`
+and `::1`.
 
 `--trusted-clients <CIDR[,CIDR...]>` replaces discovery. Use numeric network
 addresses with explicit nonzero prefix lengths and no host bits. Use
@@ -325,7 +332,7 @@ configs still apply.
 The text preview names the trusted clients. In JSON, the successful
 `plan_moonraker` or `install_moonraker` check includes a `trusted_clients`
 array for a generated config, or `trust_preserved: true` for a reused config.
-The optional `trust_warning` explains excluded public prefixes or a fallback
+The optional `trust_warning` explains excluded prefixes or a fallback
 to localhost. Both Bash bridges pass `--require-private-on-link` to native
 commands that install Moonraker. Older binaries reject this flag before apply.
 

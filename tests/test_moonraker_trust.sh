@@ -16,8 +16,8 @@ echo "$*" >> "$TRUST_FIXTURE/calls"
 case "$*" in
     "-j -4 route show default") cat "$TRUST_FIXTURE/routes" ;;
     "-j addr show dev lan0") cat "$TRUST_FIXTURE/addresses" ;;
-    "-j -4 route show dev lan0") cat "$KATANA_ROOT/rust/katana/tests/fixtures/moonraker-routes-v4.json" ;;
-    "-j -6 route show dev lan0") cat "$KATANA_ROOT/rust/katana/tests/fixtures/moonraker-routes-v6.json" ;;
+    "-j -4 route show table all") cat "$KATANA_ROOT/rust/katana/tests/fixtures/moonraker-routes-v4.json" ;;
+    "-j -6 route show table all") cat "$KATANA_ROOT/rust/katana/tests/fixtures/moonraker-routes-v6.json" ;;
     *) exit 91 ;;
 esac
 exit "${IP_EXIT:-0}"
@@ -36,13 +36,14 @@ log_success() { :; }
 log_error() { echo "$*" >&2; }
 katana_moonraker_conf_valid() { return 0; }
 
-expected="$(printf '    %s\n' 127.0.0.1 ::1 10.23.42.0/24 172.16.0.0/16 192.168.3.0/24 fd01:2:3:4::/64)"
+expected="$(printf '    %s\n' 127.0.0.1 ::1 10.23.42.0/24 192.168.3.0/24 fd01:2:3:4::/64)"
 do_install_moonraker 2>"$fixture/discovery-warning"
 grep -Fq '2001:db8::/56, fc00::/6 not trusted automatically (public network) — use --trusted-clients / KATANA_TRUSTED_CLIENTS to allow' "$fixture/discovery-warning"
+grep -Fq 'fd01:2:3:5::/64 not trusted automatically: contains routed subnet fd01:2:3:5:abcd::/80' "$fixture/discovery-warning"
 conf="$HOME/printer_data/config/moonraker.conf"
 actual="$(sed -n '/^trusted_clients =$/,/^cors_domains =$/p' "$conf" | sed '1d;$d')"
 [[ "$actual" == "$expected" ]]
-[[ "$(cat "$fixture/calls")" == $'-j -4 route show default\n-j addr show dev lan0\n-j -4 route show dev lan0\n-j -6 route show dev lan0' ]]
+[[ "$(cat "$fixture/calls")" == $'-j -4 route show default\n-j addr show dev lan0\n-j -4 route show table all\n-j -6 route show table all' ]]
 
 cp "$conf" "$fixture/original"
 : > "$fixture/calls"

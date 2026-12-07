@@ -90,22 +90,31 @@ def devices(routes):
     return result.pop()
 
 
-def direct_routes(dev, version):
-    routes = query("-j", f"-{version}", "route", "show", "dev", dev)
+def has_indirect_hop(route):
+    return any(key in route for key in ("gateway", "via", "nhid", "encap"))
+
+
+def on_link(route, dev, version):
+    if (route.get("type", "unicast") != "unicast" or route.get("scope") == "host"
+            or route.get("dev", dev) != dev or has_indirect_hop(route)):
+        return False
+    if "nexthops" in route:
+        hops = route["nexthops"]
+        return (version == 6 and isinstance(hops, list) and (route.get("dev") == dev or bool(hops))
+                and all(isinstance(hop, dict) and hop.get("dev", route.get("dev")) == dev
+                        and not has_indirect_hop(hop) for hop in hops))
+    return (route.get("dev") == dev
+            and (version == 6 or route.get("scope") == "link" or route.get("protocol") == "kernel"))
+
+
+def route_networks(dev, version):
+    routes = query("-j", f"-{version}", "route", "show", "table", "all")
     if not isinstance(routes, list):
         raise ValueError("invalid connected route data")
-    networks = set()
+    direct, routed = set(), set()
     for route in routes:
         if not isinstance(route, dict):
             raise ValueError("invalid connected route data")
-        # A dev-filtered query may omit dev in its results.
-        if (route.get("dev", dev) != dev or route.get("type", "unicast") != "unicast"
-                or any(key in route for key in ("gateway", "via", "nexthops", "nhid", "encap"))
-                or route.get("scope") == "host"):
-            continue
-        proto = route.get("protocol")
-        if route.get("scope") != "link" and proto != "kernel" and not (version == 6 and proto == "ra"):
-            continue
         dst = route.get("dst", "default")
         if dst in ("default", "0.0.0.0/0", "::/0"):
             continue
@@ -116,8 +125,17 @@ def direct_routes(dev, version):
                 raise ValueError
         except (ValueError, AttributeError) as exc:
             raise ValueError("invalid connected route prefix") from exc
-        networks.add(net)
-    return networks
+        if on_link(route, dev, version):
+            # Only the main table supplies candidates. Policy routes can veto them.
+            if route.get("table", "main") in ("main", "254", 254):
+                direct.add(net)
+        else:
+            # Local and broadcast host entries deliver locally, including on an ordinary LAN.
+            local_host = (net.prefixlen == net.max_prefixlen and route.get("type") in ("local", "broadcast")
+                          and not has_indirect_hop(route) and "nexthops" not in route)
+            if not local_host:
+                routed.add(net)
+    return direct, routed
 
 
 def discover():
@@ -160,8 +178,10 @@ def discover():
             raise ValueError("invalid on-link prefix")
         addresses.add(ip)
     networks = set()
+    routed = set()
     for version in sorted({ip.version for ip in addresses}):
-        routes = direct_routes(dev, version)
+        routes, conflicts = route_networks(dev, version)
+        routed.update(conflicts)
         for ip in addresses:
             if ip.version == version:
                 matches = (route for route in routes if ip in route)
@@ -172,11 +192,21 @@ def discover():
         raise ValueError("no eligible on-link networks")
     private = {net for net in networks if any(net.subnet_of(space) for space in PRIVATE_SPACE[net.version])}
     public = sorted(networks - private, key=lambda net: (net.version, net))
-    warning = ""
+    reasons = []
+    conflicts = sorted(routed, key=lambda net: (net.version, net))
+    for candidate in sorted(private, key=lambda net: (net.version, net)):
+        for subnet in conflicts:
+            if (subnet.version == candidate.version and subnet.prefixlen > candidate.prefixlen
+                    and subnet.subnet_of(candidate)):
+                private.remove(candidate)
+                reasons.append(f"{candidate} not trusted automatically: contains routed subnet {subnet}")
+                break
     if public:
         prefixes = ", ".join(map(str, public))
-        warning = (f"{prefixes} not trusted automatically (public network) — "
-                   "use --trusted-clients / KATANA_TRUSTED_CLIENTS to allow")
+        reasons.append(f"{prefixes} not trusted automatically (public network)")
+    warning = ""
+    if reasons:
+        warning = ". ".join(reasons) + " — use --trusted-clients / KATANA_TRUSTED_CLIENTS to allow"
         if not private:
             warning = "localhost only. " + warning
     return private, warning

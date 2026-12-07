@@ -1007,7 +1007,9 @@ Local regression tests cover four follow-up fixes.
 ### Steps 4 and 5 — Moonraker trusted clients
 
 Both install paths trust loopback and confirmed private on-link prefixes on
-the IPv4 default interface. The route supplies the prefix length. Public
+the IPv4 default interface. The route supplies the prefix length. Static IPv6
+device routes qualify even when the scope field is absent. A more specific
+off-link route on any interface excludes the whole candidate prefix. Public
 prefixes appear in the preview and require an override. The Bash bridges
 require this policy before a native install can start. The fallback preview
 blocks unusable config destinations and checks existing configs read-only.

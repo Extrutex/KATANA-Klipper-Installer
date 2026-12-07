@@ -107,29 +107,43 @@ fn default_interface(routes: &Value) -> Result<&str> {
     }
 }
 
-fn direct_routes(sys: &dyn System, dev: &str, ipv4: bool) -> Result<Networks> {
+fn has_indirect_hop(route: &Value) -> bool {
+    ["gateway", "via", "nhid", "encap"]
+        .iter()
+        .any(|key| route.get(key).is_some())
+}
+
+fn on_link(route: &Value, dev: &str, ipv4: bool) -> bool {
+    if route.get("type").is_some_and(|v| v != "unicast")
+        || route["scope"] == "host"
+        || route.get("dev").is_some_and(|v| v != dev)
+        || has_indirect_hop(route)
+    {
+        return false;
+    }
+    let bound = route["dev"] == dev;
+    if let Some(hops) = route.get("nexthops") {
+        return !ipv4
+            && hops.as_array().is_some_and(|hops| {
+                (bound || !hops.is_empty())
+                    && hops.iter().all(|hop| {
+                        hop.is_object()
+                            && hop.get("dev").map_or(bound, |v| v == dev)
+                            && !has_indirect_hop(hop)
+                    })
+            });
+    }
+    bound && (!ipv4 || route["scope"] == "link" || route["protocol"] == "kernel")
+}
+
+fn route_networks(sys: &dyn System, dev: &str, ipv4: bool) -> Result<(Networks, Networks)> {
     let family = if ipv4 { "-4" } else { "-6" };
-    let routes = query(sys, &["-j", family, "route", "show", "dev", dev])?;
-    let mut networks = Networks::new();
+    let routes = query(sys, &["-j", family, "route", "show", "table", "all"])?;
+    let mut direct = Networks::new();
+    let mut routed = Networks::new();
     for route in routes.as_array().ok_or("invalid connected route data")? {
         if !route.is_object() {
             return fail("invalid connected route data");
-        }
-        // A dev-filtered query may omit dev in its results.
-        if route.get("dev").is_some_and(|v| v != dev)
-            || route.get("type").is_some_and(|v| v != "unicast")
-            || ["gateway", "via", "nexthops", "nhid", "encap"]
-                .iter()
-                .any(|k| route.get(k).is_some())
-            || route["scope"] == "host"
-        {
-            continue;
-        }
-        if !(route["scope"] == "link"
-            || route["protocol"] == "kernel"
-            || (!ipv4 && route["protocol"] == "ra"))
-        {
-            continue;
         }
         let Some(dst) = route.get("dst") else {
             continue;
@@ -144,9 +158,26 @@ fn direct_routes(sys: &dyn System, dev: &str, ipv4: bool) -> Result<Networks> {
         let (ip, prefix) = parse_network(address, prefix)
             .filter(|(ip, _)| ip.is_ipv4() == ipv4)
             .ok_or("invalid connected route prefix")?;
-        networks.insert((ip, prefix));
+        if on_link(route, dev, ipv4) {
+            // Only the main table supplies candidates. Policy routes can veto them.
+            if route
+                .get("table")
+                .is_none_or(|t| t == "main" || t == "254" || t == 254)
+            {
+                direct.insert((ip, prefix));
+            }
+        } else {
+            // Local and broadcast host entries deliver locally, including on an ordinary LAN.
+            let local_host = prefix == if ipv4 { 32 } else { 128 }
+                && matches!(route["type"].as_str(), Some("local" | "broadcast"))
+                && !has_indirect_hop(route)
+                && route.get("nexthops").is_none();
+            if !local_host {
+                routed.insert((ip, prefix));
+            }
+        }
     }
-    Ok(networks)
+    Ok((direct, routed))
 }
 
 fn private_network(ip: IpAddr, prefix: u8) -> bool {
@@ -222,6 +253,7 @@ fn discover(sys: &dyn System) -> Result<TrustedClients> {
         local_addresses.insert(ip);
     }
     let mut confirmed = Networks::new();
+    let mut routed = Networks::new();
     for ipv4 in [true, false] {
         let mut addresses = local_addresses
             .iter()
@@ -230,7 +262,8 @@ fn discover(sys: &dyn System) -> Result<TrustedClients> {
         if addresses.peek().is_none() {
             continue;
         }
-        let routes = direct_routes(sys, dev, ipv4)?;
+        let (routes, conflicts) = route_networks(sys, dev, ipv4)?;
+        routed.extend(conflicts);
         for ip in addresses {
             if let Some(route) = routes
                 .iter()
@@ -244,17 +277,42 @@ fn discover(sys: &dyn System) -> Result<TrustedClients> {
     if confirmed.is_empty() {
         return fail("no eligible on-link networks");
     }
-    let (private, public): (Networks, Networks) = confirmed
+    let (mut private, public): (Networks, Networks) = confirmed
         .into_iter()
         .partition(|&(ip, prefix)| private_network(ip, prefix));
-    let warning = (!public.is_empty()).then(|| {
+    let mut reasons = Vec::new();
+    private.retain(|&(ip, len)| {
+        if let Some((subnet, prefix)) = routed
+            .iter()
+            .find(|&&(net, prefix)| prefix > len && network(net, len) == Some(ip))
+        {
+            reasons.push(format!(
+                "{ip}/{len} not trusted automatically: contains routed subnet {subnet}/{prefix}"
+            ));
+            return false;
+        }
+        true
+    });
+    if !public.is_empty() {
         let prefixes = public
             .into_iter()
             .map(|(ip, len)| format!("{ip}/{len}"))
             .collect::<Vec<_>>()
             .join(", ");
-        let fallback = if private.is_empty() { "localhost only. " } else { "" };
-        format!("{fallback}{prefixes} not trusted automatically (public network) — use --trusted-clients / KATANA_TRUSTED_CLIENTS to allow")
+        reasons.push(format!(
+            "{prefixes} not trusted automatically (public network)"
+        ));
+    }
+    let warning = (!reasons.is_empty()).then(|| {
+        let fallback = if private.is_empty() {
+            "localhost only. "
+        } else {
+            ""
+        };
+        format!(
+            "{fallback}{} — use --trusted-clients / KATANA_TRUSTED_CLIENTS to allow",
+            reasons.join(". ")
+        )
     });
     Ok(TrustedClients {
         clients: clients(private),

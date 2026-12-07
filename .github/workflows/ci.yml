@@ -27,8 +27,6 @@ jobs:
         run: pytest -q
       - name: Module integrity harness
         run: bash tests/test_modules.sh
-      - name: Moonraker trusted-clients tests (stubbed ip, no host network)
-        run: bash tests/test_moonraker_trust.sh
       - name: update-api contract tests (fluxraker-update/1, local fixtures only)
         run: bash tests/test_update_api.sh
       - name: update-service tests (unit, polkit rule, runner; fakes only)

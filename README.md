@@ -421,7 +421,9 @@ Moonraker allows clients in `[authorization] trusted_clients` to connect without
 authentication. A new KATANA config always trusts `127.0.0.1` and `::1`. It also
 trusts directly connected subnets on the IPv4 default interface when the whole
 route prefix lies in `10.0.0.0/8`, `172.16.0.0/12`, `192.168.0.0/16` or
-`fc00::/7`. The preview lists public prefixes that need an explicit override.
+`fc00::/7`. If a more specific route inside that subnet leads through a
+gateway or off the selected link, KATANA omits the whole subnet. The preview
+names the conflicting route and lists public prefixes that need an explicit override.
 If discovery finds no eligible private subnet, only localhost is trusted.
 
 Use `--dry-run` to see the list. To choose the networks explicitly, pass, for
