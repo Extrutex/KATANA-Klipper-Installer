@@ -8,7 +8,7 @@ FLUXRAKER repository under `docs/update-contract.md`.
 ```toml
 # fluxraker.toml
 [update_manager]
-command = "/home/pi/KATANA/katanaos.sh"
+command = "/home/pi/KATANA-Klipper-Installer/katanaos.sh"
 args = ["update-api"]
 ```
 
