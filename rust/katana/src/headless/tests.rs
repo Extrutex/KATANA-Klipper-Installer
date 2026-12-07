@@ -28,8 +28,10 @@ impl Backend for Recorder {
     fn begin(&self, _: &Options) -> Result<(), String> {
         self.call("lock").map(drop)
     }
-    fn step(&self, o: &Options, step: Step, plan: bool) -> Result<String, String> {
-        self.call(check_name(o, step, plan))
+    fn step(&self, o: &Options, step: Step, plan: bool) -> Result<Check, String> {
+        let name = check_name(o, step, plan);
+        self.call(name)
+            .map(|detail| Check::new(name, true, false, detail))
     }
     fn environment(&self) -> Report {
         let ok = self.call("env-check").is_ok();
@@ -195,7 +197,7 @@ fn standard_apply_publishes_all_three_components_under_the_shared_lock() {
         fn begin(&self, o: &Options) -> Result<(), String> {
             self.native.begin(o)
         }
-        fn step(&self, o: &Options, step: Step, plan: bool) -> Result<String, String> {
+        fn step(&self, o: &Options, step: Step, plan: bool) -> Result<Check, String> {
             self.native.run_component(
                 o,
                 step,

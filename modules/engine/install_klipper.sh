@@ -151,6 +151,7 @@ function katana_rust_core_install() {
         --systemd-dir "$(katana_systemd_dir)" --log-file "${LOG_FILE:-/dev/null}" --json)
     if [[ "$component" == moonraker ]]; then
         args+=(--port "$port" --polkit-dir "$(katana_polkit_dir)")
+        if [[ ${KATANA_TRUSTED_CLIENTS+x} ]]; then args+=(--trusted-clients "$KATANA_TRUSTED_CLIENTS"); fi
     fi
     if [[ "$mode" == "--dry-run" ]]; then
         command="plan-$component"
@@ -316,6 +317,25 @@ EOF
     log_success "Klipper instance '$service_name' ready."
 }
 
+# Print a validated list in config or preview format. An explicit override
+# must be validated even if a previous config will be retained.
+function katana_moonraker_trust() {
+    local mode="$1" helper="${KATANA_ROOT}/katana_core/trusted_clients.py"
+    if command -v python3 >/dev/null && [[ -r "$helper" ]]; then
+        python3 "$helper" "$mode" ${KATANA_TRUSTED_CLIENTS+"$KATANA_TRUSTED_CLIENTS"}
+    elif [[ ${KATANA_TRUSTED_CLIENTS+x} ]]; then
+        echo "Cannot validate KATANA_TRUSTED_CLIENTS without the Python network parser." >&2
+        return 2
+    else
+        local warning="localhost only (network parser unavailable). Edit [authorization] trusted_clients or set --trusted-clients (KATANA_TRUSTED_CLIENTS in Bash)."
+        case "$mode" in
+            plan) printf 'Trusted clients: 127.0.0.1, ::1. Warning: %s\n' "$warning" ;;
+            config) printf 'Warning: %s\n' "$warning" >&2; printf '    %s\n' 127.0.0.1 ::1 ;;
+            validate) return 0 ;;
+        esac
+    fi
+}
+
 function do_install_moonraker() {
     local data_dir="${1:-$HOME/printer_data}"
     local service_name="${2:-moonraker}"
@@ -330,6 +350,8 @@ function do_install_moonraker() {
         return 1
     fi
     
+    if [[ ${KATANA_TRUSTED_CLIENTS+x} ]]; then katana_moonraker_trust validate || return 2; fi
+
     # 1. System Dependencies
     log_info "Installing system dependencies..."
     wait_for_apt_lock
@@ -377,13 +399,14 @@ function do_install_moonraker() {
 
     # 5. Instance Config (moonraker.conf) — regenerate if broken
     # Read-only Rust/Python validation, with basic Bash fallback when unavailable.
-    local moonraker_conf="$data_dir/config/moonraker.conf" conf_rc=0
+    local moonraker_conf="$data_dir/config/moonraker.conf" conf_rc=0 trusted_clients
     if [ -f "$moonraker_conf" ]; then
         katana_moonraker_conf_valid "$moonraker_conf" || conf_rc=$?
         case "$conf_rc" in
             0) ;;
             1)
                 log_warn "Existing moonraker.conf is broken. Regenerating..."
+                trusted_clients="$(katana_moonraker_trust config)" || return 1
                 if ! mv "$moonraker_conf" "${moonraker_conf}.broken.$(date +%s)"; then
                     log_error "Could not preserve the broken Moonraker config. Aborting."
                     return 1
@@ -396,7 +419,8 @@ function do_install_moonraker() {
         esac
     fi
     if [ ! -f "$moonraker_conf" ]; then
-        cat > "$moonraker_conf" <<EOF
+        if [[ "$conf_rc" == 0 ]]; then trusted_clients="$(katana_moonraker_trust config)" || return 1; fi
+        if [[ -e "$moonraker_conf" || -L "$moonraker_conf" ]] || ! (set -C; cat > "$moonraker_conf" <<EOF
 [server]
 host = 0.0.0.0
 port = $port
@@ -404,10 +428,7 @@ klippy_uds_address = $data_dir/comms/klippy.sock
 
 [authorization]
 trusted_clients =
-    127.0.0.1
-    192.168.0.0/16
-    10.0.0.0/8
-    172.16.0.0/12
+$trusted_clients
 cors_domains =
     *://localhost
     *://localhost:*
@@ -424,6 +445,10 @@ enable_object_processing = True
 [update_manager]
 enable_auto_refresh = True
 EOF
+        ); then
+            log_error "Could not create $moonraker_conf."
+            return 1
+        fi
         log_success "moonraker.conf created."
     fi
 

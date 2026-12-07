@@ -417,6 +417,20 @@ before.
 
 ## Security
 
+Moonraker allows clients in `[authorization] trusted_clients` to connect without
+authentication. A new KATANA config always trusts `127.0.0.1` and `::1`. It also
+trusts the on-link IPv4 networks and stable global-scope IPv6 prefixes (ULA and
+GUA) on the interface used by the IPv4 default route. If KATANA cannot identify
+one interface and its networks, it warns and trusts only localhost.
+
+Use `--dry-run` to see the list. To choose the networks explicitly, pass, for
+example, `--trusted-clients 192.0.2.0/24,2001:db8::/64` to `katana install` or
+`katana install-moonraker`. For the Bash installer and its Rust bridge, set
+`KATANA_TRUSTED_CLIENTS` to the same comma-separated CIDRs. Loopback is always
+included. Both paths reject `/0`. Existing installations keep their trust list
+when the installer reuses `moonraker.conf`. To change that list, edit
+`trusted_clients` in the file's `[authorization]` section.
+
 Please do not report vulnerabilities in public issues. See
 [`SECURITY.md`](SECURITY.md) for scope and how to report.
 

@@ -52,7 +52,9 @@ All paths must be absolute. Supply the profile and UI explicitly. Both profiles
 install the services `klipper` and `moonraker` in that order. The `standard`
 profile also installs the selected UI, unless `--ui none` is set. The
 `minimal` profile omits the UI. Omit the three UI-specific paths when there
-is no UI step. Replacing `--dry-run` with `--yes` applies the plan.
+is no UI step. The optional Moonraker `--trusted-clients` argument and the
+per-step trust fields are described under [Moonraker trusted clients](#moonraker-trusted-clients).
+Replacing `--dry-run` with `--yes` applies the plan.
 
 | Exit | Meaning | Output with `--json` |
 |---:|---|---|
@@ -295,6 +297,32 @@ The Bash functions select this backend only with an absolute `KATANA_RUST_BIN`
 Kalico/RatOS variants and the update functions stay in Bash. Destinations come
 from `KATANA_SYSTEMD_DIR` and `KATANA_POLKIT_DIR`, defaulting to
 `/etc/systemd/system` and `/etc/polkit-1`.
+
+### Moonraker trusted clients
+
+For a new config, `install-moonraker` and `install` query
+`ip -j -4 route show default`. All default routes must identify the same
+interface. From `ip -j addr show dev <interface>` the installer derives the
+IPv4 network addresses and global-scope ULA and GUA networks at their
+configured prefix lengths. It skips link-local, temporary and deprecated
+addresses, deduplicates networks and always includes `127.0.0.1` and `::1`.
+Missing or ambiguous routes, empty results, unavailable commands, malformed
+output and query timeouts produce a warning and localhost-only trust.
+
+`--trusted-clients <CIDR[,CIDR...]>` replaces discovery. Use numeric network
+addresses with explicit nonzero prefix lengths and no host bits. Use
+`--trusted-clients 127.0.0.1/32,::1/128` for explicit localhost-only trust.
+Set `KATANA_TRUSTED_CLIENTS` to the same value for the Bash fallback or
+either Bash bridge. The native CLI takes the command-line option directly.
+Existing valid configs keep their current trust list, including when an
+override is supplied. The usual backup and regeneration rules for invalid
+configs still apply.
+
+The text preview names the trusted clients. In JSON, the successful
+`plan_moonraker` or `install_moonraker` check includes a `trusted_clients`
+array for a generated config and a `trust_warning` string when discovery
+falls back to localhost. When reusing a config, the check describes reuse
+and omits both fields.
 
 ## Artifact contents
 

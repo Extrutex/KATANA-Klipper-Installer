@@ -1002,3 +1002,12 @@ Local regression tests cover four follow-up fixes.
   index over loopback within five attempts. Failure triggers rollback. If the
   site changed, rollback preserves the edit and reports the recovery directory.
   An unchanged rerun produces a byte-identical site.
+
+
+### Steps 4 and 5 — Moonraker trusted clients
+
+New configs trust loopback and networks on the IPv4 default interface.
+An ambiguous or unavailable interface leaves only loopback trusted. Both
+install paths preview the result and retain the trust list in reused configs.
+See [Moonraker trusted clients](RUST_BINARIES.md#moonraker-trusted-clients)
+for the native option, Bash override and JSON fields.

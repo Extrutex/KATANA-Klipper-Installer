@@ -2,7 +2,25 @@
 
 use crate::json::Json;
 
+pub struct TrustedClients {
+    pub clients: Vec<String>,
+    pub warning: Option<String>,
+}
+
+impl TrustedClients {
+    pub fn summary(&self) -> String {
+        let mut detail = format!("Trusted clients: {}", self.clients.join(", "));
+        if let Some(reason) = &self.warning {
+            detail.push_str(&format!(". Warning: {reason}"));
+        }
+        detail
+    }
+}
+
+pub const KEPT_TRUST: &str = "Trusted clients: keep existing moonraker.conf settings";
+
 pub struct Check {
+    pub trust: Option<TrustedClients>,
     pub name: &'static str,
     pub ok: bool,
     pub fatal: bool,
@@ -18,6 +36,7 @@ impl Check {
             fatal,
             detail,
             missing: None,
+            trust: None,
         }
     }
 
@@ -33,6 +52,15 @@ impl Check {
                 "missing",
                 Json::Arr(m.iter().map(|s| Json::str(s.clone())).collect()),
             ));
+        }
+        if let Some(trust) = &self.trust {
+            fields.push((
+                "trusted_clients",
+                Json::Arr(trust.clients.iter().cloned().map(Json::str).collect()),
+            ));
+            if let Some(reason) = &trust.warning {
+                fields.push(("trust_warning", Json::str(reason)));
+            }
         }
         Json::Obj(fields)
     }

@@ -1,0 +1,16 @@
+[{
+  "ifname": "lan0",
+  "addr_info": [
+    {"family":"inet6","local":"fd01:2:3:4::82","prefixlen":64,"scope":"global"},
+    {"family":"inet","local":"198.51.100.40","prefixlen":27,"scope":"global","secondary":true},
+    {"family":"inet","local":"192.0.2.82","prefixlen":24,"scope":"global"},
+    {"family":"inet6","local":"2001:db8:0:1::82","prefixlen":56,"scope":"global","dynamic":true},
+    {"family":"inet","local":"192.0.2.83","prefixlen":24,"scope":"global"},
+    {"family":"inet6","local":"2001:db8:1::42","prefixlen":64,"scope":"global","temporary":true},
+    {"family":"inet6","local":"2001:db8:2::42","prefixlen":64,"scope":"global","deprecated":true},
+    {"family":"inet6","local":"2001:db8:3::42","prefixlen":64,"scope":"global","preferred_life_time":0},
+    {"family":"inet6","local":"2001:db8:4::42","prefixlen":64,"scope":"global","flags":["temporary"]},
+    {"family":"inet6","local":"fe80::82","prefixlen":64,"scope":"link"},
+    {"family":"inet","local":"169.254.1.82","prefixlen":16,"scope":"link"}
+  ]
+}]

@@ -2,10 +2,11 @@
 //! `modules/engine/install_klipper.sh` and `core/service_manager.sh`.
 //! Every external program runs through `system::System`; user files are
 //! written directly, system files only through the privileged adapter.
+mod trust;
 use crate::system;
 
 use crate::install_path::{kind, resolved_destination};
-use crate::report::{Check, Report};
+use crate::report::{Check, Report, TrustedClients, KEPT_TRUST};
 use rustix::fs::{renameat_with, RenameFlags, CWD};
 use sha2::{Digest, Sha256};
 use std::collections::BTreeMap;
@@ -157,6 +158,7 @@ pub struct Options {
     systemd_dir: PathBuf,
     polkit_dir: Option<PathBuf>,
     port: Option<u16>,
+    trusted_clients: Option<Vec<String>>,
     log_file: PathBuf,
     pub dry_run: bool,
     pub json: bool,
@@ -213,7 +215,9 @@ impl Options {
                 "--json" | "--dry-run" | "--yes" => "",
                 "--home" | "--data-dir" | "--service" | "--user" | "--systemd-dir"
                 | "--log-file" => take(&mut args, flag)?,
-                "--port" | "--polkit-dir" if moonraker => take(&mut args, flag)?,
+                "--port" | "--polkit-dir" | "--trusted-clients" if moonraker => {
+                    take(&mut args, flag)?
+                }
                 _ => return Err(format!("unknown option: {flag}")),
             };
             if flags.insert(flag.as_str(), value).is_some() {
@@ -270,6 +274,10 @@ impl Options {
             service: service.to_owned(),
             user: user.to_owned(),
             systemd_dir: path("--systemd-dir")?,
+            trusted_clients: flags
+                .get("--trusted-clients")
+                .map(|v| trust::explicit(v))
+                .transpose()?,
             polkit_dir,
             port,
             log_file: log_path(required("--log-file")?)?,
@@ -532,8 +540,9 @@ impl Options {
             .replace("{{DATA_DIR}}", path_str(&self.data_dir));
         format!("{}\n", text.trim_end_matches('\n'))
     }
-    fn moonraker_conf(&self) -> String {
+    fn moonraker_conf(&self, trust: &TrustedClients) -> String {
         MOONRAKER_CONF
+            .replace("{{TRUSTED_CLIENTS}}", &trust.clients.join("\n    "))
             .replace("{{PORT}}", &self.port.unwrap_or_default().to_string())
             .replace("{{DATA_DIR}}", path_str(&self.data_dir))
     }
@@ -1473,7 +1482,13 @@ impl Transaction<'_> {
         }
     }
 
-    fn configure(&mut self, conf: &Conf, now: u64, warnings: &mut Vec<String>) -> Result<String> {
+    fn configure(
+        &mut self,
+        conf: &Conf,
+        trust: Option<&TrustedClients>,
+        now: u64,
+        warnings: &mut Vec<String>,
+    ) -> Result<String> {
         let o = self.o;
         let config = o.config_path();
         if matches!(conf, Conf::Keep) {
@@ -1481,7 +1496,7 @@ impl Transaction<'_> {
         }
         let content = match o.component {
             Component::Klipper => PRINTER_CFG.to_owned(),
-            Component::Moonraker => o.moonraker_conf(),
+            Component::Moonraker => o.moonraker_conf(trust.ok_or("missing Moonraker trust list")?),
         }
         .into_bytes();
         let mut staged = tempfile::Builder::new()
@@ -1727,14 +1742,27 @@ fn pip(env: &Path) -> Cmd {
     ])
 }
 
-fn install(o: &Options, sys: &dyn System, overwrite: bool, now: u64) -> Result<String> {
+fn install(
+    o: &Options,
+    sys: &dyn System,
+    overwrite: bool,
+    now: u64,
+) -> Result<(String, Option<TrustedClients>)> {
     let c = o.component;
     if !o.yes && !o.dry_run {
         return fail("installation requires --yes");
     }
     let plan = inspect(o, sys, overwrite)?;
+    let select_trust = |plan: &Plan| -> Result<Option<TrustedClients>> {
+        let trust = (c == Component::Moonraker && !matches!(plan.conf, Conf::Keep))
+            .then(|| trust::select(sys, o.trusted_clients.as_deref()));
+        if system::interrupted() {
+            return fail("installation cancelled");
+        }
+        Ok(trust)
+    };
     if o.dry_run {
-        return Ok(describe(o, &plan));
+        return Ok((describe(o, &plan), select_trust(&plan)?));
     }
     // One install per home at a time; the web UI installer takes the same lock.
     let home = crate::install_path::home_directory(&o.home, o.held_home.as_ref())?;
@@ -1747,6 +1775,7 @@ fn install(o: &Options, sys: &dyn System, overwrite: bool, now: u64) -> Result<S
         },
     )?;
     let plan = inspect(o, sys, overwrite)?;
+    let trust = select_trust(&plan)?;
     sys.open_log(&check_log_destination(o)?)?;
     let mut warnings = Vec::new();
 
@@ -1910,7 +1939,7 @@ fn install(o: &Options, sys: &dyn System, overwrite: bool, now: u64) -> Result<S
         config: None,
     };
     let activation = (|| -> Result<String> {
-        let conf_note = tx.configure(&plan.conf, now, &mut warnings)?;
+        let conf_note = tx.configure(&plan.conf, trust.as_ref(), now, &mut warnings)?;
         for dir in &plan.polkit_dirs {
             if entry_kind(sys, dir)? != EntryKind::Directory {
                 record_changes(|| {
@@ -2033,7 +2062,7 @@ fn install(o: &Options, sys: &dyn System, overwrite: bool, now: u64) -> Result<S
     if !warnings.is_empty() {
         detail.push_str(&format!("; warnings: {}", warnings.join("; ")));
     }
-    Ok(detail)
+    Ok((detail, trust))
 }
 
 pub fn run_command(o: &Options) -> Report {
@@ -2054,21 +2083,31 @@ pub fn run_command(o: &Options) -> Report {
     )
 }
 
-fn report(o: &Options, outcome: Result<String>) -> Report {
+fn report(o: &Options, outcome: Result<(String, Option<TrustedClients>)>) -> Report {
     let name = match (o.component, o.dry_run) {
         (Component::Klipper, false) => "install_klipper",
         (Component::Klipper, true) => "plan_klipper",
         (Component::Moonraker, false) => "install_moonraker",
         (Component::Moonraker, true) => "plan_moonraker",
     };
-    let ok = outcome.is_ok();
+    let check = match outcome {
+        Ok((mut detail, trust)) => {
+            if o.component == Component::Moonraker {
+                detail.push_str("; ");
+                detail.push_str(
+                    &trust
+                        .as_ref()
+                        .map_or_else(|| KEPT_TRUST.into(), TrustedClients::summary),
+                );
+            }
+            let mut check = Check::new(name, true, false, detail);
+            check.trust = trust;
+            check
+        }
+        Err(e) => Check::new(name, false, true, e.to_string()),
+    };
     Report {
-        checks: vec![Check::new(
-            name,
-            ok,
-            !ok,
-            outcome.unwrap_or_else(|e| e.to_string()),
-        )],
+        checks: vec![check],
     }
 }
 

@@ -11,7 +11,7 @@ use std::time::Duration;
 pub const HELP: &str = "\
 Usage: katana install --profile minimal|standard --ui mainsail|fluidd|horizon|none
        --home DIR --data-dir DIR --user NAME --port N --systemd-dir DIR
-       --polkit-dir DIR --log-file PATH [--dry-run] [--yes] [--json]
+       --polkit-dir DIR --log-file PATH [--trusted-clients CIDR[,CIDR...]] [--dry-run] [--yes] [--json]
        For a selected UI: --versions-file PATH --nginx-dir DIR --nginx-log-dir DIR
 Exit codes: 0 complete or plan ready, 1 blocked or failed, 2 usage, 3 missing --yes.
 ";
@@ -49,7 +49,7 @@ impl Options {
             let target = match flag {
                 "--dry-run" | "--yes" | "--json" => continue,
                 "--home" | "--data-dir" | "--user" | "--systemd-dir" | "--log-file" => &mut common,
-                "--port" | "--polkit-dir" => &mut moon,
+                "--port" | "--polkit-dir" | "--trusted-clients" => &mut moon,
                 "--versions-file" | "--nginx-dir" | "--nginx-log-dir" | "--ui" | "--profile" => {
                     &mut web
                 }
@@ -164,7 +164,7 @@ enum Step {
 trait Backend {
     fn check_sudo(&self) -> Result<(), String>;
     fn begin(&self, o: &Options) -> Result<(), String>;
-    fn step(&self, options: &Options, step: Step, plan: bool) -> Result<String, String>;
+    fn step(&self, options: &Options, step: Step, plan: bool) -> Result<Check, String>;
     fn environment(&self) -> Report;
     fn install_missing(&self, packages: &[&str]) -> Result<(), String>;
 }
@@ -266,7 +266,7 @@ impl Native {
         plan: bool,
         core_install: impl FnOnce(&core::Options) -> Report,
         ui_install: impl FnOnce(&install_ui::Options) -> Report,
-    ) -> Result<String, String> {
+    ) -> Result<Check, String> {
         let core_destinations = check_layout(o)?;
         let report = match step {
             Step::Ui => {
@@ -306,7 +306,7 @@ impl Native {
                     });
                     c.detail.push_str(&format!("; {detail}"));
                 }
-                Ok(c.detail)
+                Ok(c)
             }
             (Some(c), None) if c.detail == "BLOCKED: no released version pinned" => {
                 Err("no pinned release".into())
@@ -339,7 +339,7 @@ impl Backend for Native {
         Ok(())
     }
 
-    fn step(&self, o: &Options, step: Step, plan: bool) -> Result<String, String> {
+    fn step(&self, o: &Options, step: Step, plan: bool) -> Result<Check, String> {
         self.run_component(o, step, plan, core::run_command, install_ui::run)
     }
 
@@ -450,10 +450,17 @@ struct Outcome {
 
 impl Outcome {
     fn record(&mut self, name: &'static str, result: Result<String, String>) -> bool {
+        self.record_step(
+            name,
+            result.map(|detail| Check::new(name, true, false, detail)),
+        )
+    }
+
+    fn record_step(&mut self, name: &'static str, result: Result<Check, String>) -> bool {
         let ok = result.is_ok();
         self.report
             .checks
-            .push(Check::new(name, ok, !ok, result.unwrap_or_else(|e| e)));
+            .push(result.unwrap_or_else(|e| Check::new(name, false, true, e)));
         if !ok {
             self.code = 1;
         }
@@ -538,12 +545,19 @@ fn execute(o: &Options, backend: &dyn Backend) -> Outcome {
                 .unwrap_or_default();
             out.stdout
                 .push(format!("    {}. {label}{reason}", index + 1));
+            if let (Step::Moonraker, Ok(check)) = (step, &result) {
+                let trust = check
+                    .trust
+                    .as_ref()
+                    .map_or_else(|| crate::report::KEPT_TRUST.into(), |t| t.summary());
+                out.stdout.push(format!("       {trust}"));
+            }
         } else if let Err(e) = &result {
             out.stderr.push(format!(
                 "KATANA: step '{label}' is BLOCKED: {e} — nothing installed."
             ));
         }
-        if !out.record(check_name(o, step, true), result) && !o.dry_run {
+        if !out.record_step(check_name(o, step, true), result) && !o.dry_run {
             return out;
         }
     }
@@ -581,10 +595,10 @@ fn execute(o: &Options, backend: &dyn Backend) -> Outcome {
                 format!("KATANA: step '{label}' failed."),
             ]);
         }
-        if let Ok(detail) = &result {
-            out.stdout.push(detail.clone());
+        if let Ok(check) = &result {
+            out.stdout.push(check.detail.clone());
         }
-        if !out.record(check_name(o, step, false), result) {
+        if !out.record_step(check_name(o, step, false), result) {
             return out;
         }
     }

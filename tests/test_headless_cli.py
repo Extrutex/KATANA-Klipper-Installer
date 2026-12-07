@@ -31,6 +31,9 @@ EXIT_UNCONFIRMED = 3
 
 @pytest.fixture(autouse=True)
 def stub_sudo(tmp_path, monkeypatch):
+    ip = tmp_path / "ip"
+    ip.write_text('#!/bin/sh\necho "[]"\n')
+    ip.chmod(0o755)
     sudo = tmp_path / "sudo"
     sudo.write_text('#!/bin/sh\n[ "$*" = "-n -k true" ]\n')
     sudo.chmod(0o755)

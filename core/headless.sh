@@ -129,7 +129,7 @@ headless_print_plan() {
     fi
     headless_log "  steps:"
     local step=0 blocked=0 reason
-    local component sudo_reason
+    local component sudo_reason trust conf="$HOME/printer_data/config/moonraker.conf" conf_rc=0
     sudo_reason="$(headless_sudo_blocked_reason)"
     for component in $components; do
         [[ "$component" == "ui" && "$ui" == "none" ]] && continue
@@ -139,11 +139,22 @@ headless_print_plan() {
             component="$ui"
             [[ -n "$reason" ]] || reason="$(headless_ui_blocked_reason "$ui")"
         fi
+        if [[ "$component" == moonraker && -z "$reason" ]]; then
+            if [[ -f "$conf" ]]; then katana_moonraker_conf_valid "$conf" || conf_rc=$?; fi
+            if [[ -f "$conf" && "$conf_rc" == 0 ]]; then
+                trust="Trusted clients: keep existing moonraker.conf settings"
+            elif [[ "$conf_rc" -gt 1 ]]; then
+                reason="could not validate moonraker.conf"
+            else
+                trust="$(katana_moonraker_trust plan)" || reason="could not resolve trusted clients"
+            fi
+        fi
         if [[ -n "$reason" ]]; then
             headless_log "    $step. $component   BLOCKED: $reason"
             blocked=1
         else
             headless_log "    $step. $component"
+            if [[ "$component" == moonraker ]]; then headless_log "       $trust"; fi
         fi
     done
     [[ $step -eq 0 ]] && headless_log "    (nothing to do)"
@@ -313,6 +324,7 @@ headless_rust_install() {
         --data-dir "$HOME/printer_data" --user "$user" --port 7125
         --systemd-dir "${KATANA_SYSTEMD_DIR:-/etc/systemd/system}"
         --polkit-dir "${KATANA_POLKIT_DIR:-/etc/polkit-1}" --log-file "$LOG_FILE")
+    if [[ ${KATANA_TRUSTED_CLIENTS+x} ]]; then args+=(--trusted-clients "$KATANA_TRUSTED_CLIENTS"); fi
     if [[ "$profile" == standard && "$ui" != none ]]; then
         args+=(--versions-file "$KATANA_ROOT/configs/ui_versions.conf"
             --nginx-dir "${KATANA_NGINX_DIR:-/etc/nginx}"
@@ -397,6 +409,8 @@ run_headless_install() {
         fi
         return "$native_status"
     fi
+
+    if [[ ${KATANA_TRUSTED_CLIENTS+x} ]]; then katana_moonraker_trust validate || return $KATANA_EXIT_USAGE; fi
 
     if [[ "$dry_run" == "1" ]]; then
         if headless_print_plan "$profile" "$ui"; then
