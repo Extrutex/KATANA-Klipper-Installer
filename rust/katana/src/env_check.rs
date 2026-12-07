@@ -2,10 +2,10 @@
 //! Dieses Modul meldet nur; es installiert nie etwas. Der Aufrufer entscheidet.
 
 use crate::report::{Check, Report};
-use std::io::ErrorKind;
+use crate::system::{Cmd, Host, System};
 use std::net::{TcpStream, ToSocketAddrs};
 use std::path::Path;
-use std::process::{Command, Stdio};
+
 use std::time::Duration;
 
 pub const REQUIRED_BINARIES: &[&str] = &[
@@ -139,15 +139,37 @@ pub fn check_connectivity(
 }
 
 fn tcp_connect(host: &str, port: u16) -> Result<(), String> {
-    let addrs = (host, port).to_socket_addrs().map_err(|e| e.to_string())?;
-    let mut last = "no address".to_string();
-    for addr in addrs {
-        match TcpStream::connect_timeout(&addr, CONNECT_TIMEOUT) {
-            Ok(_) => return Ok(()),
-            Err(e) => last = e.to_string(),
-        }
+    // The resolver itself has no portable deadline. Bound the total wait,
+    // including DNS and every address, before trying the next host.
+    if crate::system::interrupted() {
+        return Err("connectivity probe cancelled".into());
     }
-    Err(last)
+    let host = host.to_owned();
+    let (send, receive) = std::sync::mpsc::sync_channel(1);
+    let deadline = std::time::Instant::now() + CONNECT_TIMEOUT;
+    std::thread::spawn(move || {
+        let result = (|| {
+            let addrs = (host.as_str(), port)
+                .to_socket_addrs()
+                .map_err(|e| e.to_string())?;
+            let mut last = String::from("no address");
+            for addr in addrs {
+                let remaining = deadline.saturating_duration_since(std::time::Instant::now());
+                if remaining.is_zero() {
+                    return Err("connectivity probe timed out".into());
+                }
+                match TcpStream::connect_timeout(&addr, remaining) {
+                    Ok(_) => return Ok(()),
+                    Err(e) => last = e.to_string(),
+                }
+            }
+            Err(last)
+        })();
+        let _ = send.send(result);
+    });
+    receive
+        .recv_timeout(CONNECT_TIMEOUT)
+        .map_err(|e| e.to_string())?
 }
 
 /// Nicht fatal: ungesyncte Uhr bricht SSL/APT, `timedatectl` kann aber fehlen.
@@ -238,19 +260,16 @@ pub fn check_apt_packages(required: &[&str], status: &dyn Fn(&str) -> CmdResult)
 }
 
 fn run(cmd: &str, args: &[&str]) -> CmdResult {
-    let out = Command::new(cmd)
-        .args(args)
-        .stdin(Stdio::null())
-        .stderr(Stdio::null())
-        .output()
-        .map_err(|e| match e.kind() {
-            ErrorKind::NotFound => "not found".to_string(),
-            _ => e.to_string(),
-        })?;
-    Ok((
-        out.status.success(),
-        String::from_utf8_lossy(&out.stdout).into_owned(),
-    ))
+    if crate::system::interrupted() {
+        return Err("environment check cancelled".into());
+    }
+    let out = Host::new(true)
+        .exec(
+            &Cmd::new(cmd, Duration::from_secs(10)).args(args.iter().copied()),
+            true,
+        )
+        .map_err(|e| e.to_string())?;
+    Ok((out.status.success(), out.stdout))
 }
 
 pub fn run_all() -> Report {
@@ -267,7 +286,15 @@ pub fn run_all() -> Report {
         ),
         check_connectivity(CONNECTIVITY_HOSTS, &tcp_connect),
         check_time_sync(
-            run("timedatectl", &["show", "-p", "NTPSynchronized", "--value"]).map(|(_, o)| o),
+            run("timedatectl", &["show", "-p", "NTPSynchronized", "--value"]).and_then(
+                |(ok, output)| {
+                    if ok {
+                        Ok(output)
+                    } else {
+                        Err("timedatectl failed".into())
+                    }
+                },
+            ),
         ),
         check_binaries(REQUIRED_BINARIES, &|b| find_in_path(b, &path_var)),
         check_apt_packages(REQUIRED_APT_PACKAGES, &|p| {

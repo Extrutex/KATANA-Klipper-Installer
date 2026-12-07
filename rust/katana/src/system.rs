@@ -1,6 +1,6 @@
 //! External programs run through one adapter. Every command carries its own
 //! deadline; a timeout or a non-zero exit is an error, never a success.
-use super::{fail, Result};
+use crate::install_klipper::{fail, Result};
 use std::cell::{Cell, RefCell};
 use std::ffi::OsString;
 use std::fs::File;
@@ -13,9 +13,11 @@ use std::time::{Duration, Instant};
 
 // The CLI runs a single installer. The handler only records the request so
 // the normal command loop can reap the child and unwind the transaction.
+static INTERRUPTED: AtomicBool = AtomicBool::new(false);
 static CANCELLED: AtomicBool = AtomicBool::new(false);
 
 extern "C" fn cancel(_: libc::c_int) {
+    INTERRUPTED.store(true, Ordering::Relaxed);
     CANCELLED.store(true, Ordering::Relaxed);
 }
 
@@ -38,14 +40,24 @@ thread_local! {
 }
 
 pub fn record_changes(apply: impl FnOnce() -> Result<()>) -> Result<()> {
+    finish_change(apply).and(check_cancelled())
+}
+
+pub fn interrupted() -> bool {
+    INTERRUPTED.load(Ordering::Relaxed)
+}
+
+// A bounded filesystem command may already have published its change when
+// the signal arrives. Let its caller record ownership before the next check.
+pub fn finish_change(apply: impl FnOnce() -> Result<()>) -> Result<()> {
     check_cancelled()?;
     let previous = RECORDING.replace(true);
     let result = apply();
     RECORDING.set(previous);
-    result.and(check_cancelled())
+    result
 }
 
-fn check_cancelled() -> Result<()> {
+pub fn check_cancelled() -> Result<()> {
     if !RECORDING.get() && CANCELLED.swap(false, Ordering::Relaxed) {
         return fail("installation cancelled");
     }
@@ -166,6 +178,13 @@ pub struct Host {
 }
 
 impl Host {
+    pub fn new(noninteractive: bool) -> Self {
+        Self {
+            noninteractive,
+            log: RefCell::new(None),
+        }
+    }
+
     fn sink(&self) -> Stdio {
         match self.log.borrow().as_ref().map(File::try_clone) {
             Some(Ok(file)) => Stdio::from(file),
@@ -201,9 +220,71 @@ fn stop(child: &mut Child, group: bool, term_grace: Duration) {
     let _ = child.wait();
 }
 
+pub fn wait_for(
+    child: &mut Child,
+    group: bool,
+    timeout: Duration,
+    term_grace: Duration,
+    label: &str,
+    finished: impl Fn() -> bool,
+) -> Result<ExitStatus> {
+    let deadline = Instant::now() + timeout;
+    loop {
+        if let Err(e) = check_cancelled() {
+            stop(child, group, term_grace);
+            return Err(e);
+        }
+        if let Some(status) = child.try_wait()? {
+            if finished() {
+                return Ok(status);
+            }
+        }
+        if Instant::now() >= deadline {
+            stop(child, group, term_grace);
+            return fail(format!("{label} timed out after {} s", timeout.as_secs()));
+        }
+        std::thread::sleep(
+            Duration::from_millis(100).min(deadline.saturating_duration_since(Instant::now())),
+        );
+    }
+}
+
+/// Keep the process group under supervision while a worker consumes binary
+/// output. A descendant holding the pipe open is subject to the same deadline.
+pub fn stream<T: Send + 'static>(
+    command: &mut Command,
+    timeout: Duration,
+    read: impl FnOnce(std::process::ChildStdout, Option<std::process::ChildStderr>) -> std::io::Result<T>
+        + Send
+        + 'static,
+) -> Result<(ExitStatus, T)> {
+    check_cancelled()?;
+    let mut child = {
+        #[cfg(test)]
+        let _guard = crate::INSTALL_FD_GUARD.write().unwrap();
+        command
+            .process_group(0)
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .spawn()?
+    };
+    let stdout = child.stdout.take().ok_or("missing child stdout")?;
+    let stderr = child.stderr.take();
+    let worker = std::thread::spawn(move || read(stdout, stderr));
+    let status = wait_for(
+        &mut child,
+        true,
+        timeout,
+        Duration::from_secs(1),
+        &command.get_program().to_string_lossy(),
+        || worker.is_finished(),
+    )?;
+    Ok((status, worker.join().map_err(|_| "output reader failed")??))
+}
+
 impl System for Host {
     fn open_log(&self, path: &Path) -> Result<()> {
-        *self.log.borrow_mut() = Some(super::open_log(path)?);
+        *self.log.borrow_mut() = Some(crate::install_klipper::open_log(path)?);
         Ok(())
     }
 
@@ -214,7 +295,7 @@ impl System for Host {
     fn exec(&self, cmd: &Cmd, capture: bool) -> Result<Output> {
         check_cancelled()?;
         let grace = if cmd.privileged { 30 } else { 0 };
-        let deadline = Instant::now() + cmd.timeout + Duration::from_secs(grace);
+        let timeout = cmd.timeout + Duration::from_secs(grace);
         let mut command = if cmd.privileged {
             let mut c = Command::new("sudo");
             if self.noninteractive {
@@ -251,37 +332,27 @@ impl System for Host {
         let reader = child.stdout.take().map(|mut out| {
             std::thread::spawn(move || {
                 let mut text = Vec::new();
-                let _ = (&mut out).take(capture_limit).read_to_end(&mut text);
-                let _ = std::io::copy(&mut out, &mut std::io::sink());
-                text
+                (&mut out).take(capture_limit).read_to_end(&mut text)?;
+                std::io::copy(&mut out, &mut std::io::sink())?;
+                Ok::<_, std::io::Error>(text)
             })
         });
-        if let (Some(data), Some(mut stdin)) = (&cmd.input, child.stdin.take()) {
-            // A failed write shows up as the command's own failure status.
-            let _ = stdin.write_all(data);
-        }
-        let status = loop {
-            if let Err(e) = check_cancelled() {
-                stop(&mut child, !cmd.privileged, cmd.term_grace);
-                return Err(e);
-            }
-            if let Some(status) = child.try_wait()? {
-                if reader.as_ref().is_none_or(|r| r.is_finished()) {
-                    break status;
-                }
-            }
-            if Instant::now() >= deadline {
-                stop(&mut child, !cmd.privileged, cmd.term_grace);
-                return fail(format!(
-                    "{} timed out after {} s",
-                    cmd.label(),
-                    cmd.timeout.as_secs()
-                ));
-            }
-            std::thread::sleep(
-                Duration::from_millis(100).min(deadline.saturating_duration_since(Instant::now())),
-            );
-        };
+        let writer = child
+            .stdin
+            .take()
+            .zip(cmd.input.clone())
+            .map(|(mut stdin, data)| std::thread::spawn(move || stdin.write_all(&data)));
+        let status = wait_for(
+            &mut child,
+            !cmd.privileged,
+            timeout,
+            cmd.term_grace,
+            &cmd.label(),
+            || {
+                reader.as_ref().is_none_or(|r| r.is_finished())
+                    && writer.as_ref().is_none_or(|w| w.is_finished())
+            },
+        )?;
         // timeout(1) reports an expired deadline as 124 (137 after KILL).
         if cmd.privileged && matches!(status.code(), Some(124 | 137)) {
             return fail(format!(
@@ -299,9 +370,13 @@ impl System for Host {
         if let Some(signal) = status.signal() {
             return fail(format!("{} was killed by signal {signal}", cmd.label()));
         }
-        let stdout = reader
-            .map(|r| r.join().unwrap_or_default())
-            .unwrap_or_default();
+        if let Some(writer) = writer {
+            writer.join().map_err(|_| "input writer failed")??;
+        }
+        let stdout = match reader {
+            Some(r) => r.join().map_err(|_| "output reader failed")??,
+            None => Vec::new(),
+        };
         Ok(Output {
             status,
             stdout: String::from_utf8_lossy(&stdout).into_owned(),

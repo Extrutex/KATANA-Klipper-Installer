@@ -7,7 +7,8 @@ use std::fs::{self, File, Permissions};
 use std::io::{self, Read, Seek, SeekFrom};
 use std::os::unix::fs::PermissionsExt;
 use std::path::Path;
-use std::process::{Command, Stdio};
+use std::process::Command;
+use std::time::Duration;
 use tempfile::TempDir;
 
 const ARCHIVE_LIMIT: u64 = 128 << 20;
@@ -18,7 +19,7 @@ const SUM_LIMIT: u64 = 4096;
 pub struct Pin {
     pub version: String,
     url: String,
-    sha: String,
+    pub(super) sha: String,
 }
 
 fn digest_valid(value: &str) -> bool {
@@ -99,7 +100,8 @@ pub struct Curl;
 impl Download for Curl {
     fn fetch(&self, url: &str, dest: &Path, limit: u64) -> Result<()> {
         let mut output = File::create_new(dest)?;
-        let mut child = Command::new("curl")
+        let mut command = Command::new("curl");
+        command
             .args([
                 "--disable",
                 "--globoff",
@@ -120,24 +122,12 @@ impl Download for Curl {
             ])
             .arg(limit.to_string())
             .arg("--")
-            .arg(url)
-            .stdin(Stdio::null())
-            .stdout(Stdio::piped())
-            .spawn()?;
-        // Older curl versions only enforce --max-filesize for known lengths.
-        let copied = io::copy(
-            &mut child
-                .stdout
-                .take()
-                .ok_or("missing curl stdout")?
-                .take(limit + 1),
-            &mut output,
-        );
-        if !matches!(copied, Ok(n) if n <= limit) {
-            let _ = child.kill();
-        }
-        let status = child.wait()?;
-        if copied? > limit {
+            .arg(url);
+        let (status, copied) =
+            crate::system::stream(&mut command, Duration::from_secs(610), move |stdout, _| {
+                io::copy(&mut stdout.take(limit + 1), &mut output)
+            })?;
+        if copied > limit {
             return fail("download exceeds size limit");
         }
         if !status.success() {
@@ -209,7 +199,8 @@ pub fn prepare(pin: &Pin, ui: &str, stage: &Path, download: &dyn Download) -> Re
     }
 
     let payload = stage.join("payload");
-    extract(archive, &payload, ENTRY_LIMIT, EXPANDED_LIMIT)?;
+    extract(archive, &payload, ENTRY_LIMIT, EXPANDED_LIMIT)
+        .map_err(|e| format!("corrupt or unsafe archive: {e}"))?;
     if !payload.join("index.html").is_file() {
         return fail("bundle contains no index.html");
     }
@@ -335,6 +326,9 @@ pub(super) fn extract(
         let entry = archive.by_index_data(i)?;
         let name = entry.name()?;
         let kind = entry.unix_mode().unwrap_or(0) & 0o170000;
+        if kind == 0o120000 {
+            return fail("unsafe ZIP entry: symlinks are forbidden");
+        }
         if entry.enclosed_name().is_none()
             || name.contains(['\\', ':'])
             || name.len() > 4096

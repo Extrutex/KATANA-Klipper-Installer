@@ -1,0 +1,221 @@
+use super::*;
+use std::cell::RefCell;
+
+#[derive(Default)]
+struct Recorder {
+    calls: RefCell<Vec<String>>,
+    failure: Option<&'static str>,
+    missing: bool,
+    malformed: bool,
+}
+
+impl Recorder {
+    fn call(&self, name: &str) -> Result<String, String> {
+        self.calls.borrow_mut().push(name.to_owned());
+        if self.failure == Some(name) {
+            Err(format!("{name} error"))
+        } else {
+            Ok(format!("{name} ok"))
+        }
+    }
+}
+
+impl Backend for Recorder {
+    fn begin(&self, _: &Options) -> Result<(), String> {
+        self.call("lock").map(drop)
+    }
+    fn step(&self, o: &Options, step: Step, plan: bool) -> Result<String, String> {
+        self.call(check_name(o, step, plan))
+    }
+    fn environment(&self) -> Report {
+        let ok = self.call("env-check").is_ok();
+        let mut deps = Check::new("binaries", !self.missing, false, "tool check".into());
+        deps.missing = Some(if self.missing {
+            vec!["git".into()]
+        } else {
+            vec![]
+        });
+        let mut checks: Vec<_> = ["not_root", "os", "disk_space", "time_sync"]
+            .into_iter()
+            .map(|name| Check::new(name, true, false, "fixture".into()))
+            .collect();
+        let mut packages = Check::new("apt_packages", true, false, "fixture".into());
+        packages.missing = Some(Vec::new());
+        checks.extend([
+            Check::new("connectivity", ok, !ok, "fixture".into()),
+            deps,
+            packages,
+        ]);
+        if self.malformed {
+            checks.retain(|c| c.name != "disk_space");
+        }
+        Report { checks }
+    }
+    fn install_missing(&self, packages: &[&str]) -> Result<(), String> {
+        assert_eq!(packages, ["git"]);
+        self.call("apt").map(drop)
+    }
+}
+
+fn options() -> Options {
+    let args = "--profile standard --ui mainsail --home /fixture/home --data-dir /fixture/data --user pi --port 7125 --systemd-dir /fixture/systemd --polkit-dir /fixture/polkit --log-file /fixture/log --nginx-dir /fixture/nginx --nginx-log-dir /fixture/logs --versions-file /fixture/pins --yes";
+    Options::parse(
+        &args
+            .split_whitespace()
+            .map(str::to_string)
+            .collect::<Vec<_>>(),
+    )
+    .unwrap()
+}
+
+#[test]
+fn stops_at_the_first_failed_boundary_and_only_completes_after_the_last_step() {
+    let calls = [
+        "lock",
+        "plan_mainsail",
+        "plan_klipper",
+        "plan_moonraker",
+        "env-check",
+        "apt",
+        "install_klipper",
+        "install_moonraker",
+        "install_mainsail",
+    ];
+    for end in 0..=calls.len() {
+        let backend = Recorder {
+            failure: calls.get(end).copied(),
+            missing: true,
+            ..Default::default()
+        };
+        let result = execute(&options(), &backend);
+        let success = end == calls.len();
+        assert_eq!(*backend.calls.borrow(), calls[..(end + 1).min(calls.len())]);
+        assert_eq!(result.code, u8::from(!success));
+        assert_eq!(result.report.ready(), success);
+        assert_eq!(
+            result
+                .stdout
+                .iter()
+                .any(|line| line.ends_with("install complete.")),
+            success
+        );
+        if calls.get(end) == Some(&"install_klipper") {
+            assert!(result
+                .stderr
+                .iter()
+                .any(|s| s.contains("step 'klipper' aborted")));
+            assert!(result
+                .stderr
+                .iter()
+                .any(|s| s.contains("step 'klipper' failed")));
+        }
+    }
+}
+
+#[test]
+fn preview_collects_all_blockers_without_host_preflight_or_installation() {
+    let mut o = options();
+    o.dry_run = true;
+    o.yes = false;
+    let backend = Recorder {
+        failure: Some("plan_klipper"),
+        ..Default::default()
+    };
+    let result = execute(&o, &backend);
+    assert_eq!(result.code, 1);
+    assert_eq!(
+        *backend.calls.borrow(),
+        ["plan_klipper", "plan_moonraker", "plan_mainsail"]
+    );
+    assert!(result
+        .stdout
+        .contains(&"    1. klipper   BLOCKED: plan_klipper error".into()));
+}
+
+#[test]
+fn incomplete_preflight_cannot_provision_missing_packages() {
+    let backend = Recorder {
+        malformed: true,
+        missing: true,
+        ..Default::default()
+    };
+    let result = execute(&options(), &backend);
+    assert_eq!(result.code, 1);
+    assert_eq!(result.report.fatal_checks(), ["environment"]);
+    assert_eq!(backend.calls.borrow().last().unwrap(), "env-check");
+}
+
+#[test]
+fn refusal_never_enters_a_backend() {
+    let mut o = options();
+    o.yes = false;
+    let backend = Recorder::default();
+    let result = execute(&o, &backend);
+    assert_eq!(result.code, 3);
+    assert!(backend.calls.borrow().is_empty());
+}
+
+#[test]
+fn standard_apply_publishes_all_three_components_under_the_shared_lock() {
+    struct Prefix {
+        native: Native,
+        ui: install_ui::tests::Fixture,
+    }
+    impl Backend for Prefix {
+        fn begin(&self, o: &Options) -> Result<(), String> {
+            self.native.begin(o)
+        }
+        fn step(&self, o: &Options, step: Step, plan: bool) -> Result<String, String> {
+            self.native.run_component(
+                o,
+                step,
+                plan,
+                |opts| core::tests::recorded_install(opts, self.ui.root()),
+                |opts| self.ui.recorded_install(opts),
+            )
+        }
+        fn environment(&self) -> Report {
+            Recorder::default().environment()
+        }
+        fn install_missing(&self, _: &[&str]) -> Result<(), String> {
+            panic!("unexpected package installation")
+        }
+    }
+    let prefix = Prefix {
+        native: Native::default(),
+        ui: install_ui::tests::Fixture::new("mainsail"),
+    };
+    let root = prefix.ui.root();
+    std::fs::create_dir(root.join("systemd")).unwrap();
+    let mut args: Vec<String> = "--profile standard --ui mainsail --user pi --port 7125 --yes"
+        .split_whitespace()
+        .map(str::to_string)
+        .collect();
+    for (flag, path) in [
+        ("--home", "home"),
+        ("--data-dir", "data"),
+        ("--systemd-dir", "systemd"),
+        ("--polkit-dir", "polkit"),
+        ("--nginx-dir", "nginx"),
+        ("--nginx-log-dir", "logs"),
+        ("--versions-file", "ui_versions.conf"),
+        ("--log-file", "install.log"),
+    ] {
+        args.extend([flag.into(), root.join(path).to_str().unwrap().into()]);
+    }
+    let result = execute(&Options::parse(&args).unwrap(), &prefix);
+    assert_eq!(result.code, 0, "{:?}", result.stderr);
+    for file in [
+        "home/klipper/klippy/klippy.py",
+        "home/moonraker/moonraker/moonraker.py",
+        "home/mainsail/index.html",
+        "systemd/klipper.service",
+        "systemd/moonraker.service",
+        "data/config/printer.cfg",
+        "nginx/sites-enabled/mainsail",
+    ] {
+        assert!(root.join(file).is_file(), "{file}");
+    }
+    let conf = std::fs::read_to_string(root.join("data/config/moonraker.conf")).unwrap();
+    assert!(conf.contains("[update_manager Mainsail]") && conf.contains("port = 7125"));
+}

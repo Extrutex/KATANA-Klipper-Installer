@@ -3,11 +3,13 @@
 
 mod config_check;
 mod env_check;
+mod headless;
 mod install_klipper;
 mod install_path;
 mod install_ui;
 mod json;
 mod report;
+mod system;
 
 use std::process::ExitCode;
 
@@ -16,18 +18,40 @@ use std::process::ExitCode;
 #[cfg(test)]
 static INSTALL_FD_GUARD: std::sync::RwLock<()> = std::sync::RwLock::new(());
 
-const USAGE: &str = "usage: katana <command> [--json]\n\ncommands:\n  env-check   host preflight check (reports only, installs nothing)\n  config-check --printer PATH | --moonraker PATH [--json]\n              validate explicit config files (read-only)\n  install-ui --ui {mainsail|fluidd|horizon} --versions-file PATH --home DIR --nginx-dir DIR --nginx-log-dir DIR [--dry-run] [--json] [--yes]\n  install-klipper --home DIR --data-dir DIR --service NAME --user NAME --systemd-dir DIR --log-file PATH [--dry-run] [--json] [--yes]\n  install-moonraker --home DIR --data-dir DIR --service NAME --user NAME --port N --systemd-dir DIR --polkit-dir DIR --log-file PATH [--dry-run] [--json] [--yes]\n  version     print the version\n";
+const USAGE: &str = "usage: katana <command> [--json]\n\ncommands:\n  env-check   host preflight check (reports only, installs nothing)\n  config-check --printer PATH | --moonraker PATH [--json]\n              validate explicit config files (read-only)\n  install --profile {minimal|standard} --ui {mainsail|fluidd|horizon|none} [--dry-run] [--json] [--yes]\n              see katana install --help for required paths and exit codes\n  install-ui --ui {mainsail|fluidd|horizon} --versions-file PATH --home DIR --nginx-dir DIR --nginx-log-dir DIR [--dry-run] [--json] [--yes]\n  install-klipper --home DIR --data-dir DIR --service NAME --user NAME --systemd-dir DIR --log-file PATH [--dry-run] [--json] [--yes]\n  install-moonraker --home DIR --data-dir DIR --service NAME --user NAME --port N --systemd-dir DIR --polkit-dir DIR --log-file PATH [--dry-run] [--json] [--yes]\n  version     print the version\n";
 
 fn main() -> ExitCode {
     let args: Vec<String> = std::env::args().skip(1).collect();
+    if matches!(
+        args.first().map(String::as_str),
+        Some("env-check" | "install-ui")
+    ) {
+        if let Err(e) = system::handle_cancellation() {
+            eprintln!("cannot register signal handlers: {e}");
+            return ExitCode::from(1);
+        }
+    }
     match args.first().map(String::as_str) {
         Some("version") | Some("--version") if args.len() == 1 => {
             println!("katana {}", env!("CARGO_PKG_VERSION"));
             ExitCode::SUCCESS
         }
+        Some("install") => headless::command(&args[1..]),
+        Some("--help" | "-h") if args.len() == 1 => {
+            print!("{USAGE}\n{}", headless::HELP);
+            ExitCode::SUCCESS
+        }
         Some("env-check") => match parse_flags(&args[1..]) {
             Ok(json) => {
-                let report = env_check::run_all();
+                let mut report = env_check::run_all();
+                if system::interrupted() {
+                    report.checks.push(report::Check::new(
+                        "cancelled",
+                        false,
+                        true,
+                        "environment check cancelled".into(),
+                    ));
+                }
                 if json {
                     println!("{}", report.to_json().render());
                 } else {

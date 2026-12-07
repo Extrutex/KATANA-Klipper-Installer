@@ -24,13 +24,7 @@ pub struct Plan {
 }
 
 fn read_site(path: &Path) -> std::io::Result<String> {
-    if !fs::metadata(path)?.is_file() {
-        return Err(std::io::Error::other(format!(
-            "expected a regular nginx config at {}",
-            path.display()
-        )));
-    }
-    fs::read_to_string(path)
+    crate::install_path::read_text(path, 8 << 20)
 }
 
 // Address-only listeners use nginx's default HTTP port. A compound port
@@ -219,8 +213,8 @@ impl Plan {
         let disable_default = default_link
             && (overwrite
                 || admin.default_digest().is_some_and(|want| {
-                    fs::read(&default)
-                        .is_ok_and(|bytes| format!("{:x}", Md5::digest(bytes)) == want)
+                    read_site(&default)
+                        .is_ok_and(|bytes| format!("{:x}", Md5::digest(bytes.as_bytes())) == want)
                 }));
         let mut used = BTreeSet::new();
         let pending_package = provisioning && o.nginx == admin.nginx_package_dir();
@@ -315,6 +309,9 @@ impl Plan {
             return fail(
                 "replacing the existing nginx site requires KATANA_ALLOW_DESTRUCTIVE=overwrite",
             );
+        }
+        if crate::system::interrupted() {
+            return fail("installation cancelled");
         }
         Ok(Self {
             port,

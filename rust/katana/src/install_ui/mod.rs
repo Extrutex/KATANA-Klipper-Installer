@@ -18,7 +18,10 @@ fn fail<T>(message: impl Into<String>) -> Result<T> {
     Err(message.into().into())
 }
 
+#[derive(Clone)]
 pub struct Options {
+    pub unattended: bool,
+    pub held_home: Option<std::rc::Rc<File>>,
     ui: String,
     pins: PathBuf,
     home: PathBuf,
@@ -71,6 +74,8 @@ impl Options {
             return Err(format!("unknown UI: {ui}"));
         }
         Ok(Self {
+            unattended: false,
+            held_home: None,
             ui: ui.to_owned(),
             pins: path("--versions-file")?,
             home: path("--home")?,
@@ -83,6 +88,15 @@ impl Options {
             yes: flags.contains_key("--yes"),
             json: flags.contains_key("--json"),
         })
+    }
+
+    pub fn destinations(&self) -> [PathBuf; 4] {
+        [
+            self.web(),
+            self.pins.clone(),
+            self.nginx.clone(),
+            self.logs.clone(),
+        ]
     }
 
     fn web(&self) -> PathBuf {
@@ -174,11 +188,47 @@ fn install(
     admin: &dyn Admin,
     overwrite: bool,
 ) -> Result<String> {
-    let pin = Pin::parse(
-        &fs::read_to_string(&o.pins).map_err(|e| format!("version file: {e}"))?,
+    let mut mirror = o.mirror.clone();
+    let mut expected = None;
+    if o.unattended {
+        let prefix = format!("KATANA_{}", o.ui.to_ascii_uppercase());
+        let setting = |name| -> Result<Option<String>> {
+            std::env::var_os(format!("{prefix}_{name}"))
+                .filter(|v| !v.is_empty())
+                .map(|v| v.into_string().map_err(|_| "invalid mirror setting".into()))
+                .transpose()
+        };
+        mirror = setting("URL")?;
+        expected = setting("SHA256")?;
+        if mirror.is_some() && expected.is_none() {
+            return fail(format!("{prefix}_URL is set without {prefix}_SHA256"));
+        }
+        if mirror.is_none() && expected.is_some() {
+            return fail(format!("{prefix}_SHA256 is set without {prefix}_URL"));
+        }
+    }
+    let pin = match Pin::parse(
+        &crate::install_path::read_text(&o.pins, 1 << 20)
+            .map_err(|e| format!("version file: {e}"))?,
         &o.ui,
-        o.mirror.as_deref(),
-    )?;
+        mirror.as_deref(),
+    ) {
+        Ok(pin) => Some(pin),
+        Err(e)
+            if o.unattended
+                && o.ui == "horizon"
+                && e.to_string() == "BLOCKED: no released version pinned" =>
+        {
+            None
+        }
+        Err(e) => return Err(e),
+    };
+    if pin
+        .as_ref()
+        .is_some_and(|p| expected.is_some_and(|sha| !sha.eq_ignore_ascii_case(&p.sha)))
+    {
+        return fail("SHA-256 mismatch: mirror checksum differs from the version file");
+    }
     let web = o.web();
     if o.nginx.starts_with(&web)
         || web.starts_with(&o.nginx)
@@ -190,7 +240,7 @@ fn install(
     if !o.yes && !o.dry_run {
         return fail("installation requires --yes");
     }
-    let home = File::open(&o.home)?;
+    let home = crate::install_path::home_directory(&o.home, o.held_home.as_ref())?;
     if !home.metadata()?.is_dir() {
         return fail("--home must name a directory");
     }
@@ -227,9 +277,16 @@ fn install(
         && (kind(&web.join(".git"))?.is_some()
             || !(plain_file(".horizon-install")? || (installed && plain_file(".version")?)))
     {
+        if pin.is_none() {
+            return fail("BLOCKED: no released version pinned");
+        }
         return fail("existing web root is not a managed HORIZON bundle");
     }
     let deploy = !(installed && o.keep_installed && reusable_tree(&web)?);
+    let release = || pin.as_ref().ok_or("BLOCKED: no released version pinned");
+    if deploy {
+        release()?;
+    }
     if deploy && existing.is_some() && !overwrite {
         return fail("replacing the web root requires KATANA_ALLOW_DESTRUCTIVE=overwrite");
     }
@@ -240,7 +297,7 @@ fn install(
     nginx::Plan::read(o, admin, overwrite, provision)?;
     if o.dry_run {
         let action = if deploy {
-            format!("deploy {} {}", o.ui, pin.version)
+            format!("deploy {} {}", o.ui, release()?.version)
         } else {
             format!("reuse existing {} bundle", o.ui)
         };
@@ -254,17 +311,18 @@ fn install(
         let stage = files
             .stage(&o.home)
             .map_err(|e| format!("cannot create staging directory: {e}"))?;
-        bundle::prepare(&pin, &o.ui, stage.path(), download)?;
+        bundle::prepare(release()?, &o.ui, stage.path(), download)?;
         Some(stage)
     } else {
         None
     };
     if provision {
-        admin.run(
-            "apt-get",
-            &["install".as_ref(), "-y".as_ref(), "nginx".as_ref()],
-            None,
-        )?;
+        let mut args = vec![Path::new("install"), Path::new("-y")];
+        if o.unattended {
+            args.push(Path::new("--no-remove"));
+        }
+        args.push(Path::new("nginx"));
+        admin.run("apt-get", &args, None)?;
     }
     // A single transaction directory also serializes port selection across homes.
     // Creation is exclusive. Recovery material from an interrupted run is kept.
@@ -358,9 +416,13 @@ fn install(
             },
             o.ui,
             if deploy {
-                pin.version.as_str()
+                release()?.version.as_str()
             } else {
-                "existing bundle"
+                if o.ui == "horizon" && o.unattended {
+                    "HORIZON already exists"
+                } else {
+                    "existing bundle"
+                }
             },
             plan.port
         ))
@@ -383,7 +445,8 @@ fn install(
 
 pub fn run(o: &Options) -> Report {
     let admin = host::Sudo {
-        noninteractive: std::env::var("KATANA_NONINTERACTIVE").as_deref() == Ok("1")
+        noninteractive: o.unattended
+            || std::env::var("KATANA_NONINTERACTIVE").as_deref() == Ok("1")
             || !std::io::stdin().is_terminal(),
     };
     let outcome = install(
@@ -393,6 +456,10 @@ pub fn run(o: &Options) -> Report {
         &admin,
         overwrite_allowed(&std::env::var("KATANA_ALLOW_DESTRUCTIVE").unwrap_or_default()),
     );
+    report(o, outcome)
+}
+
+fn report(o: &Options, outcome: Result<String>) -> Report {
     let name = match (o.ui.as_str(), o.dry_run) {
         ("mainsail", false) => "install_mainsail",
         ("fluidd", false) => "install_fluidd",
@@ -401,6 +468,13 @@ pub fn run(o: &Options) -> Report {
         ("fluidd", true) => "plan_fluidd",
         _ => "plan_horizon",
     };
+    let outcome = outcome.and_then(|detail| {
+        if crate::system::interrupted() {
+            fail("installation cancelled")
+        } else {
+            Ok(detail)
+        }
+    });
     let ok = outcome.is_ok();
     Report {
         checks: vec![Check::new(
@@ -413,4 +487,4 @@ pub fn run(o: &Options) -> Report {
 }
 
 #[cfg(test)]
-mod tests;
+pub(crate) mod tests;

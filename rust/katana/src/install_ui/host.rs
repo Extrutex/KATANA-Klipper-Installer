@@ -1,11 +1,12 @@
 //! Privileged operations use fixed programs and individual arguments. The
 //! bundle and its checksum are always handled by the invoking user.
 use super::{fail, Result};
+use crate::system::{self, Cmd, Host, System};
 use sha2::{Digest, Sha256};
 #[cfg(any(test, not(target_os = "macos")))]
 use std::ffi::OsStr;
 use std::fs::{File, Metadata};
-use std::io::{self, Read, Write};
+use std::io::{self, Read};
 #[cfg(any(test, not(target_os = "macos")))]
 use std::os::unix::ffi::OsStrExt;
 use std::os::unix::fs::MetadataExt;
@@ -153,55 +154,34 @@ impl Admin for Sudo {
     }
 
     fn run(&self, program: &str, args: &[&Path], input: Option<&[u8]>) -> Result<()> {
-        let mut cmd = Command::new("sudo");
-        if self.noninteractive {
-            cmd.arg("-n");
+        let seconds = if program == "apt-get" { 1800 } else { 120 };
+        let mut cmd = Cmd::sudo(program, Duration::from_secs(seconds))
+            .args(args.iter().map(|p| p.as_os_str()));
+        if let Some(data) = input {
+            cmd = cmd.input(data);
         }
-        let mut child = cmd
-            .arg("--")
-            .arg(program)
-            .args(args)
-            .stdin(if input.is_some() {
-                Stdio::piped()
-            } else {
-                Stdio::null()
-            })
-            .stdout(Stdio::null())
-            .spawn()?;
-        let sent = match input {
-            Some(data) => child
-                .stdin
-                .take()
-                .ok_or("missing child stdin")?
-                .write_all(data),
-            None => Ok(()),
-        };
-        let status = child.wait()?;
-        if !status.success() {
-            return fail(format!(
-                "{program} {} failed ({status})",
-                args.first()
-                    .map_or_else(String::new, |p| p.display().to_string())
-            ));
+        let host = Host::new(self.noninteractive);
+        if matches!(program, "mv" | "mkdir" | "rm" | "rmdir") {
+            system::finish_change(|| system::run(&host, cmd))
+        } else {
+            system::run(&host, cmd)
         }
-        sent?;
-        Ok(())
     }
 
     fn service_state(&self) -> Result<ServiceState> {
-        let out = Command::new("systemctl")
-            .args([
+        let out = Host::new(self.noninteractive).exec(
+            &Cmd::new("systemctl", Duration::from_secs(15)).args([
                 "show",
                 "--property=ActiveState",
                 "--property=UnitFileState",
                 "nginx",
-            ])
-            .stdin(Stdio::null())
-            .output()?;
+            ]),
+            true,
+        )?;
         if !out.status.success() {
             return fail("cannot query nginx service state");
         }
-        let text = std::str::from_utf8(&out.stdout)?;
+        let text = out.stdout;
         let value = |key| text.lines().find_map(|line| line.strip_prefix(key));
         let active = match value("ActiveState=") {
             Some("active") => true,
@@ -213,34 +193,37 @@ impl Admin for Sudo {
     }
 
     fn default_digest(&self) -> Option<String> {
-        let output = Command::new("dpkg-query")
-            .args(["-W", "-f=${Conffiles}\n", "nginx-common"])
-            .stdin(Stdio::null())
-            .output()
+        let output = Host::new(true)
+            .exec(
+                &Cmd::new("dpkg-query", Duration::from_secs(15)).args([
+                    "-W",
+                    "-f=${Conffiles}\n",
+                    "nginx-common",
+                ]),
+                true,
+            )
             .ok()?;
         if !output.status.success() {
             return None;
         }
-        String::from_utf8(output.stdout)
-            .ok()?
-            .lines()
-            .find_map(|line| {
-                let mut fields = line.split_whitespace();
-                if fields.next()? == "/etc/nginx/sites-available/default" {
-                    fields.next().map(str::to_owned)
-                } else {
-                    None
-                }
-            })
+        output.stdout.lines().find_map(|line| {
+            let mut fields = line.split_whitespace();
+            if fields.next()? == "/etc/nginx/sites-available/default" {
+                fields.next().map(str::to_owned)
+            } else {
+                None
+            }
+        })
     }
 }
 
 pub(super) fn nginx_available(debian_binary: &Path, path: &str) -> bool {
-    crate::env_check::is_executable(debian_binary) || crate::env_check::find_in_path("nginx", path)
+    crate::env_check::find_in_path("nginx", path) || crate::env_check::is_executable(debian_binary)
 }
 
 fn probe_response(port: u16, path: &str, size: u64, expected: &[u8]) -> Result<bool> {
-    let mut child = Command::new("curl")
+    let mut command = Command::new("curl");
+    command
         .args([
             "--disable",
             "--noproxy",
@@ -255,23 +238,19 @@ fn probe_response(port: u16, path: &str, size: u64, expected: &[u8]) -> Result<b
             "--",
         ])
         .arg(format!("http://127.0.0.1:{port}/{path}"))
-        .stdin(Stdio::null())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .spawn()?;
-    // Stream at most one byte beyond the expected body size.
-    let mut hash = Sha256::new();
-    let copied = io::copy(
-        &mut child
-            .stdout
-            .take()
-            .ok_or("missing probe stdout")?
-            .take(size + 1),
-        &mut hash,
-    );
-    let status = child.wait_with_output()?;
-    Ok(copied? == size
-        && status.status.success()
-        && status.stderr == b"200"
-        && &hash.finalize()[..] == expected)
+        .stderr(Stdio::piped());
+    let (status, (copied, digest, code)) = system::stream(
+        &mut command,
+        Duration::from_secs(4),
+        move |stdout, stderr| {
+            let mut hash = Sha256::new();
+            let copied = io::copy(&mut stdout.take(size + 1), &mut hash)?;
+            let mut code = Vec::new();
+            if let Some(stderr) = stderr {
+                stderr.take(4).read_to_end(&mut code)?;
+            }
+            Ok((copied, hash.finalize(), code))
+        },
+    )?;
+    Ok(copied == size && status.success() && code == b"200" && &digest[..] == expected)
 }

@@ -147,8 +147,8 @@ cat "$FIXTURE" || exit 1
 import os, sys
 from pathlib import Path
 a = sys.argv[1:]
-assert a[:2] == ["-n", "--"]
-cmd, args = a[2], a[3:]
+assert a[:5] == ["-n", "--", "timeout", "-k", "10"] and a[5] == "120s"
+cmd, args = a[6], a[7:]
 root = Path(os.environ["HOME"])
 assert all(root in Path(p).parents for p in args if p.startswith("/"))
 calls = Path(os.environ["CALLS"])

@@ -123,9 +123,10 @@ impl Admin for FakeHost {
                 );
             }
             "apt-get" => {
-                assert_eq!(
-                    a,
-                    [Path::new("install"), Path::new("-y"), Path::new("nginx")]
+                let args: Vec<_> = a.iter().map(|p| p.to_str().unwrap()).collect();
+                assert!(
+                    args == ["install", "-y", "nginx"]
+                        || args == ["install", "-y", "--no-remove", "nginx"]
                 );
                 let dir = self.nginx_package_dir();
                 fs::create_dir_all(&dir)?;
@@ -187,17 +188,19 @@ fn reusable_file(path: &Path, content: &str) {
     fs::set_permissions(path, Permissions::from_mode(0o644)).unwrap();
 }
 
-struct Fixture {
+pub(crate) struct Fixture {
     _root: TempDir,
     o: Options,
     host: FakeHost,
     release: Release,
 }
 impl Fixture {
-    fn new(ui: &str) -> Self {
+    pub(crate) fn new(ui: &str) -> Self {
         let root = tempfile::tempdir().unwrap();
-        let base = root.path().to_owned();
+        let base = root.path().canonicalize().unwrap();
         let o = Options {
+            unattended: false,
+            held_home: None,
             ui: ui.into(),
             home: base.join("home"),
             pins: base.join("ui_versions.conf"),
@@ -245,6 +248,15 @@ impl Fixture {
         f.pin_digest();
         f
     }
+    pub(crate) fn root(&self) -> &Path {
+        &self.host.root
+    }
+
+    pub(crate) fn recorded_install(&self, o: &Options) -> Report {
+        let _guard = crate::INSTALL_FD_GUARD.read().unwrap();
+        report(o, install(o, &self.release, &LocalFs, &self.host, false))
+    }
+
     fn pin(&self, version: &str, sum: &str) {
         fs::write(
             &self.o.pins,

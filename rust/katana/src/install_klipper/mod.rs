@@ -2,7 +2,7 @@
 //! `modules/engine/install_klipper.sh` and `core/service_manager.sh`.
 //! Every external program runs through `system::System`; user files are
 //! written directly, system files only through the privileged adapter.
-mod system;
+use crate::system;
 
 use crate::install_path::{kind, resolved_destination};
 use crate::report::{Check, Report};
@@ -16,8 +16,8 @@ use std::path::{Component as PathPart, Path, PathBuf};
 use std::time::Duration;
 use system::{record_changes, run, Cmd, System};
 
-type Result<T> = std::result::Result<T, Box<dyn std::error::Error>>;
-fn fail<T>(message: impl Into<String>) -> Result<T> {
+pub(crate) type Result<T> = std::result::Result<T, Box<dyn std::error::Error>>;
+pub(crate) fn fail<T>(message: impl Into<String>) -> Result<T> {
     Err(message.into().into())
 }
 
@@ -126,7 +126,10 @@ impl Component {
     }
 }
 
+#[derive(Clone)]
 pub struct Options {
+    pub unattended: bool,
+    pub held_home: Option<std::rc::Rc<File>>,
     component: Component,
     home: PathBuf,
     data_dir: PathBuf,
@@ -237,6 +240,8 @@ impl Options {
             (None, None)
         };
         let options = Self {
+            unattended: false,
+            held_home: None,
             component,
             home: path("--home")?,
             data_dir: path("--data-dir")?,
@@ -269,6 +274,115 @@ impl Options {
             return Err("--log-file is inside a managed directory".into());
         }
         Ok(options)
+    }
+
+    pub fn lock_home(&self) -> Result<std::rc::Rc<File>> {
+        let home = crate::install_path::home_directory(&self.home, None)?;
+        rustix::fs::flock(&home, rustix::fs::FlockOperation::NonBlockingLockExclusive)
+            .map_err(|e| format!("cannot lock {}: {e}", self.home.display()))?;
+        Ok(std::rc::Rc::new(home))
+    }
+
+    pub fn register_web_ui(&self, ui: &str) -> Result<String> {
+        let (name, repo) = match ui {
+            "mainsail" => ("Mainsail", "mainsail-crew/mainsail"),
+            "fluidd" => ("Fluidd", "fluidd-core/fluidd"),
+            _ => return fail("unknown update manager entry"),
+        };
+        let path = self.config_path();
+        let file = fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
+            .open(&path)?;
+        let meta = file.metadata()?;
+        if !meta.is_file() || meta.nlink() != 1 || meta.uid() != rustix::process::geteuid().as_raw()
+        {
+            return fail("expected a regular, privately owned Moonraker config");
+        }
+        rustix::fs::flock(&file, rustix::fs::FlockOperation::NonBlockingLockExclusive)?;
+        let mut text = String::new();
+        (&file).take((8 << 20) + 1).read_to_string(&mut text)?;
+        if text.len() > (8 << 20) {
+            return fail("Moonraker config exceeds 8 MiB");
+        }
+        let section = format!("[update_manager {name}]");
+        if text.lines().any(|line| line.trim() == section) {
+            return Ok(format!("kept {section}"));
+        }
+        let entry = format!(
+            "\n{section}\ntype: web\nchannel: stable\nrepo: {repo}\npath: {}\n",
+            self.home.join(ui).display()
+        );
+        // Publish only a complete config. Keep the original, including its
+        // metadata, for recovery. Never replace a file saved during publication.
+        let parent = path.parent().ok_or("missing config directory")?;
+        let mut staged = tempfile::NamedTempFile::new_in(parent)?;
+        staged.write_all(text.as_bytes())?;
+        staged.write_all(entry.as_bytes())?;
+        if staged.as_file().metadata()?.gid() != meta.gid() {
+            rustix::fs::fchown(
+                staged.as_file(),
+                None,
+                Some(rustix::process::Gid::from_raw(meta.gid())),
+            )?;
+        }
+        staged.as_file().set_permissions(meta.permissions())?;
+        staged.as_file().sync_all()?;
+        let dir = tempfile::Builder::new()
+            .prefix(".katana-web-registration-")
+            .permissions(fs::Permissions::from_mode(0o700))
+            .tempdir_in(parent)?;
+        let backup = dir.path().join("moonraker.conf");
+        renameat_with(CWD, &path, CWD, &backup, RenameFlags::NOREPLACE)?;
+        let recovery = dir.keep();
+        let publish = (|| -> Result<()> {
+            let actual = backup.symlink_metadata()?;
+            if (actual.dev(), actual.ino(), actual.mode(), actual.nlink())
+                != (meta.dev(), meta.ino(), meta.mode(), 1)
+                || !config_matches(&backup, text.as_bytes())?
+            {
+                return fail("Moonraker config changed during registration");
+            }
+            staged.persist_noclobber(&path)?;
+            Ok(())
+        })();
+        if let Err(cause) = publish {
+            renameat_with(CWD, &backup, CWD, &path, RenameFlags::NOREPLACE)
+                .map_err(|e| format!("{cause}; original retained at {}: {e}", backup.display()))?;
+            fs::remove_dir(recovery)?;
+            return Err(cause);
+        }
+        Ok(format!(
+            "registered {name} with Moonraker; original at {}",
+            backup.display()
+        ))
+    }
+
+    pub fn config_target(&self) -> Result<PathBuf> {
+        config_destination(self.config_path())
+    }
+
+    pub fn checkout_paths(&self) -> [PathBuf; 2] {
+        [self.repo(), self.env()]
+    }
+
+    pub fn destinations(&self) -> impl Iterator<Item = PathBuf> + '_ {
+        [
+            self.repo(),
+            self.env(),
+            self.log_file.clone(),
+            self.data_dir.clone(),
+            self.systemd_dir.clone(),
+        ]
+        .into_iter()
+        .chain(self.polkit_dir.clone())
+        .chain(
+            self.component
+                .data_subdirs()
+                .iter()
+                .map(|name| self.data_dir.join(name)),
+        )
     }
 
     fn repo(&self) -> PathBuf {
@@ -592,6 +706,11 @@ fn inspect(o: &Options, sys: &dyn System, overwrite: bool) -> Result<Plan> {
             if report.ready() {
                 Conf::Keep
             } else {
+                if o.unattended && !overwrite {
+                    return fail(
+                        "regenerating moonraker.conf requires KATANA_ALLOW_DESTRUCTIVE=overwrite",
+                    );
+                }
                 Conf::Regenerate {
                     findings: report.fatal_checks().join(", "),
                     original,
@@ -1354,7 +1473,7 @@ fn install(o: &Options, sys: &dyn System, overwrite: bool, now: u64) -> Result<S
         return Ok(describe(o, &plan));
     }
     // One install per home at a time; the web UI installer takes the same lock.
-    let home = File::open(&o.home)?;
+    let home = crate::install_path::home_directory(&o.home, o.held_home.as_ref())?;
     rustix::fs::flock(&home, rustix::fs::FlockOperation::NonBlockingLockExclusive).map_err(
         |e| {
             format!(
@@ -1371,13 +1490,21 @@ fn install(o: &Options, sys: &dyn System, overwrite: bool, now: u64) -> Result<S
     let apt = |action: &str, timeout: u64| {
         Cmd::sudo("apt-get", Duration::from_secs(timeout)).args(["-o", APT_LOCK, action])
     };
-    if let Err(e) = run(sys, apt("update", 600).arg("-qq")) {
-        if !e.is::<system::CommandFailed>() {
+    let mut update = apt("update", 600).arg("-qq");
+    if o.unattended {
+        update = update.args(["-o", "APT::Update::Error-Mode=any"]);
+    }
+    if let Err(e) = run(sys, update) {
+        if o.unattended || !e.is::<system::CommandFailed>() {
             return Err(e);
         }
         warnings.push(format!("package list update failed: {e}"));
     }
-    if let Err(e) = run(sys, apt("install", 1800).arg("-y").args(c.packages())) {
+    let mut packages = apt("install", 1800).arg("-y");
+    if o.unattended {
+        packages = packages.arg("--no-remove");
+    }
+    if let Err(e) = run(sys, packages.args(c.packages())) {
         match c {
             // --yes authorises the installation, not continuing without a
             // toolchain that firmware builds need.
@@ -1387,7 +1514,7 @@ fn install(o: &Options, sys: &dyn System, overwrite: bool, now: u64) -> Result<S
             // Package names differ between Debian releases; the pip step is
             // the real gate for missing headers.
             // A timed-out apt may still be running and holding the dpkg lock.
-            Component::Moonraker if !e.is::<system::CommandFailed>() => {
+            Component::Moonraker if o.unattended || !e.is::<system::CommandFailed>() => {
                 return fail(format!("Moonraker system packages: {e}"))
             }
             Component::Moonraker => warnings.push(format!(
@@ -1647,7 +1774,8 @@ fn install(o: &Options, sys: &dyn System, overwrite: bool, now: u64) -> Result<S
 
 pub fn run_command(o: &Options) -> Report {
     let host = system::Host {
-        noninteractive: std::env::var("KATANA_NONINTERACTIVE").as_deref() == Ok("1")
+        noninteractive: o.unattended
+            || std::env::var("KATANA_NONINTERACTIVE").as_deref() == Ok("1")
             || !std::io::stdin().is_terminal(),
         log: std::cell::RefCell::new(None),
     };
@@ -1681,4 +1809,4 @@ fn report(o: &Options, outcome: Result<String>) -> Report {
 }
 
 #[cfg(test)]
-mod tests;
+pub(crate) mod tests;

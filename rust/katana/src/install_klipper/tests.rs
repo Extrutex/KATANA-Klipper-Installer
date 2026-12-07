@@ -1522,3 +1522,65 @@ fn rollback_returns_or_retains_the_claimed_operator_entry() {
         }
     }
 }
+
+#[test]
+fn deadline_and_write_errors_apply_to_child_stdin() {
+    let input = vec![b'x'; 2 << 20];
+    let h = host();
+    assert!(h
+        .exec(&Cmd::new("true", SECOND).input(&input), false)
+        .is_err());
+    let timeout = h
+        .exec(&Cmd::new("sleep", SECOND).arg("30").input(&input), false)
+        .err()
+        .unwrap();
+    assert!(timeout.to_string().contains("timed out"));
+}
+
+#[test]
+fn web_registration_is_idempotent_and_refuses_symlinks_and_hard_links() {
+    let env = Env::new();
+    let options = env.options(Component::Moonraker, &["--yes"]);
+    let path = options.config_path();
+    fs::create_dir_all(path.parent().unwrap()).unwrap();
+    fs::write(&path, "[server]\n").unwrap();
+    options.register_web_ui("mainsail").unwrap();
+    options.register_web_ui("mainsail").unwrap();
+    let text = fs::read_to_string(&path).unwrap();
+    assert_eq!(text.matches("[update_manager Mainsail]").count(), 1);
+    assert!(text.starts_with("[server]\n"));
+    let other = env.p("other-config");
+    fs::rename(&path, &other).unwrap();
+    std::os::unix::fs::symlink(&other, &path).unwrap();
+    assert!(options.register_web_ui("fluidd").is_err());
+    fs::remove_file(&path).unwrap();
+    fs::hard_link(&other, &path).unwrap();
+    assert!(options.register_web_ui("fluidd").is_err());
+    assert_eq!(fs::read_to_string(other).unwrap(), text);
+}
+
+pub(crate) fn recorded_install(o: &Options, root: &Path) -> Report {
+    let uid = fs::metadata(&o.home).unwrap().uid();
+    if uid == 0 {
+        std::os::unix::fs::chown(&o.home, Some(1000), None).unwrap();
+    }
+    let fake = Fake::new(root, fs::metadata(&o.home).unwrap().uid());
+    report(o, install(o, &fake, false, 1))
+}
+
+#[test]
+fn unattended_package_failures_stop_each_component_before_clone() {
+    for component in [Component::Klipper, Component::Moonraker] {
+        for verb in [
+            "sudo apt-get -o DPkg::Lock::Timeout=60 update",
+            "sudo apt-get -o DPkg::Lock::Timeout=60 install",
+        ] {
+            let env = Env::new();
+            env.fake.fail(verb);
+            let mut options = env.options(component, &["--yes"]);
+            options.unattended = true;
+            assert!(install(&options, &env.fake, false, 0).is_err());
+            assert!(!options.repo().exists());
+        }
+    }
+}
