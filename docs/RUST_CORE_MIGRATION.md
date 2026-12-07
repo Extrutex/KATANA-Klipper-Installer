@@ -662,3 +662,61 @@ Verification used native macOS processes, temporary files and recording host
 tools. Python connectivity probes were blocked locally. Live Debian
 provisioning, systemd and polkit behavior, ARM execution for these changes,
 independent re-review and Raspberry Pi acceptance remain pending.
+
+### Third step-4 review round on `0426a37`
+
+- A pending signal is delivered after a successful unit or rule publication
+  or polkit directory creation has been recorded for rollback. The command
+  deadline still applies. Three release fixtures send SIGTERM immediately
+  after the filesystem operation and keep the child alive across a poll.
+- Config rollback moves the live entry into a private directory on the same
+  filesystem before checking its inode and bytes. Both returning an operator
+  edit and restoring a backup use exclusive renames. If a second save occupies
+  the live path, rollback reports where the displaced entry can be recovered.
+  Rust tests insert an editor save at the verification boundary for fresh and
+  regenerated configs and check that two successive operator edits survive.
+- Enablement tracking compares persistent link paths and targets before and
+  after `systemctl enable`, including a partial failure. For helper units it
+  matches new links against systemctl's C-locale creation records. Rollback
+  preserves pre-existing links and reports incomplete recovery for a
+  retargeted link or a new link whose ownership it cannot establish. Release
+  fixtures cover an `Also=helper.service` link, failed enable, failed restart
+  and a helper link retargeted before rollback.
+- Moonraker inspection validates the bytes read from one nonblocking regular
+  file descriptor. Regeneration compares at most the inspected length plus
+  one byte and checks the entry moved to the backup before publication. A
+  release fixture exchanges the invalid config for a FIFO during apt and
+  verifies that the installer exits with the FIFO still in place.
+- Privileged wrapper statuses 125, 126 and 127 abort package installation
+  before clone or pip. The fixture injects timeout's internal failure and
+  uses the host timeout executable for a non-executable and an absent command.
+
+#### Local verification of the third step-4 review
+
+All ten new release-CLI cases failed against the `0426a37` release binary.
+Both new Rust rollback tests also failed with that revision's rollback logic
+and a test callback to place the editor save precisely after verification.
+
+Native formatting, Clippy on all targets with warnings denied and the
+offline release build passed. Ten consecutive `cargo test --offline` runs
+each passed all 106 tests with the test-only spawn guard in place. ShellCheck
+at error severity passed for `core/headless.sh`,
+`modules/engine/install_klipper.sh` and `tests/test_interaction_sweep.sh`.
+
+With the absolute release binary selected, the eight requested pytest files
+passed all 362 cases in 167.43 seconds, including the ten release regressions.
+
+| Shell suite | Release binary selected | Binary unset |
+|---|---:|---:|
+| Module integrity | 8 passed | 8 passed |
+| Interaction sweep with stdin from `/dev/null` | 155 passed | 147 passed |
+
+Both module runs passed 173 NEXUS cases in normal Bash and 173 under
+`bash -u`, reported the existing guarded `run_can_setup` warning and skipped
+their optional full pytest invocation. Both sweeps skipped answered PTY
+cases because the local `script` lacks the util-linux interface. Python
+DNS and outbound connection probes were blocked during verification.
+
+This round used macOS processes, temporary files and recording host tools.
+Live Debian systemd and polkit behavior, ARM execution for these changes,
+independent re-review and Raspberry Pi acceptance remain pending.

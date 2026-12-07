@@ -1,7 +1,7 @@
 //! External programs run through one adapter. Every command carries its own
 //! deadline; a timeout or a non-zero exit is an error, never a success.
 use super::{fail, Result};
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
 use std::ffi::OsString;
 use std::fs::File;
 use std::io::{Read, Write};
@@ -31,8 +31,22 @@ pub fn handle_cancellation() -> Result<()> {
     Ok(())
 }
 
+// The handler continues to record signals during bounded operations whose
+// effects must be journalled before rollback. Only delivery is deferred.
+thread_local! {
+    static RECORDING: Cell<bool> = const { Cell::new(false) };
+}
+
+pub fn record_changes(apply: impl FnOnce() -> Result<()>) -> Result<()> {
+    check_cancelled()?;
+    let previous = RECORDING.replace(true);
+    let result = apply();
+    RECORDING.set(previous);
+    result.and(check_cancelled())
+}
+
 fn check_cancelled() -> Result<()> {
-    if CANCELLED.swap(false, Ordering::Relaxed) {
+    if !RECORDING.get() && CANCELLED.swap(false, Ordering::Relaxed) {
         return fail("installation cancelled");
     }
     Ok(())
@@ -45,6 +59,7 @@ pub struct Cmd {
     pub privileged: bool,
     pub timeout: Duration,
     term_grace: Duration,
+    capture_limit: u64,
     pub input: Option<Vec<u8>>,
     pub env: Vec<(&'static str, &'static str)>,
 }
@@ -57,6 +72,7 @@ impl Cmd {
             privileged: false,
             timeout,
             term_grace: Duration::from_secs(10),
+            capture_limit: 64 * 1024,
             input: None,
             env: Vec::new(),
         }
@@ -70,6 +86,10 @@ impl Cmd {
     /// Read-only queries can be killed immediately when their budget expires.
     pub fn hard_deadline(mut self) -> Self {
         self.term_grace = Duration::ZERO;
+        self
+    }
+    pub fn capture_limit(mut self, bytes: u64) -> Self {
+        self.capture_limit = bytes;
         self
     }
     pub fn arg(mut self, arg: impl Into<OsString>) -> Self {
@@ -227,11 +247,11 @@ impl System for Host {
             command.spawn()
         }
         .map_err(|e| format!("cannot start {}: {e}", cmd.program.to_string_lossy()))?;
+        let capture_limit = cmd.capture_limit;
         let reader = child.stdout.take().map(|mut out| {
             std::thread::spawn(move || {
                 let mut text = Vec::new();
-                // Captured queries are short; cap what is kept in memory.
-                let _ = (&mut out).take(64 * 1024).read_to_end(&mut text);
+                let _ = (&mut out).take(capture_limit).read_to_end(&mut text);
                 let _ = std::io::copy(&mut out, &mut std::io::sink());
                 text
             })
@@ -268,6 +288,12 @@ impl System for Host {
                 "{} timed out after {} s",
                 cmd.label(),
                 cmd.timeout.as_secs()
+            ));
+        }
+        if cmd.privileged && matches!(status.code(), Some(125..=127)) {
+            return fail(format!(
+                "cannot execute {} through sudo/timeout ({status})",
+                cmd.label()
             ));
         }
         if let Some(signal) = status.signal() {

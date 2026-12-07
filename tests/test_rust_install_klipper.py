@@ -753,3 +753,110 @@ def test_slow_active_queries_cannot_pass_after_deadline(binary, host):
     # The first poll starts after one second. Allow scheduling slack while
     # distinguishing the deadline from waiting for the full third query.
     assert (root / "home/health-expired").stat().st_mtime - (root / "home/first-poll").stat().st_mtime < 16.5
+
+
+@pytest.mark.parametrize("destination", ["unit", "rule", "directory"])
+def test_cancel_after_privileged_creation(binary, host, destination):
+    root, env = host
+    paths = {"unit": "systemd/moonraker.service", "rule": "polkit/rules.d/moonraker.rules",
+             "directory": "polkit/rules.d"}
+    env["INTERRUPT_AFTER"] = str(root / paths[destination])
+    # Signal the installer from its direct child after the command succeeds,
+    # then stay alive across a poll to exercise the ownership-recording gap.
+    sudo = root / "bin/sudo"
+    sudo.write_text(sudo.read_text().replace('exec "$@"', '''
+for last do :; done
+if [ "$last" = "$INTERRUPT_AFTER" ] && { [ "$1" = sh ] || [ "$1" = mkdir ]; }; then
+    "$@" || exit $?
+    kill -TERM "$PPID"
+    sleep .25
+    exit 0
+fi
+exec "$@"'''))
+    detail = result(invoke(binary, env, "moonraker", *args(root, "moonraker", "--yes")),
+                    1, "install_moonraker")
+    assert "cancelled" in detail and "rollback incomplete" not in detail
+    assert not (root / "systemd/moonraker.service").exists()
+    assert not (root / "polkit").exists()
+
+
+def test_fifo_replacing_invalid_config_during_provisioning(binary, host):
+    root, env = host
+    conf = root / "home/printer_data/config/moonraker.conf"
+    conf.parent.mkdir(parents=True)
+    conf.write_text("invalid original\n")
+    env["CONF"] = str(conf)
+    script(root / "bin/apt-get", 'if [ "$3" = install ]; then rm "$CONF" && mkfifo "$CONF"; fi')
+    detail = result(invoke(binary, env, "moonraker", *args(root, "moonraker", "--yes"), timeout=10),
+                    1, "install_moonraker")
+    assert "changed during installation" in detail and conf.is_fifo()
+    assert list(conf.parent.iterdir()) == [conf]
+    assert not (root / "systemd/moonraker.service").exists()
+
+
+@pytest.mark.parametrize("status", [125, 126, 127])
+def test_timeout_wrapper_launch_failure_is_fatal(binary, host, status):
+    root, env = host
+    sudo = root / "bin/sudo"
+    sudo.write_text(sudo.read_text().replace("shift 4", ""))
+    # Keep the real timeout boundary for command invocation errors. Inject
+    # only 125, which denotes an internal failure of timeout itself.
+    timeout = shlex.quote(shutil.which("timeout"))
+    target = root / "apt-get"
+    if status == 126:
+        target.touch(mode=0o600)
+    failure = "exit 125" if status == 125 else f'exec {timeout} "$1" "$2" "$3" {shlex.quote(str(target))}'
+    script(root / "bin/timeout", RECORD + f'''
+if [ "$4" = apt-get ] && [ "$7" = install ]; then
+    {failure}
+fi
+exec {timeout} "$@"
+''')
+    detail = result(invoke(binary, env, "moonraker", *args(root, "moonraker", "--yes")),
+                    1, "install_moonraker")
+    assert str(status) in detail and "apt-get" in detail
+    assert any(line.startswith("timeout -k 10") for line in calls(root))
+    assert not any(line.startswith(("git ", "virtualenv ", "python ")) for line in calls(root))
+
+
+@pytest.mark.parametrize("failure", ["enable", "restart", "retarget"])
+def test_enable_rollback_includes_also_unit(binary, host, failure):
+    root, env = host
+    units = root / "systemd"
+    helper = units / "helper.service"
+    helper.write_text("[Install]\nWantedBy=multi-user.target\n")
+    dropin = units / "moonraker.service.d/also.conf"
+    dropin.parent.mkdir()
+    dropin.write_text("[Install]\nAlso=helper.service\n")
+    wants = units / "multi-user.target.wants"
+    wants.mkdir()
+    old = wants / "existing.service"
+    old.symlink_to(helper)
+    env["FAILURE"] = failure
+    ctl_hook(root, f'''case "$1" in
+      enable)
+        for name in moonraker.service helper.service; do
+            ln -s "../$name" "{wants}/$name" || exit 1
+            if [ "$FAILURE" = enable ]; then
+                echo "Created symlink '{wants}/$name' → '{units}/$name'." >&2
+            else
+                echo "Created symlink {wants}/$name -> {units}/$name." >&2
+            fi
+        done
+        [ "$FAILURE" != enable ] || exit 1 ;;
+      restart)
+        if [ "$FAILURE" = retarget ]; then
+            rm "{wants}/helper.service" && ln -s operator.service "{wants}/helper.service"
+        fi
+        exit 1 ;;
+    esac''')
+    detail = result(invoke(binary, env, "moonraker", *args(root, "moonraker", "--yes")),
+                    1, "install_moonraker")
+    assert old.is_symlink() and old.resolve() == helper
+    if failure == "retarget":
+        assert "rollback incomplete" in detail
+        assert (wants / "helper.service").readlink() == Path("operator.service")
+        assert not (wants / "moonraker.service").is_symlink()
+    else:
+        assert failure in detail and "rollback incomplete" not in detail
+        assert list(wants.iterdir()) == [old]

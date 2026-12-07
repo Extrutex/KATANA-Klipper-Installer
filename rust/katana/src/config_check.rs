@@ -174,7 +174,11 @@ fn load(path: &Path, name: &'static str) -> Result<Config, Check> {
             format!("cannot read {}: {error}", path.display()),
         )
     })?;
-    parse(&String::from_utf8_lossy(&data)).map_err(|error| Check::new(name, false, true, error))
+    parse_bytes(&data, name)
+}
+
+fn parse_bytes(data: &[u8], name: &'static str) -> Result<Config, Check> {
+    parse(&String::from_utf8_lossy(data)).map_err(|error| Check::new(name, false, true, error))
 }
 
 fn syntax(name: &'static str, config: &Config) -> Check {
@@ -203,8 +207,14 @@ fn number_literal(raw: &str) -> Option<String> {
     Some(raw.replace('_', ""))
 }
 
-fn moonraker(path: &Path) -> Vec<Check> {
-    let config = match load(path, "moonraker_syntax") {
+pub(crate) fn moonraker_snapshot(data: &[u8]) -> Report {
+    Report {
+        checks: moonraker(parse_bytes(data, "moonraker_syntax")),
+    }
+}
+
+fn moonraker(parsed: Result<Config, Check>) -> Vec<Check> {
+    let config = match parsed {
         Ok(c) => c,
         Err(c) => return vec![c],
     };
@@ -565,7 +575,7 @@ fn printer(path: &Path) -> Vec<Check> {
 pub fn run(options: &Options) -> Report {
     let mut checks = Vec::new();
     if let Some(path) = &options.moonraker {
-        checks.extend(moonraker(path));
+        checks.extend(moonraker(load(path, "moonraker_syntax")));
     }
     if let Some(path) = &options.printer {
         checks.extend(printer(path));

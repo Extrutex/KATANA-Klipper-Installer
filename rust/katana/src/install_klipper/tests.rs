@@ -86,6 +86,9 @@ impl Fake {
             };
             call = format!("{action} {}", call.rsplit_once(' ').unwrap().1);
         }
+        if cmd.program == "sh" && cmd.args[1] == ENABLE {
+            call = format!("systemctl enable {}", cmd.args[3].to_string_lossy());
+        }
         if cmd.program == "sh" && cmd.args[1] == UNIT_LINKS {
             call = "unit-links".into();
         }
@@ -202,12 +205,28 @@ impl System for Fake {
                     .join("systemd/multi-user.target.wants")
                     .join(a[3].file_name().unwrap());
                 return ok(if link.is_symlink() {
-                    format!("{}\0END", link.display())
+                    format!(
+                        "{}\0{}\0main\0END",
+                        link.display(),
+                        fs::read_link(&link)?.display()
+                    )
                 } else {
                     "END".into()
                 });
             }
             "sh" if cmd.args[1] == REMOVE_UNIT_LINK => fs::remove_file(a[3])?,
+            "sh" if cmd.args[1] == ENABLE => {
+                let unit = self
+                    .root
+                    .join("systemd")
+                    .join(format!("{}.service", a[3].display()));
+                let wants = self.root.join("systemd/multi-user.target.wants");
+                fs::create_dir_all(&wants)?;
+                let link = wants.join(unit.file_name().unwrap());
+                if !link.is_symlink() {
+                    symlink(unit, link)?;
+                }
+            }
             "sh" | "sha256sum" => {
                 let path = a.last().unwrap();
                 let parent = path.parent().unwrap();
@@ -273,18 +292,6 @@ impl System for Fake {
                         status: ExitStatus::from_raw(if self.active.get() { 0 } else { 3 << 8 }),
                         stdout: String::new(),
                     });
-                }
-                "enable" => {
-                    let unit = self
-                        .root
-                        .join("systemd")
-                        .join(format!("{}.service", a[1].display()));
-                    let wants = self.root.join("systemd/multi-user.target.wants");
-                    fs::create_dir_all(&wants)?;
-                    let link = wants.join(unit.file_name().unwrap());
-                    if !link.is_symlink() {
-                        symlink(unit, link)?;
-                    }
                 }
                 "disable" => *self.enabled.borrow_mut() = "disabled".into(),
                 "restart" => self.active.set(self.starts.get()),
@@ -1445,4 +1452,73 @@ fn service_query_timeout_preserves_broken_config() {
     env.fake.hanging.borrow_mut().push("systemctl show");
     assert!(err(install(&o, &env.fake, false, 0)).contains("timed out"));
     assert_eq!(fs::read(config).unwrap(), b"broken original");
+}
+
+#[test]
+fn editor_save_after_rollback_verification_survives() {
+    for regenerate in [false, true] {
+        let dir = TempDir::new().unwrap();
+        let path = dir.path().join("moonraker.conf");
+        fs::write(&path, "published").unwrap();
+        let backup = regenerate.then(|| dir.path().join("moonraker.conf.broken"));
+        if let Some(path) = &backup {
+            fs::write(path, "original").unwrap();
+        }
+        let change = ConfigChange {
+            published: Some(File::open(&path).unwrap()),
+            path: path.clone(),
+            content: b"published".to_vec(),
+            backup,
+        };
+        let saved = dir.path().join("editor-save");
+        fs::write(&saved, "operator").unwrap();
+        let result = change.restore_if(|entry, file| {
+            let owned = change.matches_published(entry, file)?;
+            fs::rename(&saved, &path)?;
+            Ok(owned)
+        });
+        assert_eq!(fs::read(&path).unwrap(), b"operator");
+        if let Some(backup) = &change.backup {
+            assert!(result.is_err());
+            assert_eq!(fs::read(backup).unwrap(), b"original");
+        }
+    }
+}
+
+#[test]
+fn rollback_returns_or_retains_the_claimed_operator_entry() {
+    for second_save in [false, true] {
+        let dir = TempDir::new().unwrap();
+        let path = dir.path().join("printer.cfg");
+        fs::write(&path, "published").unwrap();
+        let change = ConfigChange {
+            published: Some(File::open(&path).unwrap()),
+            path: path.clone(),
+            content: b"published".to_vec(),
+            backup: None,
+        };
+        let save = dir.path().join("save");
+        fs::write(&save, "first edit").unwrap();
+        fs::rename(save, &path).unwrap();
+        let mut claimed = PathBuf::new();
+        let error = change
+            .restore_if(|entry, file| {
+                let owned = change.matches_published(entry, file)?;
+                claimed = entry.to_owned();
+                if second_save {
+                    fs::write(&path, "second edit")?;
+                }
+                Ok(owned)
+            })
+            .unwrap_err()
+            .to_string();
+        if second_save {
+            assert!(error.contains(claimed.to_str().unwrap()));
+            assert_eq!(fs::read(claimed).unwrap(), b"first edit");
+            assert_eq!(fs::read(path).unwrap(), b"second edit");
+        } else {
+            assert_eq!(fs::read(path).unwrap(), b"first edit");
+            assert_eq!(fs::read_dir(dir.path()).unwrap().count(), 1);
+        }
+    }
 }

@@ -8,13 +8,13 @@ use crate::install_path::{kind, resolved_destination};
 use crate::report::{Check, Report};
 use rustix::fs::{renameat_with, RenameFlags, CWD};
 use sha2::{Digest, Sha256};
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::BTreeMap;
 use std::fs::{self, File, OpenOptions};
-use std::io::{ErrorKind, IsTerminal, Write};
+use std::io::{ErrorKind, IsTerminal, Read, Write};
 use std::os::unix::fs::{FileTypeExt, MetadataExt, OpenOptionsExt, PermissionsExt};
 use std::path::{Component as PathPart, Path, PathBuf};
 use std::time::Duration;
-use system::{run, Cmd, System};
+use system::{record_changes, run, Cmd, System};
 
 type Result<T> = std::result::Result<T, Box<dyn std::error::Error>>;
 fn fail<T>(message: impl Into<String>) -> Result<T> {
@@ -578,19 +578,17 @@ fn inspect(o: &Options, sys: &dyn System, overwrite: bool) -> Result<Plan> {
         (_, None) => Conf::Create,
         (Component::Klipper, Some(_)) => Conf::Keep,
         (Component::Moonraker, Some(_)) => {
-            if !fs::metadata(&config).is_ok_and(|m| m.is_file()) {
+            let file = open_config(&config)?;
+            let meta = file.metadata()?;
+            if !meta.is_file() {
                 return fail(format!("{} is not a regular file", config.display()));
             }
-            let original = fs::read(&config).map_err(|e| {
-                format!(
-                    "cannot read {}: {e}; leaving it unchanged",
-                    config.display()
-                )
-            })?;
-            let report = crate::config_check::run(&crate::config_check::Options {
-                moonraker: Some(config.clone()),
-                ..Default::default()
-            });
+            let mut original = Vec::new();
+            file.take(meta.len() + 1).read_to_end(&mut original)?;
+            if original.len() as u64 != meta.len() {
+                return fail(format!("{} changed during inspection", config.display()));
+            }
+            let report = crate::config_check::moonraker_snapshot(&original);
             if report.ready() {
                 Conf::Keep
             } else {
@@ -781,7 +779,7 @@ struct Transaction<'a> {
     // Replaced files retain their cp -p backups; created files have none.
     written: Vec<(PathBuf, Option<PathBuf>)>,
     prior: ServiceState,
-    added_links: Vec<PathBuf>,
+    added_links: Vec<(PathBuf, PathBuf)>,
     links_unknown: bool,
     restarted: bool,
     /// Directories created exclusively by this transaction.
@@ -797,38 +795,85 @@ struct ConfigChange {
     content: Vec<u8>,
 }
 
+fn open_config(path: &Path) -> Result<File> {
+    OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_NONBLOCK)
+        .open(path)
+        .map_err(|e| format!("cannot read {}: {e}; leaving it unchanged", path.display()).into())
+}
+
+// A replacement FIFO must never wait for a writer. Inspect the opened
+// descriptor and read at most one byte beyond the expected contents.
+fn config_matches(path: &Path, expected: &[u8]) -> Result<bool> {
+    let file = open_config(path)?;
+    let meta = file.metadata()?;
+    if !meta.is_file() || meta.len() != expected.len() as u64 {
+        return Ok(false);
+    }
+    let mut bytes = Vec::new();
+    file.take(meta.len() + 1).read_to_end(&mut bytes)?;
+    Ok(bytes == expected)
+}
+
 impl ConfigChange {
+    fn matches_published(&self, path: &Path, file: &File) -> Result<bool> {
+        let live = path.symlink_metadata()?;
+        let owned = file.metadata()?;
+        Ok((live.dev(), live.ino()) == (owned.dev(), owned.ino())
+            && config_matches(path, &self.content)?)
+    }
+
     fn restore(&self) -> Result<()> {
-        let mut flags = RenameFlags::NOREPLACE;
+        self.restore_if(|path, file| self.matches_published(path, file))
+    }
+
+    fn restore_if(&self, verify: impl FnOnce(&Path, &File) -> Result<bool>) -> Result<()> {
         if let Some(file) = &self.published {
-            match self.path.symlink_metadata() {
-                Ok(live) => {
-                    let owned = file.metadata()?;
-                    if (live.dev(), live.ino()) != (owned.dev(), owned.ino())
-                        || fs::read(&self.path)? != self.content
-                    {
-                        return fail(format!(
-                            "{} changed during installation; preserved",
-                            self.path.display()
-                        ));
+            let dir = tempfile::Builder::new()
+                .prefix(".katana-rollback-")
+                .permissions(fs::Permissions::from_mode(0o700))
+                .tempdir_in(self.path.parent().ok_or("missing config parent")?)?;
+            let entry = dir.path().join("config");
+            match fs::rename(&self.path, &entry) {
+                Ok(()) => {
+                    // Verify the entry actually taken. If it belongs to the operator,
+                    // return it exclusively or retain it at an explicit recovery path.
+                    let verified = verify(&entry, file);
+                    if !matches!(verified, Ok(true)) {
+                        let reason = verified.err().map(|e| e.to_string()).unwrap_or_else(|| {
+                            format!("{} changed during installation", self.path.display())
+                        });
+                        if let Err(e) =
+                            renameat_with(CWD, &entry, CWD, &self.path, RenameFlags::NOREPLACE)
+                        {
+                            let _ = dir.keep();
+                            return fail(format!(
+                                "{reason}; preserved at {}: {e}",
+                                entry.display()
+                            ));
+                        }
+                        return fail(format!("{reason}; preserved"));
                     }
-                    if self.backup.is_none() {
-                        return Ok(fs::remove_file(&self.path)?);
-                    }
-                    flags = RenameFlags::empty();
+                    fs::remove_file(entry)?;
                 }
                 Err(e) if e.kind() == ErrorKind::NotFound => {}
                 Err(e) => return Err(e.into()),
             }
         }
         if let Some(backup) = &self.backup {
-            renameat_with(CWD, backup, CWD, &self.path, flags).map_err(|e| {
+            renameat_with(CWD, backup, CWD, &self.path, RenameFlags::NOREPLACE).map_err(|e| {
                 format!(
                     "cannot restore {} from {}: {e}",
                     self.path.display(),
                     backup.display()
                 )
             })?;
+        } else if self.published.is_some() && kind(&self.path)?.is_some() {
+            return fail(format!(
+                "{} changed during installation; preserved",
+                self.path.display()
+            ));
         }
         Ok(())
     }
@@ -843,49 +888,105 @@ cat > "$tmp"
 chmod 0644 "$tmp"
 link "$tmp" "$1""#;
 
-// Persistent enable operates in the manager's configuration tree even when
-// the selected fragment lives elsewhere. Compare links to the live inode,
-// including relative links, aliases and links under different targets.
+// Keep the raw symlink target for rollback, including relative targets.
+const LINK_REPORT_LIMIT: u64 = 4 * 1024 * 1024;
 const UNIT_LINKS: &str = r#"set -eu
 etc=$(systemd-path system-configuration)
-find -H "$etc/systemd/system" -type l -exec sh -c '
+cd -P -- "$etc/systemd/system"
+find "$PWD" -type l -exec sh -ec '
     unit=$1; shift
     for link do
-        if [ "$link" -ef "$unit" ]; then printf "%s\0" "$link"; fi
+        printf "%s\0" "$link"
+        readlink -n "$link"
+        if [ "$link" -ef "$unit" ]; then printf "\0main\0"; else printf "\0other\0"; fi
     done
 ' sh "$1" {} +
 printf END"#;
 
-fn unit_links(sys: &dyn System, unit: &Path) -> Result<BTreeSet<PathBuf>> {
+struct EnableLink {
+    target: PathBuf,
+    main_unit: bool,
+}
+
+fn unit_links(sys: &dyn System, unit: &Path) -> Result<BTreeMap<PathBuf, EnableLink>> {
     let out = sys.exec(
         &Cmd::sudo("sh", FILE_OP)
+            .capture_limit(LINK_REPORT_LIMIT)
             .args(["-c", UNIT_LINKS, "sh"])
             .arg(unit),
         true,
     )?;
-    // The sentinel also detects truncation by the bounded command reader.
     let mut fields = out.stdout.split('\0');
+    // A missing sentinel also detects truncated command output.
     if !out.status.success() || fields.next_back() != Some("END") {
         return fail(format!(
             "cannot inspect enablement links for {}",
             unit.display()
         ));
     }
-    fields
-        .map(|s| {
-            let path = PathBuf::from(s);
-            if path.is_absolute() && !s.contains(char::REPLACEMENT_CHARACTER) {
-                Ok(path)
-            } else {
-                fail("unexpected systemd enablement link path")
-            }
-        })
-        .collect()
+    let mut links = BTreeMap::new();
+    while let Some(path) = fields.next() {
+        let target = fields.next().ok_or("missing systemd link target")?;
+        let kind = fields.next().ok_or("missing systemd link type")?;
+        if !Path::new(path).is_absolute()
+            || target.is_empty()
+            || [path, target]
+                .iter()
+                .any(|s| s.contains(char::REPLACEMENT_CHARACTER))
+            || !matches!(kind, "main" | "other")
+        {
+            return fail("unexpected systemd enablement link");
+        }
+        links.insert(
+            path.into(),
+            EnableLink {
+                target: target.into(),
+                main_unit: kind == "main",
+            },
+        );
+    }
+    Ok(links)
 }
 
-const REMOVE_UNIT_LINK: &str = r#"if [ -L "$1" ] && [ "$1" -ef "$2" ]; then
-    rm -- "$1"
-elif [ -e "$1" ] || [ -L "$1" ]; then
+// systemctl reports created links on stderr. Other processes can change
+// the system-wide tree concurrently, so a new helper link needs a matching
+// change record from this enable invocation before we take ownership.
+const ENABLE: &str = r#"export LC_ALL=C SYSTEMD_COLORS=0 SYSTEMD_URLIFY=0 SYSTEMD_LOG_LEVEL=info SYSTEMD_LOG_TARGET=console
+exec systemctl enable "$1" 2>&1"#;
+
+fn reported_creation(output: &str, path: &Path, target: &Path) -> bool {
+    fn unquote(s: &str) -> &str {
+        s.strip_prefix("'")
+            .and_then(|v| v.strip_suffix("'"))
+            .unwrap_or(s)
+    }
+    output
+        .lines()
+        .filter_map(|line| {
+            let record = line.strip_prefix("Created symlink ")?.strip_suffix('.')?;
+            record
+                .split_once(" -> ")
+                .or_else(|| record.split_once(" → "))
+        })
+        .any(|(link, dest)| {
+            let link = Path::new(unquote(link));
+            let dest = Path::new(unquote(dest));
+            let parent = path.parent().unwrap();
+            link.file_name() == path.file_name()
+                && (link == path
+                    || link.parent().and_then(|p| p.canonicalize().ok()).as_deref() == Some(parent))
+                && (dest == target
+                    || parent
+                        .join(target)
+                        .canonicalize()
+                        .is_ok_and(|p| parent.join(dest).canonicalize().is_ok_and(|q| q == p)))
+        })
+}
+
+const REMOVE_UNIT_LINK: &str = r#"if [ -L "$1" ]; then
+    actual=$(readlink -n "$1" && printf .) || exit 1
+    [ "$actual" = "$2." ] && rm -- "$1"
+elif [ -e "$1" ]; then
     exit 1
 fi"#;
 
@@ -913,22 +1014,44 @@ impl Transaction<'_> {
     fn enable(&mut self) -> Result<()> {
         let unit = self.o.unit_path();
         let before = unit_links(self.sys, &unit)?;
-        let result = self.systemctl("enable");
+        let result = self.sys.exec(
+            &Cmd::sudo("sh", SYSTEMCTL)
+                .capture_limit(LINK_REPORT_LIMIT)
+                .args(["-c", ENABLE, "sh", &self.o.service]),
+            true,
+        );
+        let report = result.as_ref().map(|out| out.stdout.as_str()).unwrap_or("");
         // Even a failed enable can have created some of its links.
         match unit_links(self.sys, &unit) {
-            Ok(after) => self.added_links.extend(after.difference(&before).cloned()),
+            Ok(after) => {
+                for (path, link) in after {
+                    if before.contains_key(&path) {
+                        continue;
+                    }
+                    if link.main_unit || reported_creation(report, &path, &link.target) {
+                        self.added_links.push((path, link.target));
+                    } else {
+                        // An unreported change may belong to another administrator.
+                        self.links_unknown = true;
+                    }
+                }
+            }
             Err(e) => {
                 self.links_unknown = true;
                 return fail(format!(
-                    "{}cannot record enablement links: {e}",
-                    result
-                        .err()
-                        .map(|cause| format!("{cause}; "))
-                        .unwrap_or_default()
+                    "cannot record enablement links: {e}; enable: {report}"
                 ));
             }
         }
-        result
+        let out = result?;
+        if !out.status.success() {
+            return fail(format!(
+                "systemctl enable failed ({}): {}",
+                out.status,
+                out.stdout.trim()
+            ));
+        }
+        Ok(())
     }
 
     fn write(&mut self, file: &SystemFile) -> Result<()> {
@@ -941,7 +1064,7 @@ impl Transaction<'_> {
         }
         match file.action {
             Action::Keep => Ok(()),
-            Action::Create => {
+            Action::Create => record_changes(|| {
                 run(
                     self.sys,
                     Cmd::sudo("sh", FILE_OP)
@@ -951,7 +1074,7 @@ impl Transaction<'_> {
                 )?;
                 self.written.push((path.clone(), None));
                 Ok(())
-            }
+            }),
             Action::Replace => {
                 check_backup(self.sys, path)?;
                 let backup = backup_path(path);
@@ -984,7 +1107,7 @@ impl Transaction<'_> {
         staged.write_all(&content)?;
         let backup = if let Conf::Regenerate { findings, original } = conf {
             let broken = config.with_extension(format!("conf.broken.{now}"));
-            if fs::read(&config)? != *original {
+            if !config_matches(&config, original)? {
                 return fail(format!("{} changed during installation", config.display()));
             }
             renameat_with(CWD, &config, CWD, &broken, RenameFlags::NOREPLACE)
@@ -1003,6 +1126,16 @@ impl Transaction<'_> {
             published: None,
             content,
         });
+        // The pre-rename comparison cannot pin the live directory entry.
+        // Check the entry we actually preserved before publishing its replacement.
+        if let (Some(backup), Conf::Regenerate { original, .. }) = (&change.backup, conf) {
+            if !config_matches(backup, original)? {
+                return fail(format!(
+                    "{} changed during installation",
+                    change.path.display()
+                ));
+            }
+        }
         match staged.persist_noclobber(&change.path) {
             Ok(file) => change.published = Some(file),
             Err(e)
@@ -1040,13 +1173,13 @@ impl Transaction<'_> {
         if self.restarted && !self.prior.active {
             note(self.systemctl("stop"));
         }
-        for link in &self.added_links {
+        for (link, target) in &self.added_links {
             note(run(
                 self.sys,
                 Cmd::sudo("sh", FILE_OP)
                     .args(["-c", REMOVE_UNIT_LINK, "sh"])
                     .arg(link)
-                    .arg(&unit),
+                    .arg(target),
             ));
         }
         if self.links_unknown {
@@ -1389,8 +1522,11 @@ fn install(o: &Options, sys: &dyn System, overwrite: bool, now: u64) -> Result<S
         let conf_note = tx.configure(&plan.conf, now, &mut warnings)?;
         for dir in &plan.polkit_dirs {
             if entry_kind(sys, dir)? != EntryKind::Directory {
-                run(sys, Cmd::sudo("mkdir", FILE_OP).arg("--").arg(dir))?;
-                tx.created_dirs.push(dir.clone());
+                record_changes(|| {
+                    run(sys, Cmd::sudo("mkdir", FILE_OP).arg("--").arg(dir))?;
+                    tx.created_dirs.push(dir.clone());
+                    Ok(())
+                })?;
             }
         }
         sys.progress("installing systemd unit");
@@ -1399,7 +1535,7 @@ fn install(o: &Options, sys: &dyn System, overwrite: bool, now: u64) -> Result<S
         }
         run(sys, Cmd::sudo("systemctl", SYSTEMCTL).arg("daemon-reload"))?;
         service_state(sys, o, UnitCheck::Loaded)?;
-        tx.enable()
+        record_changes(|| tx.enable())
             .map_err(|e| format!("could not enable {}: {e}", o.service))?;
         // enable may implicitly reload systemd again.
         service_state(sys, o, UnitCheck::Loaded)?;
