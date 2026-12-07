@@ -49,7 +49,7 @@ def paths(env, ui="mainsail", pins=PINS):
 
 def invoke(binary, env, *args):
     return subprocess.run([binary, "install-ui", "--json", *args], env=env,
-                          stdin=subprocess.DEVNULL, capture_output=True, text=True, timeout=15)
+                          stdin=subprocess.DEVNULL, capture_output=True, text=True, timeout=15, start_new_session=True)
 
 
 def result(proc, code, name):
@@ -95,7 +95,8 @@ def test_noninteractive_consent(binary, env, tmp_path):
     assert not (tmp_path / "calls").exists()
 
 
-@pytest.mark.parametrize("failure", ["", "curl", "nginx", "cancel-mkdir", "cancel-rollback", "stale", "redirect", "old-worker", "stale-generation"])
+@pytest.mark.parametrize("failure", ["", "curl", "nginx", "cancel-mkdir", "cancel-group-mkdir", "cancel-group-publish",
+                                     "cancel-rollback", "stale", "redirect", "old-worker", "stale-generation"])
 def test_real_cli_with_recording_commands(binary, env, tmp_path, failure):
     release = tmp_path / "fixture.zip"
     with zipfile.ZipFile(release, "w", zipfile.ZIP_DEFLATED) as archive:
@@ -107,6 +108,10 @@ def test_real_cli_with_recording_commands(binary, env, tmp_path, failure):
         (nginx / d).mkdir(parents=True)
     (nginx / "nginx.conf").write_text("events {} http { include sites-enabled/*; }")
     env.update(FIXTURE=str(release), FAIL=failure)
+    if failure == "cancel-group-publish":
+        site = nginx / "sites-available/fluidd"
+        site.write_bytes(b"# local disabled site\n")
+        env["KATANA_ALLOW_DESTRUCTIVE"] = "overwrite"
     if failure == "cancel-rollback":
         default = nginx / "sites-available/default"
         default.write_text("server { listen 80; }")
@@ -168,8 +173,11 @@ if os.environ["FAIL"] == "cancel-rollback" and (
 if cmd == "mkdir":
     Path(args[-1]).mkdir()
     if os.environ["FAIL"] == "cancel-mkdir" and Path(args[-1]).name == ".katana-install-ui":
-        import signal
         os.kill(os.getppid(), signal.SIGTERM)
+    if os.environ["FAIL"] == "cancel-group-mkdir" and Path(args[-1]).name == ".katana-install-ui":
+        parent = os.getppid()
+        assert os.getpgid(parent) == parent
+        os.killpg(parent, signal.SIGTERM)
 elif cmd == "rmdir":
     Path(args[-1]).rmdir()
 elif cmd == "tee":
@@ -181,6 +189,10 @@ elif cmd == "cp":
     shutil.copy2(*args[-2:])
 elif cmd == "mv":
     os.rename(*args[-2:])
+    if os.environ["FAIL"] == "cancel-group-publish" and Path(args[-2]).name == "new-site":
+        parent = os.getppid()
+        assert os.getpgid(parent) == parent
+        os.killpg(parent, signal.SIGTERM)
 elif cmd == "ln":
     os.symlink(*args[-2:])
 elif cmd == "rm" and args[0] == "-rf":
@@ -224,6 +236,11 @@ else:
         assert calls.count("curl") == 1 and calls.count("systemctl reload nginx") == 2
         assert (nginx / "sites-enabled/fluidd").read_text() == previous
         assert (tmp_path / "fluidd/index.html").read_bytes() == b"fixture"
+    elif failure == "cancel-group-publish":
+        assert site.read_bytes() == b"# local disabled site\n"
+        assert not (nginx / "sites-enabled/fluidd").is_symlink()
+        assert not (nginx / ".katana-install-ui").exists() and not (tmp_path / "fluidd").exists()
+        assert "cancelled" in detail and "restored" in detail
     elif failure == "cancel-rollback":
         assert "cancelled" in detail and "restored to its previous state" in detail
         assert (nginx / "sites-enabled/default").readlink() == default
@@ -237,7 +254,7 @@ else:
         assert list((nginx / "sites-available").iterdir()) == []
         if failure == "curl":
             assert calls == ["curl"] and "download failed" in detail
-        elif failure == "cancel-mkdir":
+        elif failure in ("cancel-mkdir", "cancel-group-mkdir"):
             assert "cancelled" in detail
             assert calls[-1] == f"rmdir -- {nginx / '.katana-install-ui'}"
             assert not (nginx / ".katana-install-ui").exists()

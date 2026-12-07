@@ -173,20 +173,23 @@ def test_unattended_dependencies_refuse_password_prompt(sandbox):
 
 @pytest.mark.parametrize("fail", ["none", "update", "install"])
 def test_dependencies_use_only_noninteractive_sudo_and_propagate_failure(sandbox, fail):
-    stub = '''sudo() {
+    apt = ("-n env DEBIAN_FRONTEND=noninteractive apt-get "
+           "-o Dpkg::Options::=--force-confdef -o Dpkg::Options::=--force-confold")
+    update = f"{apt} update"
+    install = f"{apt} install --no-remove -y python3-can python3-serial"
+    stub = f'''sudo() {{
     printf '%s\\n' "$*" >> "$HOME/sudo"
     case "$*" in
-        "-n apt-get update") ''' + ("return 1" if fail == "update" else "return 0") + ''' ;;
-        "-n apt-get install -y python3-can python3-serial") ''' + ("return 1" if fail == "install" else "return 0") + ''' ;;
+        "{update}") return {int(fail == "update")} ;;
+        "{install}") return {int(fail == "install")} ;;
         "-n true") return 0 ;;
         *) return 99 ;;
     esac
-}; check_environment'''
+}}; check_environment'''
     result = shell(sandbox, stub, binary(sandbox, dependencies()))
     assert result.returncode == (0 if fail == "none" else 1), result.stderr
     calls = (sandbox / "sudo").read_text().splitlines()
-    assert calls[:2] == ["-n true", "-n apt-get update"]
-    assert len(calls) == (2 if fail == "update" else 3)
+    assert calls == ["-n true", update] + ([] if fail == "update" else [install])
 
 
 def test_fatal_preflight_does_not_install_packages(sandbox):

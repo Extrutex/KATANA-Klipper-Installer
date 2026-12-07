@@ -79,6 +79,11 @@ last attempted component. The component installers repeat their destination
 checks during apply. Completed components and installed packages survive a
 later failure. Each component retains its own rollback boundary.
 
+Unattended apt updates and installs use `DEBIAN_FRONTEND=noninteractive`
+inside the privileged command in both Bash and Rust. The dpkg options
+`--force-confdef` and `--force-confold` select the default conffile action
+and keep the locally installed file when there is no default.
+
 `--yes` authorizes installation. Replacing a changed unit, polkit file, UI
 bundle or nginx site, or regenerating an invalid Moonraker config, requires
 the separate `overwrite` class. Optional mirror variables

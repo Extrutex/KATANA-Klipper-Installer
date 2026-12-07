@@ -177,7 +177,14 @@ def test_klipper_apply_through_real_processes(binary, host):
     assert (home / "printer_data/config/printer.cfg").read_text().startswith("[stepper_x]\n")
     assert (home / "klipper/klippy/klippy.py").is_file()
     recorded = calls(root)
-    assert next(c for c in recorded if c.startswith("sudo ")) == "sudo -n -- timeout -k 10 600s apt-get -o DPkg::Lock::Timeout=60 update -qq"
+    package_calls = [c.split() for c in recorded if c.startswith("sudo ") and "apt-get" in c]
+    assert len(package_calls) == 2
+    for call, action in zip(package_calls, ["update", "install"]):
+        assert call[:6] == ["sudo", "-n", "--", "timeout", "-k", "10"]
+        assert call[7:10] == ["env", "DEBIAN_FRONTEND=noninteractive", "apt-get"]
+        assert action in call and "DPkg::Lock::Timeout=60" in call
+        for option in ("--force-confdef", "--force-confold"):
+            assert call[call.index("Dpkg::Options::=" + option) - 1] == "-o"
     assert any(c.startswith("git -c http.lowSpeedLimit=1000") for c in recorded)
     assert any(c.startswith("python -m pip install") for c in recorded)
     assert recorded[-1] == "systemctl restart klipper"
@@ -807,7 +814,7 @@ def test_timeout_wrapper_launch_failure_is_fatal(binary, host, status):
         target.touch(mode=0o600)
     failure = "exit 125" if status == 125 else f'exec {timeout} "$1" "$2" "$3" {shlex.quote(str(target))}'
     script(root / "bin/timeout", RECORD + f'''
-if [ "$4" = apt-get ] && [ "$7" = install ]; then
+if [ "$6" = apt-get ] && [ "$9" = install ]; then
     {failure}
 fi
 exec {timeout} "$@"

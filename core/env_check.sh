@@ -14,6 +14,21 @@ if ! declare -f katana_is_interactive > /dev/null 2>&1; then
 fi
 
 
+# Keep local conffiles and suppress debconf prompts throughout unattended installs.
+katana_apt_get() {
+    if katana_is_interactive; then
+        sudo apt-get "$@"
+    else
+        if [[ "$1" == install ]]; then
+            shift
+            set -- install --no-remove "$@"
+        fi
+        sudo -n env DEBIAN_FRONTEND=noninteractive apt-get \
+            -o Dpkg::Options::=--force-confdef -o Dpkg::Options::=--force-confold \
+            "$@"
+    fi
+}
+
 # Ensures a single command is available, installing its apt package if missing.
 # Usage: check_dependency <command> [apt_package]   (package defaults to command)
 # Used by the Vault (zip/unzip) and the Medic diagnostics packager.
@@ -26,7 +41,7 @@ function check_dependency() {
     fi
 
     log_warn "Dependency '$cmd' is missing. Installing package '$pkg'..."
-    if sudo apt-get install -y "$pkg" >> "$LOG_FILE" 2>&1; then
+    if katana_apt_get install -y "$pkg" >> "$LOG_FILE" 2>&1; then
         log_success "Installed '$pkg'."
         return 0
     else
@@ -179,18 +194,12 @@ for c in json.load(sys.stdin)["checks"]:
     if [ "${#missing[@]}" -gt 0 ]; then
         log_warn "Missing dependencies: ${missing[*]}"
         log_info "Attempting minimal install (requires sudo)..."
-        if sudo -n true 2>/dev/null; then
-            if ! sudo -n apt-get update || ! sudo -n apt-get install -y "${missing[@]}"; then
-                log_error "Dependency installation failed. Check $LOG_FILE."
-                return 1
-            fi
-        elif katana_is_interactive; then
-            if ! sudo apt-get update || ! sudo apt-get install -y "${missing[@]}"; then
-                log_error "Dependency installation failed. Check $LOG_FILE."
-                return 1
-            fi
-        else
+        if ! katana_is_interactive && ! sudo -n true 2>/dev/null; then
             log_error "Missing dependencies and no passwordless sudo on an unattended run."
+            return 1
+        fi
+        if ! katana_apt_get update || ! katana_apt_get install -y "${missing[@]}"; then
+            log_error "Dependency installation failed. Check $LOG_FILE."
             return 1
         fi
         log_success "Dependencies installed."
@@ -315,35 +324,17 @@ function check_environment_bash() {
 
         log_info "Attempting minimal install (requires sudo)..."
 
-        # The two branches used to differ only in the message: both then ran a
-        # bare `sudo apt-get`, so the "no passwordless sudo" path printed a
-        # warning and immediately did the thing it had just warned about —
-        # opening a password prompt. On an unattended run that prompt has
-        # nobody to answer it and the provisioning blocks indefinitely, which
-        # is the same defect class this branch is closing for `read`.
-        #
-        # Passwordless sudo is therefore a precondition, not a preference, and
-        # its absence is reported as a refusal with the command the operator
-        # can run by hand.
-        if sudo -n true 2>/dev/null; then
-            if ! sudo -n apt-get update || ! sudo -n apt-get install -y "${missing[@]}"; then
-                log_error "Dependency installation failed. Check $LOG_FILE."
-                return 1
-            fi
-            log_success "Dependencies installed."
-        elif katana_is_interactive; then
-            echo "  [!] Sudo password required for dependency installation."
-            if ! sudo apt-get update || ! sudo apt-get install -y "${missing[@]}"; then
-                log_error "Dependency installation failed. Check $LOG_FILE."
-                return 1
-            fi
-            log_success "Dependencies installed."
-        else
+        if ! katana_is_interactive && ! sudo -n true 2>/dev/null; then
             log_error "Missing dependencies and no passwordless sudo on an unattended run."
             log_error "Install them first, then re-run:"
             log_error "  sudo apt-get update && sudo apt-get install -y ${missing[*]}"
             return 1
         fi
+        if ! katana_apt_get update || ! katana_apt_get install -y "${missing[@]}"; then
+            log_error "Dependency installation failed. Check $LOG_FILE."
+            return 1
+        fi
+        log_success "Dependencies installed."
     else
         log_success "Core Dependencies: Installed (OK)"
     fi

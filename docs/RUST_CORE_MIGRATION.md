@@ -940,3 +940,36 @@ Both module runs passed 173 NEXUS cases in each Bash mode, reported the
 existing guarded `run_can_setup` warning and skipped the optional full
 Python suite. Both interaction sweeps skipped answered PTY cases on macOS.
 Hosted CI and acceptance with live services on a Raspberry Pi remain pending.
+
+### Step 5 review round 5
+
+| Finding | Correction and regression coverage |
+|---|---|
+| A bind mount could expose an instance below the web root as a separate core destination | Before replacing the bundle, the installer compares each web tree entry's device and inode with the nearest existing ancestor of each protected destination, including the destination itself. It repeats the check before exchange and before recursive cleanup. The release test covers a second name for a nested core log. A directory fixture covers a missing destination below an alias and permits reuse of the existing bundle. |
+| A signal to the foreground process group could interrupt a privileged change before rollback recorded it | Unattended privileged children now run in separate process groups. The installer forwards cancellation through its existing wait loop and defers delivery while recording a mutation or rolling it back. Two release cases send TERM to the entire installer group after transaction directory creation and after site publication. They check cleanup, a successful retry after directory creation, and byte-for-byte restoration of the previous disabled site after publication. |
+| Unattended package configuration could prompt | The Bash and Rust install paths set `DEBIAN_FRONTEND=noninteractive` inside the privileged command on every apt update and install. They pass `-o Dpkg::Options::=--force-confdef -o Dpkg::Options::=--force-confold` so dpkg takes the default conffile action and keeps the local file when it needs an explicit choice. Recording commands verify both operations and the privilege boundary. |
+| A disabled site with a non-UTF-8 comment could block an authorized replacement | The template comparison reads at most 8 MiB plus one overflow byte from a regular file. Invalid UTF-8 makes the site unmanaged and requires overwrite consent. Active listener inspection still requires decodable text. The regression checks refusal, authorized preview, byte-for-byte restoration after failed validation and successful replacement. |
+
+#### Local verification of review round 5
+
+All four findings reproduced on `7b4dded`. An isolated AArch64 Linux guest
+with networking disabled bind-mounted `home/mainsail/instance` at the selected
+data directory on the same filesystem. The original binary approved preview.
+The corrected binary blocked preview and apply, named both paths, and
+preserved the instance file. Apply stopped before the first service query.
+
+The native format check, strict lint check on all targets, 128 Rust tests and
+offline release build passed. All 439 selected Python cases passed against
+the absolute release binary. The four changed shell files passed static
+analysis at error severity.
+
+| Shell suite | Release binary selected | Binary unset |
+|---|---:|---:|
+| Web UI | 25 passed | 25 passed |
+| Module integrity | 8 passed | 8 passed |
+| Interaction sweep with closed stdin | 159 passed | 147 passed |
+
+Both module runs passed 173 NEXUS cases in each Bash mode and reported the
+existing guarded `run_can_setup` warning. The optional full Python suite was
+skipped. Both interaction sweeps skipped answered PTY cases on macOS.
+Hosted CI and acceptance with live services on a Raspberry Pi remain pending.

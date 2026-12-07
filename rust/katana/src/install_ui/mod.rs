@@ -21,6 +21,7 @@ fn fail<T>(message: impl Into<String>) -> Result<T> {
 #[derive(Clone)]
 pub struct Options {
     pub unattended: bool,
+    pub core_destinations: Vec<PathBuf>,
     pub held_home: Option<std::rc::Rc<File>>,
     pub moonraker: Option<crate::install_klipper::MoonrakerEndpoint>,
     ui: String,
@@ -76,6 +77,7 @@ impl Options {
         }
         Ok(Self {
             unattended: false,
+            core_destinations: Vec::new(),
             held_home: None,
             moonraker: None,
             ui: ui.to_owned(),
@@ -135,12 +137,32 @@ fn reusable_tree(root: &Path) -> Result<bool> {
 
 // Do not follow symlinks. An exchange would hand the entire old tree to
 // recursive staging cleanup, including mounted files as well as directories.
-fn check_replacement_tree(root: &Path, admin: &dyn Admin) -> Result<()> {
+fn check_replacement_tree(root: &Path, admin: &dyn Admin, o: &Options) -> Result<()> {
+    // A bind mount can expose a descendant without changing its device or
+    // putting a mount point in the old web tree. Its inode is visible here.
+    let mut protected = BTreeMap::new();
+    for destination in o
+        .core_destinations
+        .iter()
+        .chain([&o.pins, &o.nginx, &o.logs])
+    {
+        let meta = fs::metadata(crate::install_path::existing_ancestor(destination)?)?;
+        protected
+            .entry((meta.dev(), meta.ino()))
+            .or_insert(destination);
+    }
     admin.check_mount_table(root)?;
     let device = fs::metadata(root.parent().ok_or("missing web root parent")?)?.dev();
     let mut pending = vec![root.to_owned()];
     while let Some(path) = pending.pop() {
         let meta = fs::symlink_metadata(&path)?;
+        if let Some(destination) = protected.get(&(meta.dev(), meta.ino())) {
+            return fail(format!(
+                "cannot remove {}: it contains or aliases installation destination {}",
+                path.display(),
+                destination.display()
+            ));
+        }
         if admin.crosses_mount(&path, &meta, device)? {
             return fail(format!(
                 "web root contains a mount point: {}",
@@ -156,9 +178,9 @@ fn check_replacement_tree(root: &Path, admin: &dyn Admin) -> Result<()> {
     Ok(())
 }
 
-fn check_staged_payload(stage: &tempfile::TempDir, admin: &dyn Admin) -> Result<()> {
+fn check_staged_payload(stage: &tempfile::TempDir, admin: &dyn Admin, o: &Options) -> Result<()> {
     let payload = fs::canonicalize(stage.path())?.join("payload");
-    check_replacement_tree(&payload, admin)
+    check_replacement_tree(&payload, admin, o)
 }
 
 fn check_nginx_destinations(o: &Options, web: &Path) -> Result<()> {
@@ -293,7 +315,7 @@ fn install(
         return fail("replacing the web root requires KATANA_ALLOW_DESTRUCTIVE=overwrite");
     }
     if deploy && existing.is_some() {
-        check_replacement_tree(&resolved_web, admin)?;
+        check_replacement_tree(&resolved_web, admin, o)?;
     }
     let provision = o.provision && !admin.nginx_installed();
     nginx::Plan::read(o, admin, overwrite, provision)?;
@@ -342,7 +364,7 @@ fn install(
         let mode = home.metadata()?.permissions().mode();
         if let Some(stage) = &stage {
             if existing.is_some() {
-                check_replacement_tree(&resolved_web, admin)?;
+                check_replacement_tree(&resolved_web, admin, o)?;
             }
             files.switch(&stage.path().join("payload"), &web, existing.is_some())?;
         }
@@ -372,7 +394,7 @@ fn install(
                         "web root rollback failed: {e}; retained {}",
                         stage.keep().display()
                     ));
-                } else if let Err(e) = check_staged_payload(&stage, admin) {
+                } else if let Err(e) = check_staged_payload(&stage, admin, o) {
                     let recovery = format!(
                         "rolled-back payload is unsafe to remove: {e}; retained stage at {}",
                         stage.keep().display()
@@ -396,7 +418,7 @@ fn install(
             // Mounts can change while waiting for nginx. Keep the old tree
             // intact if it can no longer be proved safe to recursively remove.
             if existing.is_some() {
-                if let Err(e) = check_staged_payload(&stage, admin) {
+                if let Err(e) = check_staged_payload(&stage, admin, o) {
                     return fail(format!(
                         "UI is active; old web tree retained at {}: {e}",
                         stage.keep().display()

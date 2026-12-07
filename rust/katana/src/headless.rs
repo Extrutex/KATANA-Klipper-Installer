@@ -4,7 +4,7 @@ use crate::install_path::resolved_destination;
 use crate::report::{Check, Report};
 use crate::system::{self, Cmd, Host};
 use crate::{env_check, install_ui, json::Json};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 use std::time::Duration;
 
@@ -208,7 +208,8 @@ fn paths_overlap(a: &Path, b: &Path) -> std::io::Result<bool> {
 
 // Each installer checks its own paths. Also check paths shared between steps
 // before planning or applying any one of them.
-fn check_layout(o: &Options) -> Result<(), String> {
+fn check_layout(o: &Options) -> Result<Vec<PathBuf>, String> {
+    let mut core_destinations = Vec::new();
     let resolve = |p: &std::path::Path| resolved_destination(p).map_err(|e| e.to_string());
     let klipper = o
         .klipper
@@ -250,9 +251,10 @@ fn check_layout(o: &Options) -> Result<(), String> {
                     ));
                 }
             }
+            core_destinations.push(path);
         }
     }
-    Ok(())
+    Ok(core_destinations)
 }
 
 impl Native {
@@ -264,12 +266,13 @@ impl Native {
         core_install: impl FnOnce(&core::Options) -> Report,
         ui_install: impl FnOnce(&install_ui::Options) -> Report,
     ) -> Result<String, String> {
-        check_layout(o)?;
+        let core_destinations = check_layout(o)?;
         let report = match step {
             Step::Ui => {
                 let mut options = o.web.clone().ok_or("missing selected UI")?;
                 options.held_home = self.home.borrow().clone();
                 options.dry_run = plan;
+                options.core_destinations = core_destinations;
                 options.moonraker = Some(o.moonraker.ui_endpoint(plan).map_err(|e| e.to_string())?);
                 ui_install(&options)
             }

@@ -25,8 +25,10 @@ pub struct Plan {
     disable_default: bool,
 }
 
+const SITE_LIMIT: u64 = 8 << 20;
+
 fn read_site(path: &Path) -> std::io::Result<String> {
-    crate::install_path::read_text(path, 8 << 20)
+    crate::install_path::read_text(path, SITE_LIMIT)
 }
 
 #[derive(Clone, Copy, Eq, Ord, PartialEq, PartialOrd)]
@@ -348,8 +350,13 @@ impl Plan {
                 used_ports(&text, listeners, unresolved_include)?;
             }
         }
-        let existing = old_cfg.map(|_| read_site(&cfg)).transpose()?;
-        let managed = existing.as_deref().and_then(|site| managed_site(o, site));
+        let existing = old_cfg
+            .map(|_| crate::install_path::read_bytes(&cfg, SITE_LIMIT))
+            .transpose()?;
+        let managed = existing
+            .as_deref()
+            .and_then(|bytes| std::str::from_utf8(bytes).ok())
+            .and_then(|site| managed_site(o, site));
         let upstream = if o.unattended {
             let moonraker = o.moonraker.ok_or("missing verified Moonraker endpoint")?;
             if used

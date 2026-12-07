@@ -208,9 +208,9 @@ function do_install_klipper() {
     local k_deps=("virtualenv" "python3-dev" "libffi-dev" "build-essential" "libncurses-dev" "libusb-dev" "avrdude" "gcc-avr" "binutils-avr" "avr-libc" "stm32flash" "libnewlib-arm-none-eabi" "gcc-arm-none-eabi" "binutils-arm-none-eabi" "libusb-1.0-0-dev")
     
     wait_for_apt_lock
-    sudo apt-get update -qq
+    katana_apt_get update -qq || return 1
     wait_for_apt_lock
-    if sudo apt-get install -y "${k_deps[@]}"; then
+    if katana_apt_get install -y "${k_deps[@]}"; then
         log_success "System dependencies installed."
     else
         log_error "Failed to install some dependencies. Check your internet connection."
@@ -333,18 +333,17 @@ function do_install_moonraker() {
     # 1. System Dependencies
     log_info "Installing system dependencies..."
     wait_for_apt_lock
-    sudo apt-get update -qq
+    katana_apt_get update -qq || return 1
     wait_for_apt_lock
-    # Deliberately tolerated: several of these package names differ between
-    # Debian releases (packagekit, libopenjp2-7), and a missing optional one
-    # must not abort provisioning. The venv/pip step below is the real gate —
-    # if a genuinely required header is absent, the requirements install fails
-    # there with a readable error instead of here with an apt exit code.
-    # shellcheck disable=SC2024 # the log is the invoking user's file; only the command needs root
-    sudo apt-get install -y python3-virtualenv python3-dev liblmdb-dev \
+    if ! katana_apt_get install -y python3-virtualenv python3-dev liblmdb-dev \
         libopenjp2-7 libsodium-dev zlib1g-dev libjpeg-dev packagekit \
-        python3-wheel python3-setuptools >>"${LOG_FILE:-/dev/null}" 2>&1 || \
+        python3-wheel python3-setuptools >>"${LOG_FILE:-/dev/null}" 2>&1; then
+        if ! katana_is_interactive; then
+            log_error "Moonraker system packages failed. Check ${LOG_FILE:-the log}."
+            return 1
+        fi
         log_warn "Some Moonraker system packages were unavailable — see ${LOG_FILE:-the log}."
+    fi
 
     # 2. Clone Repo
     local repo_dir="$HOME/moonraker"

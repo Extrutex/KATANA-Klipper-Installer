@@ -204,8 +204,7 @@ impl Host {
     }
 }
 
-// sudo relays TERM to its privileged command. Unprivileged jobs have a
-// dedicated process group, so compilers and other helpers receive it too.
+// Signal the supervised group and let sudo relay TERM across the privilege boundary.
 fn stop(child: &mut Child, group: bool, term_grace: Duration) {
     use rustix::process::{kill_process, kill_process_group, Pid, Signal};
     if let Some(pid) = i32::try_from(child.id()).ok().and_then(Pid::from_raw) {
@@ -307,6 +306,10 @@ impl System for Host {
         check_cancelled()?;
         let grace = if cmd.privileged { 30 } else { 0 };
         let timeout = cmd.timeout + Duration::from_secs(grace);
+        // A foreground job signal must reach unattended mutations only after
+        // their caller can record the result. Interactive sudo needs the tty.
+        let group = !cmd.privileged || self.noninteractive;
+        let unattended_apt = cmd.privileged && self.noninteractive && cmd.program == "apt-get";
         let mut command = if cmd.privileged {
             let mut c = Command::new("sudo");
             if self.noninteractive {
@@ -315,16 +318,28 @@ impl System for Host {
             // coreutils timeout runs as root and can kill the root command;
             // a signal from this unprivileged process only reaches sudo.
             c.args(["--", "timeout", "-k", "10"])
-                .arg(format!("{}s", cmd.timeout.as_secs()))
-                .arg(&cmd.program);
+                .arg(format!("{}s", cmd.timeout.as_secs()));
+            if unattended_apt {
+                c.args(["env", "DEBIAN_FRONTEND=noninteractive"]);
+            }
+            c.arg(&cmd.program);
             c
         } else {
-            let mut c = Command::new(&cmd.program);
-            c.process_group(0);
-            c
+            Command::new(&cmd.program)
         };
+        if group {
+            command.process_group(0);
+        }
+        command.args(&cmd.args);
+        if unattended_apt {
+            command.args([
+                "-o",
+                "Dpkg::Options::=--force-confdef",
+                "-o",
+                "Dpkg::Options::=--force-confold",
+            ]);
+        }
         command
-            .args(&cmd.args)
             .envs(cmd.env.iter().copied())
             .stdin(if cmd.input.is_some() {
                 Stdio::piped()
@@ -359,7 +374,7 @@ impl System for Host {
             .map(|(mut stdin, data)| std::thread::spawn(move || stdin.write_all(&data)));
         let status = wait_for(
             &mut child,
-            !cmd.privileged,
+            group,
             timeout,
             cmd.term_grace,
             &cmd.label(),

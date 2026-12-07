@@ -200,6 +200,7 @@ impl Fixture {
         let base = root.path().canonicalize().unwrap();
         let o = Options {
             unattended: false,
+            core_destinations: Vec::new(),
             held_home: None,
             moonraker: None,
             ui: ui.into(),
@@ -817,6 +818,30 @@ fn replacing_a_tree_refuses_mounted_files_and_directories() {
 }
 
 #[test]
+fn web_replacement_protects_the_existing_parent_of_a_missing_core_destination() {
+    let mut f = Fixture::new("fluidd");
+    f.old_web();
+    let instance = f.o.web().join("instance");
+    reusable_dir(&instance);
+    reusable_file(&instance.join("local.cfg"), "keep");
+    let alias = f.o.home.join("data");
+    symlink(&instance, &alias).unwrap();
+    let missing = alias.join("missing/config");
+    f.o.core_destinations.push(missing.clone());
+    for plan in [true, false] {
+        f.o.dry_run = plan;
+        let error = f.run(true).unwrap_err().to_string();
+        assert!(error.contains(instance.to_str().unwrap()), "{error}");
+        assert!(error.contains(missing.to_str().unwrap()), "{error}");
+        assert_eq!(fs::read(instance.join("local.cfg")).unwrap(), b"keep");
+        assert!(f.host.calls.borrow().is_empty() && f.release.calls.borrow().is_empty());
+    }
+    f.o.dry_run = true;
+    f.o.keep_installed = true;
+    assert!(f.run(true).unwrap().contains("reuse existing"));
+}
+
+#[test]
 fn unsafe_final_log_files_are_refused_in_plan_and_apply() {
     for suffix in ["access", "error"] {
         let mut f = Fixture::new("fluidd");
@@ -1326,4 +1351,24 @@ fn disabled_site_exceeding_the_read_limit_blocks_even_with_overwrite() {
         assert_eq!(fs::metadata(&cfg).unwrap().len(), size);
         assert!(!f.o.nginx.join("sites-enabled/mainsail").exists());
     }
+}
+
+#[test]
+fn disabled_site_with_non_utf8_bytes_requires_consent_and_can_be_restored() {
+    let mut f = Fixture::new("fluidd");
+    let cfg = f.o.nginx.join("sites-available/fluidd");
+    let original = b"# operator comment: \xff\n";
+    fs::write(&cfg, original).unwrap();
+    f.o.dry_run = true;
+    assert!(f.run(false).unwrap_err().to_string().contains("overwrite"));
+    f.run(true).unwrap();
+    assert_eq!(fs::read(&cfg).unwrap(), original);
+    f.o.dry_run = false;
+    f.host.failure.set(Some("nginx"));
+    assert!(f.run(true).is_err());
+    assert_eq!(fs::read(&cfg).unwrap(), original);
+    assert!(!f.o.nginx.join("sites-enabled/fluidd").exists());
+    f.host.failure.set(None);
+    f.run(true).unwrap();
+    assert!(fs::read_to_string(cfg).unwrap().contains("proxy_pass"));
 }

@@ -91,6 +91,7 @@ katana_install_stubs() {
 
     systemctl() { return 0; }
     apt-get()   { return 0; }
+    katana_apt_get() { apt-get "$@"; }
 }
 katana_install_stubs
 

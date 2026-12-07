@@ -109,6 +109,28 @@ def test_known_blockers_precede_packages_and_services(binary, host, fault):
 
 
 @pytest.mark.parametrize("plan", [True, False])
+def test_web_replacement_protects_a_core_inode_below_the_root(binary, host, plan):
+    root, env = plan_host(host)
+    args = argv(root, "standard", "mainsail")
+    script(root / "bin/systemctl", 'echo queried >> "$CALLS"; exit 91\n')
+    instance = root / "home/mainsail/instance"
+    instance.mkdir(parents=True)
+    original = instance / "operator.log"
+    original.write_bytes(b"keep this instance")
+    # Two names on the same device reproduce the identity seen via a bind mount.
+    os.link(original, root / "install.log")
+    env["KATANA_ALLOW_DESTRUCTIVE"] = "overwrite"
+    proc = run(binary, env, *args, "--dry-run" if plan else "--yes", "--json")
+    report = json.loads(proc.stdout)
+    detail = next(c["detail"] for c in report["checks"] if c["name"] == "plan_mainsail")
+    assert proc.returncode == 1 and str(original) in detail and "install.log" in detail
+    assert original.read_bytes() == b"keep this instance"
+    if not plan:
+        assert not (root / "calls").exists()
+    assert not (root / "home/mutation").exists()
+
+
+@pytest.mark.parametrize("plan", [True, False])
 def test_ui_and_core_file_alias_blocks_before_core(binary, host, plan):
     root, env = plan_host(host)
     args = argv(root, "standard", "mainsail")

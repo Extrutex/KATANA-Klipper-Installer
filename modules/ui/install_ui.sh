@@ -729,12 +729,7 @@ function setup_nginx() {
     # Check if nginx is installed
     if ! command -v nginx &> /dev/null; then
         if declare -f wait_for_apt_lock > /dev/null 2>&1; then wait_for_apt_lock; fi
-        if sudo -n true 2>/dev/null; then
-            sudo apt-get install -y nginx
-        else
-            echo "  [!] Sudo required to install nginx."
-            sudo apt-get install -y nginx
-        fi
+        katana_apt_get install -y nginx || return 1
     fi
     
     local nginx_dir avail_dir enabled_dir

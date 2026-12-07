@@ -12,23 +12,28 @@ pub(crate) fn kind(path: &Path) -> Result<Option<FileType>> {
     }
 }
 
-// Resolve the existing prefix, including symlinks in a not-yet-created path.
-pub(crate) fn resolved_destination(path: &Path) -> Result<PathBuf> {
+pub(crate) fn existing_ancestor(path: &Path) -> Result<&Path> {
     for parent in path.ancestors() {
         if kind(parent)?.is_some() {
-            let resolved = fs::canonicalize(parent)?;
-            return Ok(if parent == path {
-                resolved
-            } else {
-                resolved.join(path.strip_prefix(parent)?)
-            });
+            return Ok(parent);
         }
     }
     Err("destination must have an existing ancestor".into())
 }
 
+// Resolve the existing prefix, including symlinks in a not-yet-created path.
+pub(crate) fn resolved_destination(path: &Path) -> Result<PathBuf> {
+    let parent = existing_ancestor(path)?;
+    let resolved = fs::canonicalize(parent)?;
+    Ok(if parent == path {
+        resolved
+    } else {
+        resolved.join(path.strip_prefix(parent)?)
+    })
+}
+
 /// Open and inspect the same descriptor so a FIFO cannot block a plan.
-pub fn read_text(path: &Path, limit: u64) -> std::io::Result<String> {
+pub fn read_bytes(path: &Path, limit: u64) -> std::io::Result<Vec<u8>> {
     use std::io::Read;
     use std::os::unix::fs::OpenOptionsExt;
     let file = std::fs::OpenOptions::new()
@@ -41,16 +46,21 @@ pub fn read_text(path: &Path, limit: u64) -> std::io::Result<String> {
             path.display()
         )));
     }
-    let mut text = String::new();
-    file.take(limit + 1).read_to_string(&mut text)?;
-    if text.len() as u64 > limit {
+    let mut bytes = Vec::new();
+    file.take(limit + 1).read_to_end(&mut bytes)?;
+    if bytes.len() as u64 > limit {
         return Err(std::io::Error::other(format!(
             "{} exceeds {} bytes",
             path.display(),
             limit
         )));
     }
-    Ok(text)
+    Ok(bytes)
+}
+
+pub fn read_text(path: &Path, limit: u64) -> std::io::Result<String> {
+    String::from_utf8(read_bytes(path, limit)?)
+        .map_err(|e| std::io::Error::new(ErrorKind::InvalidData, e))
 }
 
 /// Reuse the locked open file description during an unattended run. Opening
