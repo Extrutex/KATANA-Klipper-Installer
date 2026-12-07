@@ -973,3 +973,23 @@ Both module runs passed 173 NEXUS cases in each Bash mode and reported the
 existing guarded `run_can_setup` warning. The optional full Python suite was
 skipped. Both interaction sweeps skipped answered PTY cases on macOS.
 Hosted CI and acceptance with live services on a Raspberry Pi remain pending.
+
+### Real Raspberry Pi run (2026-12-07)
+
+On a Raspberry Pi 4 running Debian 13 (trixie), arm64, the standard profile
+with Mainsail and the Rust binary selected completed both a fresh install and
+an idempotent rerun. Mainsail v2.19.0 and Moonraker v0.11.0 were installed.
+Klipper, Moonraker and nginx were active.
+
+Local regression tests cover four follow-up fixes.
+
+- Both unattended plans check noninteractive sudo before inspecting components.
+  A refusal names the privilege requirement and exits 1.
+- The Bash summary clears the screen only on a terminal. Redirected output is
+  plain text, and `NO_COLOR` suppresses summary colours on a terminal.
+- After web UI registration, the original Moonraker config moves to
+  `<data-dir>/backup/katana/web-registration-<id>/moonraker.conf`.
+  An unsafe destination or failed move leaves the original at its reported path.
+- After the nginx activation probe, the installer validates and reloads the
+  final site without the nonce. Failure rolls back the transaction. An
+  unchanged rerun produces a byte-identical site.

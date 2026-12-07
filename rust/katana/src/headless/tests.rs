@@ -22,6 +22,9 @@ impl Recorder {
 }
 
 impl Backend for Recorder {
+    fn check_sudo(&self) -> Result<(), String> {
+        self.call("sudo").map(drop)
+    }
     fn begin(&self, _: &Options) -> Result<(), String> {
         self.call("lock").map(drop)
     }
@@ -74,6 +77,7 @@ fn options() -> Options {
 fn stops_at_the_first_failed_boundary_and_only_completes_after_the_last_step() {
     let calls = [
         "lock",
+        "sudo",
         "plan_mainsail",
         "plan_klipper",
         "plan_moonraker",
@@ -127,7 +131,7 @@ fn preview_collects_all_blockers_without_host_preflight_or_installation() {
     assert_eq!(result.code, 1);
     assert_eq!(
         *backend.calls.borrow(),
-        ["plan_klipper", "plan_moonraker", "plan_mainsail"]
+        ["sudo", "plan_klipper", "plan_moonraker", "plan_mainsail"]
     );
     assert!(result
         .stdout
@@ -185,6 +189,9 @@ fn standard_apply_publishes_all_three_components_under_the_shared_lock() {
         ui: install_ui::tests::Fixture,
     }
     impl Backend for Prefix {
+        fn check_sudo(&self) -> Result<(), String> {
+            Ok(())
+        }
         fn begin(&self, o: &Options) -> Result<(), String> {
             self.native.begin(o)
         }
@@ -266,6 +273,11 @@ fn standard_apply_publishes_all_three_components_under_the_shared_lock() {
         assert!(
             conf.contains("[update_manager Mainsail]") && conf.contains(&format!("port = {port}"))
         );
+        let detail = &result.report.checks.last().unwrap().detail;
+        let saved = detail.split_once("original at ").unwrap().1;
+        assert!(Path::new(saved).starts_with(root.join("data/backup/katana")));
+        assert!(Path::new(saved).is_file() && result.stdout.contains(detail));
+        assert!(result.report.to_json().render().contains(saved));
         let site = std::fs::read_to_string(root.join("nginx/sites-enabled/mainsail")).unwrap();
         let upstreams: Vec<_> = site
             .lines()

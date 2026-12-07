@@ -139,6 +139,7 @@ case "$*" in
             "http://127.0.0.1:80/.katana-install")
                 echo probe-config >> "$CALLS"
                 nonce=$(awk -F'"' '/location = \/[.]katana-install / {print $2}' "$HOME/nginx/sites-enabled/fluidd")
+                printf '%s' "$nonce" > "$HOME/probe-nonce"
                 if [ "$FAIL" = stale-generation ] || { [ "$FAIL" = old-worker ] && [ "$(grep -c '^probe-config$' "$CALLS")" = 1 ]; }; then
                     [ "$nonce" != "$OLD_NONCE" ] || exit 98
                     nonce="$OLD_NONCE"
@@ -213,7 +214,9 @@ else:
     if reinstall:
         result(invoke(binary, dict(env, FAIL=""), *args), 0, "install_fluidd")
         previous = (nginx / "sites-available/fluidd").read_text()
-        env["OLD_NONCE"] = re.search(r'location = /\.katana-install \{ return 200 "([0-9a-f]{32})"; \}', previous)[1]
+        assert "/.katana-install" not in previous
+        env["OLD_NONCE"] = (tmp_path / "probe-nonce").read_text()
+        assert re.fullmatch(r"[0-9a-f]{32}", env["OLD_NONCE"])
         (tmp_path / "calls").unlink()
         if failure == "stale-generation":
             with zipfile.ZipFile(release, "w") as archive:

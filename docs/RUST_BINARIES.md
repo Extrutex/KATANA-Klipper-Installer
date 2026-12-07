@@ -63,7 +63,10 @@ is no UI step. Replacing `--dry-run` with `--yes` applies the plan.
 
 The JSON object contains `profile`, the requested `ui`, `operation`
 (`plan` or `install`), `ready`, `fatal_checks` and ordered `checks`.
-A dry run prints every `plan_<step>` result. It can query systemd and inspect
+A dry run prints every `plan_<step>` result. Before inspecting any component,
+plan and apply check `sudo -n true` once for a non-root caller. Refusal blocks
+the plan with exit 1 and reports that passwordless sudo is required for an
+unattended install. The plan can then query systemd and inspect
 private polkit files with passwordless sudo. It performs no connectivity
 probe, package installation or deployment. The text plan names each blocked
 step and its reason.
@@ -94,9 +97,13 @@ flow can reuse a managed, publicly readable HORIZON tree with a regular
 
 Mainsail and Fluidd are registered in the selected instance's Moonraker
 configuration after UI activation. An existing section is kept. When a new
-section is published, the previous config is retained in a private
-`.katana-web-registration-*/moonraker.conf` beside it. Optional registration
-failures appear in the UI detail. Core command output goes to the explicit
+section is published, the original inode is moved to
+`<data-dir>/backup/katana/web-registration-<id>/moonraker.conf` on the same
+filesystem. New backup directories use mode 0700. If the destination is unsafe,
+already occupied or unavailable, the original stays in its private staging
+directory under `config/`. The text output and the JSON UI finding's `detail`
+give the recovery path in either case. Optional registration failures also
+appear in that detail. Core command output goes to the explicit
 install log. Progress diagnostics go to stderr.
 
 The Bash entry point supplies its documented profile, UI and instance
@@ -123,7 +130,10 @@ the repository's version file and absolute web, nginx and log directory paths.
   After reload, bounded loopback requests on the selected port must return
   HTTP 200, the expected `index.html` digest and the activation nonce served
   by the new nginx configuration.
-  A failed probe triggers rollback while the backups are still available.
+  Once the probe succeeds, the installer publishes the site without
+  `/.katana-install`, runs `nginx -t` again and reloads nginx. A failure at
+  any of these stages uses the same rollback as a failed probe. An unchanged
+  rerun leaves the final site byte-identical.
 - `--dry-run` checks the pin, inspects the destinations and checks overwrite
   consent for both the bundle and the nginx site. It requires no network,
   sudo or running service. To apply, replace `--dry-run` with `--yes`. Replacing

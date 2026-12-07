@@ -100,6 +100,10 @@ function run_autopilot() {
 
 # POST-INSTALL VERIFICATION
 function post_install_verify() {
+    # The summary and its nested banner share the logging palette.
+    if [[ ! -t 1 || -n "${NO_COLOR:-}" ]]; then
+        local C_PURPLE='' C_NEON='' C_GREEN='' C_RED='' C_GREY='' C_YELLOW='' NC=''
+    fi
     draw_header "INSTALLATION SUMMARY"
     echo ""
     

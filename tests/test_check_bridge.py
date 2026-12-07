@@ -415,17 +415,25 @@ def test_selected_ui_bridge_never_retries_mutation(sandbox, status, name):
     assert not (sandbox / "calls").exists()
 
 
-def test_real_ui_bridge_blocked_plan_and_bash_fallback(sandbox, monkeypatch):
+@pytest.fixture
+def plan_tools(sandbox, monkeypatch):
+    tools = sandbox / "bin"
+    tools.mkdir()
+    sudo = tools / "sudo"
+    sudo.write_text('#!/bin/sh\n[ "$*" = "-n true" ] || { echo unexpected >> "$HOME/host-calls"; exit 98; }\n')
+    sudo.chmod(0o755)
+    monkeypatch.setenv("PATH", str(tools) + os.pathsep + os.environ["PATH"])
+    return tools
+
+
+def test_real_ui_bridge_blocked_plan_and_bash_fallback(sandbox, plan_tools):
     selected = os.environ.get("KATANA_RUST_BIN")
     if not selected:
         pytest.skip("set KATANA_RUST_BIN for the real installer bridge")
-    tools = sandbox / "bin"
-    tools.mkdir()
-    for name in ("sudo", "apt-get", "nginx", "systemctl", "curl", "dpkg-query"):
-        stub = tools / name
+    for name in ("apt-get", "nginx", "systemctl", "curl", "dpkg-query"):
+        stub = plan_tools / name
         stub.write_text('#!/bin/sh\nprintf "%s\\n" "$0 $*" >> "$HOME/host-calls"\nexit 98\n')
         stub.chmod(0o755)
-    monkeypatch.setenv("PATH", str(tools) + os.pathsep + os.environ["PATH"])
     horizon = sandbox / "horizon"
     horizon.mkdir()
     (horizon / "index.html").touch()
@@ -491,7 +499,7 @@ def test_menu_uses_rust_reuse_decision_for_overwrite(sandbox, unusable, approve)
     assert index.read_text() == "existing UI" and extra.exists()
 
 
-def test_headless_preflight_refuses_before_starting_core_install(sandbox):
+def test_headless_preflight_refuses_before_starting_core_install(sandbox, plan_tools):
     selected = os.environ.get("KATANA_RUST_BIN")
     if not selected:
         pytest.skip("set KATANA_RUST_BIN for the real installer plan")

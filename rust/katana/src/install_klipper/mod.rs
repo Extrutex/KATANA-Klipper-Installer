@@ -12,6 +12,7 @@ use std::collections::BTreeMap;
 use std::fs::{self, File, OpenOptions};
 use std::io::{ErrorKind, IsTerminal, Read, Write};
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
+use std::os::fd::{AsFd, BorrowedFd};
 use std::os::unix::fs::{FileTypeExt, MetadataExt, OpenOptionsExt, PermissionsExt};
 use std::path::{Component as PathPart, Path, PathBuf};
 use std::time::Duration;
@@ -199,6 +200,9 @@ fn overlaps(a: &Path, b: &Path) -> bool {
     a.starts_with(b) || b.starts_with(a)
 }
 
+type RegistrationRename<'a> =
+    dyn Fn(BorrowedFd, &Path, BorrowedFd, &Path, RenameFlags) -> Result<()> + 'a;
+
 impl Options {
     pub fn parse(component: Component, args: &[String]) -> std::result::Result<Self, String> {
         let mut flags = BTreeMap::new();
@@ -340,16 +344,12 @@ impl Options {
     }
 
     pub fn register_web_ui(&self, ui: &str) -> Result<String> {
-        self.register_web_ui_with(ui, &|from, to, flags| {
-            Ok(renameat_with(CWD, from, CWD, to, flags)?)
+        self.register_web_ui_with(ui, &|src, from, dst, to, flags| {
+            Ok(renameat_with(src, from, dst, to, flags)?)
         })
     }
 
-    fn register_web_ui_with(
-        &self,
-        ui: &str,
-        rename: &dyn Fn(&Path, &Path, RenameFlags) -> Result<()>,
-    ) -> Result<String> {
+    fn register_web_ui_with(&self, ui: &str, rename: &RegistrationRename) -> Result<String> {
         let (name, repo) = match ui {
             "mainsail" => ("Mainsail", "mainsail-crew/mainsail"),
             "fluidd" => ("Fluidd", "fluidd-core/fluidd"),
@@ -427,13 +427,13 @@ impl Options {
         {
             return fail("Moonraker config changed during registration");
         }
-        rename(&backup, &path, RenameFlags::EXCHANGE)?;
-        let _ = dir.keep();
+        rename(CWD, &backup, CWD, &path, RenameFlags::EXCHANGE)?;
+        let staging = dir.keep();
         if !matches!(matches_original(&backup), Ok(true)) {
             // An editor saved between inspection and exchange. Return its entry
             // only while our publication is still live. Keep both names on error.
             if matches_published(&path, &staged, &candidate).unwrap_or(false) {
-                rename(&backup, &path, RenameFlags::EXCHANGE).map_err(|e| {
+                rename(CWD, &backup, CWD, &path, RenameFlags::EXCHANGE).map_err(|e| {
                     format!("config changed; recovery at {}: {e}", backup.display())
                 })?;
             }
@@ -443,9 +443,22 @@ impl Options {
                 backup.display()
             ));
         }
+        if !matches_published(&path, &staged, &candidate).unwrap_or(false) {
+            return fail(format!(
+                "published Moonraker config changed; original at {}",
+                backup.display()
+            ));
+        }
+        let recovery = match archive_registration(&self.data_dir, &staging, rename) {
+            Ok(path) => path,
+            Err(error) => return Ok(format!(
+                "registered {name} with Moonraker; warning: could not archive recovery copy ({error}); original at {}",
+                backup.display()
+            )),
+        };
         Ok(format!(
             "registered {name} with Moonraker; original at {}",
-            backup.display()
+            recovery.display()
         ))
     }
 
@@ -524,6 +537,64 @@ impl Options {
             .replace("{{PORT}}", &self.port.unwrap_or_default().to_string())
             .replace("{{DATA_DIR}}", path_str(&self.data_dir))
     }
+}
+
+// Use directory-relative operations throughout. A symlink or cross-device
+// rename leaves the exchanged original in its private staging directory.
+fn archive_registration(
+    data: &Path,
+    staging: &Path,
+    rename: &RegistrationRename,
+) -> Result<PathBuf> {
+    use rustix::fs::{mkdirat, openat, Mode, OFlags};
+    let flags = OFlags::RDONLY | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC;
+    let open_dir = |parent: &File, name: &Path| -> Result<File> {
+        Ok(openat(parent, name, flags, Mode::empty())?.into())
+    };
+    let mut parent = File::open("/")?;
+    for component in data.strip_prefix("/")?.iter() {
+        parent = open_dir(&parent, component.as_ref())?;
+    }
+    let uid = rustix::process::geteuid().as_raw();
+    let check_dir = |dir: &File, forbidden_mode| -> Result<()> {
+        let meta = dir.metadata()?;
+        if meta.uid() != uid || meta.mode() & forbidden_mode != 0 {
+            return fail("unsafe recovery directory ownership or permissions");
+        }
+        Ok(())
+    };
+    check_dir(&parent, 0o022)?;
+    let config = open_dir(&parent, "config".as_ref())?;
+    check_dir(&config, 0o022)?;
+    let source = config.metadata()?;
+    let from = staging
+        .file_name()
+        .ok_or("missing recovery directory name")?;
+    let suffix = from
+        .to_str()
+        .and_then(|s| s.strip_prefix(".katana-web-registration-"))
+        .ok_or("invalid recovery directory name")?;
+    let name = format!("web-registration-{suffix}");
+    for (child, forbidden_mode) in [("backup", 0o022), ("katana", 0o077)] {
+        match mkdirat(&parent, child, Mode::RWXU) {
+            Ok(()) | Err(rustix::io::Errno::EXIST) => (),
+            Err(e) => return Err(e.into()),
+        }
+        parent = open_dir(&parent, child.as_ref())?;
+        check_dir(&parent, forbidden_mode)?;
+        let dest = parent.metadata()?;
+        if dest.dev() != source.dev() || dest.ino() == source.ino() {
+            return fail("recovery destination must be outside config on the same filesystem");
+        }
+    }
+    rename(
+        config.as_fd(),
+        from.as_ref(),
+        parent.as_fd(),
+        name.as_ref(),
+        RenameFlags::NOREPLACE,
+    )?;
+    Ok(data.join("backup/katana").join(name).join("moonraker.conf"))
 }
 
 // Linux exposes named POSIX access ACLs as system.posix_acl_access.

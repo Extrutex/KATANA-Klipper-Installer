@@ -65,6 +65,9 @@ impl Admin for FakeHost {
             fs::write(mount.join("keep"), "operator data")?;
             return fail("wrong site served");
         }
+        if let Some(command) = self.failure.get().and_then(|f| f.strip_prefix("final ")) {
+            self.failure.set(Some(command));
+        }
         if self.failure.get() == Some("probe") {
             return fail("wrong site served");
         }
@@ -310,10 +313,28 @@ fn fresh_reinstall_second_ui_and_skipped_download() {
     assert!(f.run(false).unwrap().ends_with("port 80"));
     assert!(!f.o.nginx.join("sites-enabled/default").is_symlink());
     assert!(f.o.nginx.join("sites-available/default").is_file());
+    let site = f.o.nginx.join("sites-enabled/mainsail");
+    let first = fs::read_to_string(&site).unwrap();
+    assert!(!first.contains("/.katana-install"));
+    let finish = [
+        "probe 80",
+        "tee",
+        "chmod",
+        "mv",
+        "nginx",
+        "systemctl reload",
+    ];
+    assert!(f
+        .host
+        .calls
+        .borrow()
+        .windows(finish.len())
+        .any(|w| w == finish));
     f.o.keep_installed = true;
     f.release.calls.borrow_mut().clear();
     assert!(f.run(false).unwrap().ends_with("port 80"));
     assert!(f.release.calls.borrow().is_empty());
+    assert_eq!(fs::read_to_string(site).unwrap(), first);
     f.o.ui = "fluidd".into();
     f.pin_digest();
     assert!(f.run(false).unwrap().ends_with("port 81"));
@@ -455,6 +476,9 @@ fn nginx_validation_and_service_failure_restore_exact_state() {
         "systemctl start",
         "systemctl reload",
         "probe",
+        "final mv",
+        "final nginx",
+        "final systemctl reload",
     ] {
         for reinstall in [true, false] {
             let mut f = Fixture::new("mainsail");
@@ -491,7 +515,11 @@ fn nginx_validation_and_service_failure_restore_exact_state() {
                     .iter()
                     .filter(|s| *s == "nginx")
                     .count(),
-                2
+                if matches!(failure, "final nginx" | "final systemctl reload") {
+                    3
+                } else {
+                    2
+                }
             );
             f.clean();
         }
@@ -636,12 +664,9 @@ fn runtime_enablement_is_made_persistent_and_restored_on_probe_failure() {
             .filter(|s| s.starts_with("systemctl") || s.starts_with("probe"))
             .collect();
         let mut expected = vec!["systemctl enable", "systemctl reload", "probe 81"];
+        expected.push("systemctl reload");
         if !succeeds {
-            expected.extend([
-                "systemctl reload",
-                "systemctl disable",
-                "systemctl --runtime enable",
-            ]);
+            expected.extend(["systemctl disable", "systemctl --runtime enable"]);
         }
         assert_eq!(actual, expected);
         f.clean();

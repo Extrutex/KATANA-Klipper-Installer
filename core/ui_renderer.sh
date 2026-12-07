@@ -316,7 +316,7 @@ function check_bed_distance_sensor_status() {
 # ============================================================
 
 function draw_header_main() {
-    clear
+    if [[ -t 1 ]]; then clear; fi
     echo -e "${C_PURPLE}"
     cat << "EOF"
           /\      _  __    _    _____    _    _   _    _      ___    ____

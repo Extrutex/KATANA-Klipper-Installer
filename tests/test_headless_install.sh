@@ -550,6 +550,8 @@ cp -R "$REPO_ROOT/core" "$ENTRY_TREE/core"
 cat > "$ENTRY_TREE/modules/engine/install_klipper.sh" <<'STUBMODULE'
 #!/bin/bash
 # Test module. Loaded by the real katanaos.sh in place of the real installer.
+sudo() { [[ "$*" == "-n true" ]]; }
+systemctl() { return 1; }
 check_environment() { return 0; }
 
 do_install_klipper() {

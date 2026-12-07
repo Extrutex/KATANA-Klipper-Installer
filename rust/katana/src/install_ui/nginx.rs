@@ -17,7 +17,8 @@ pub struct Plan {
     cfg: PathBuf,
     link: PathBuf,
     default: PathBuf,
-    config: String,
+    probe_config: String,
+    final_config: String,
     old_cfg: bool,
     old_link: bool,
     nonce: String,
@@ -387,7 +388,8 @@ impl Plan {
         let mut random = [0; 16];
         fs::File::open("/dev/urandom")?.read_exact(&mut random)?;
         let nonce = format!("{:032x}", u128::from_be_bytes(random));
-        let config = render_site(o, port, upstream, Some(&nonce));
+        let probe_config = render_site(o, port, upstream, Some(&nonce));
+        let final_config = render_site(o, port, upstream, None);
         let write_link = old_link.is_none() || {
             let target = fs::read_link(&link)?;
             target != cfg && target != Path::new("../sites-available").join(&o.ui)
@@ -406,7 +408,8 @@ impl Plan {
             cfg,
             link,
             default,
-            config,
+            probe_config,
+            final_config,
             old_cfg: old_cfg.is_some(),
             old_link: old_link.is_some(),
             nonce,
@@ -450,10 +453,13 @@ impl Plan {
             if self.old_cfg {
                 save(&self.cfg, "old-site")?;
             }
-            let new = tx.join("new-site");
-            admin.run("tee", &[&new], Some(self.config.as_bytes()))?;
-            cmd("chmod", &["0644".as_ref(), &new])?;
-            move_to(&new, &self.cfg)?;
+            let publish = |config: &str| -> Result<()> {
+                let new = tx.join("new-site");
+                admin.run("tee", &[&new], Some(config.as_bytes()))?;
+                cmd("chmod", &["0644".as_ref(), &new])?;
+                move_to(&new, &self.cfg)
+            };
+            publish(&self.probe_config)?;
             cfg_changed = true;
             if self.write_link {
                 if self.old_link {
@@ -479,7 +485,10 @@ impl Plan {
             }
             reloading = true;
             service("reload")?;
-            admin.verify_site(self.port, index, &self.nonce)
+            admin.verify_site(self.port, index, &self.nonce)?;
+            publish(&self.final_config)?;
+            validate()?;
+            service("reload")
         })();
         if let Err(cause) = apply {
             return crate::system::defer_cancellation(|| {

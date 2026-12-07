@@ -32,8 +32,9 @@ def plan_host(host):
     root, env = host
     (root / "nginx").mkdir()
     (root / "nginx/nginx.conf").write_text("http { include sites-enabled/*; }\n")
-    for tool in ("git", "apt-get", "virtualenv", "sudo", "curl", "nginx"):
+    for tool in ("git", "apt-get", "virtualenv", "curl", "nginx"):
         script(root / "bin" / tool, 'echo unexpected >> "$HOME/mutation"; exit 91\n')
+    script(root / "bin/sudo", '[ "$*" = "-n true" ] || { echo unexpected >> "$HOME/mutation"; exit 91; }\n')
     env = {k: v for k, v in env.items() if not k.startswith(("KATANA_MAINSAIL_", "KATANA_HORIZON_", "KATANA_FLUIDD_"))}
     return root, env
 
@@ -264,6 +265,38 @@ def bridge(root, env, binary, command):
                KATANA_POLKIT_DIR=str(root / "polkit"))
     return subprocess.run(["bash", "-c", 'source "$KATANA_ROOT/core/headless.sh"\n' + command],
                           env=env, capture_output=True, text=True, timeout=15, stdin=subprocess.DEVNULL)
+
+
+@pytest.mark.skipif(os.geteuid() == 0, reason="root skips the sudo probe")
+@pytest.mark.parametrize("plan", [True, False])
+def test_password_protected_sudo_blocks_before_component_queries(binary, host, plan):
+    root, env = plan_host(host)
+    script(root / "bin/sudo", 'echo "$*" >> "$HOME/probes"; exit 1\n')
+    script(root / "bin/systemctl", 'echo unexpected >> "$CALLS"; exit 91\n')
+    reason = "passwordless sudo is required for an unattended install (sudo -n refused)"
+    native = run(binary, env, *argv(root, "minimal", "none"), "--dry-run" if plan else "--yes")
+    bash = bridge(root, env, "", f"run_headless_install minimal none {int(not plan)} {int(plan)}")
+    assert native.returncode == bash.returncode == 1
+    for result in (native, bash):
+        assert reason in (result.stdout if plan else result.stderr)
+    if plan:
+        assert native.stdout == bash.stdout and "BLOCKED:" in native.stdout
+    assert (root / "home/probes").read_text().splitlines() == ["-n true"] * 2
+    assert not (root / "calls").exists()
+
+
+def test_redirected_summary_is_plain_text(host):
+    root, env = host
+    proc = bridge(root, env, "", r"""
+source "$KATANA_ROOT/core/ui_renderer.sh"
+source "$KATANA_ROOT/core/dispatchers.sh"
+KATANA_VERSION=fixture
+clear() { printf '\033[H\033[2J\033[3J'; }
+systemctl() { return 0; }
+post_install_verify
+""")
+    assert proc.returncode == 0 and "INSTALLATION SUMMARY" in proc.stdout
+    assert "klipper.service  RUNNING" in proc.stdout and "\x1b" not in proc.stdout
 
 
 def test_bridge_matches_native_plan_and_confirmation(binary, host):

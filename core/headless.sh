@@ -97,6 +97,12 @@ headless_ui_blocked_reason() {
     )
 }
 
+headless_sudo_blocked_reason() {
+    if [[ "$EUID" -ne 0 ]] && ! sudo -n true </dev/null >/dev/null 2>&1; then
+        printf '%s\n' "passwordless sudo is required for an unattended install (sudo -n refused)"
+    fi
+}
+
 # Prints the plan a run would execute. Reads the pin and installation destinations, writes
 # nothing, needs no root — which is what makes the CLI testable off the target
 # hardware. Returns 1 when a step is BLOCKED, i.e. the run would fail.
@@ -123,22 +129,22 @@ headless_print_plan() {
     fi
     headless_log "  steps:"
     local step=0 blocked=0 reason
-    local component
+    local component sudo_reason
+    sudo_reason="$(headless_sudo_blocked_reason)"
     for component in $components; do
         [[ "$component" == "ui" && "$ui" == "none" ]] && continue
         step=$((step + 1))
-        case "$component" in
-            klipper|moonraker)
-                headless_log "    $step. $component" ;;
-            ui)
-                reason="$(headless_ui_blocked_reason "$ui")"
-                if [[ -n "$reason" ]]; then
-                    headless_log "    $step. $ui   BLOCKED: $reason"
-                    blocked=1
-                else
-                    headless_log "    $step. $ui"
-                fi ;;
-        esac
+        reason="$sudo_reason"
+        if [[ "$component" == ui ]]; then
+            component="$ui"
+            [[ -n "$reason" ]] || reason="$(headless_ui_blocked_reason "$ui")"
+        fi
+        if [[ -n "$reason" ]]; then
+            headless_log "    $step. $component   BLOCKED: $reason"
+            blocked=1
+        else
+            headless_log "    $step. $component"
+        fi
     done
     [[ $step -eq 0 ]] && headless_log "    (nothing to do)"
     if [[ "$blocked" -eq 1 ]]; then
@@ -408,10 +414,13 @@ run_headless_install() {
         return $KATANA_EXIT_UNCONFIRMED
     fi
 
-    # A web UI step that is certain to fail (no pinned release, no checksum,
-    # broken mirror settings) is detected before Klipper is installed, so a
-    # run never stops halfway for a reason known up front.
+    # Check shared privileges and the selected UI before installing Klipper.
     local blocked_reason
+    blocked_reason="$(headless_sudo_blocked_reason)"
+    if [[ -n "$blocked_reason" ]]; then
+        headless_err "KATANA: $blocked_reason — nothing installed."
+        return $KATANA_EXIT_STEP_FAILED
+    fi
     if [[ "$ui" != "none" && "$(headless_components_for "$profile")" == *ui* ]]; then
         blocked_reason="$(headless_ui_blocked_reason "$ui")"
         if [[ -n "$blocked_reason" ]]; then

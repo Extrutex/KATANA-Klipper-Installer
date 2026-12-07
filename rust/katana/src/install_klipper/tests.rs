@@ -1590,27 +1590,81 @@ fn registration_keeps_live_config_at_each_publication_boundary() {
     fs::write(&live, original).unwrap();
     let original_inode = live.metadata().unwrap().ino();
     let moves = std::cell::Cell::new(0);
-    options
-        .register_web_ui_with("fluidd", &|from, to, flags| {
+    let detail = options
+        .register_web_ui_with("fluidd", &|src, from, dst, to, flags| {
             assert!(live.is_file());
-            renameat_with(CWD, from, CWD, to, flags)?;
+            renameat_with(src, from, dst, to, flags)?;
             moves.set(moves.get() + 1);
             assert!(live.is_file(), "live config disappeared during publication");
             Ok(())
         })
         .unwrap();
-    assert_eq!(moves.get(), 1);
-    let backup = fs::read_dir(live.parent().unwrap())
-        .unwrap()
-        .map(|e| e.unwrap().path())
-        .find(|p| p.is_dir())
-        .unwrap()
-        .join("moonraker.conf");
+    assert_eq!(moves.get(), 2);
+    assert_eq!(fs::read_dir(live.parent().unwrap()).unwrap().count(), 1);
+    let backup = Path::new(detail.split_once("original at ").unwrap().1);
+    assert!(backup.starts_with(options.data_dir.join("backup/katana")));
+    for dir in backup.ancestors().skip(1).take(3) {
+        assert_eq!(dir.metadata().unwrap().mode() & 0o777, 0o700);
+    }
     assert_eq!(backup.metadata().unwrap().ino(), original_inode);
     assert_eq!(fs::read_to_string(backup).unwrap(), original);
     assert!(fs::read_to_string(live)
         .unwrap()
         .contains("[update_manager Fluidd]"));
+}
+
+#[test]
+fn unsafe_archive_keeps_and_reports_the_original_in_staging() {
+    for unsafe_dir in [
+        "backup",
+        "backup/katana",
+        "public",
+        "collision",
+        "cross-device",
+    ] {
+        let env = Env::new();
+        let options = env.options(Component::Moonraker, &[]);
+        let live = options.config_path();
+        fs::create_dir_all(live.parent().unwrap()).unwrap();
+        fs::write(&live, "[server]\n# original\n").unwrap();
+        let original = live.metadata().unwrap().ino();
+        let archive = options.data_dir.join("backup/katana");
+        let outside = env.p("outside");
+        fs::create_dir(&outside).unwrap();
+        if unsafe_dir.starts_with("backup") {
+            let link = options.data_dir.join(unsafe_dir);
+            fs::create_dir_all(link.parent().unwrap()).unwrap();
+            std::os::unix::fs::symlink(&outside, link).unwrap();
+        } else {
+            fs::create_dir_all(&archive).unwrap();
+            let mode = if unsafe_dir == "public" { 0o777 } else { 0o700 };
+            fs::set_permissions(&archive, fs::Permissions::from_mode(mode)).unwrap();
+        }
+        let detail = options
+            .register_web_ui_with("fluidd", &|src, from, dst, to, flags| {
+                if flags == RenameFlags::NOREPLACE {
+                    match unsafe_dir {
+                        "cross-device" => return Err(rustix::io::Errno::XDEV.into()),
+                        "collision" => fs::create_dir(archive.join(to))?,
+                        _ => (),
+                    }
+                }
+                Ok(renameat_with(src, from, dst, to, flags)?)
+            })
+            .unwrap();
+        assert!(detail.contains("warning:"));
+        let backup = Path::new(detail.split_once("original at ").unwrap().1);
+        assert!(backup.starts_with(live.parent().unwrap()));
+        assert_eq!(backup.metadata().unwrap().ino(), original);
+        assert_eq!(
+            fs::read_to_string(backup).unwrap(),
+            "[server]\n# original\n"
+        );
+        assert!(fs::read_to_string(live)
+            .unwrap()
+            .contains("[update_manager Fluidd]"));
+        assert_eq!(fs::read_dir(outside).unwrap().count(), 0);
+    }
 }
 
 #[test]
@@ -1624,12 +1678,12 @@ fn registration_preserves_edits_racing_with_publication_and_recovery() {
     let edits = ["first local edit", "second local edit"];
     let calls = std::cell::Cell::new(0);
     let error = options
-        .register_web_ui_with("fluidd", &|from, to, flags| {
+        .register_web_ui_with("fluidd", &|src, from, dst, to, flags| {
             let index = calls.get();
             let saved = parent.join("editor-save");
             fs::write(&saved, edits[index])?;
             fs::rename(saved, &live)?;
-            renameat_with(CWD, from, CWD, to, flags)?;
+            renameat_with(src, from, dst, to, flags)?;
             calls.set(index + 1);
             Ok(())
         })

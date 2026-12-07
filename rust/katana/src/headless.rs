@@ -2,7 +2,7 @@
 use crate::install_klipper::{self as core, Component};
 use crate::install_path::resolved_destination;
 use crate::report::{Check, Report};
-use crate::system::{self, Cmd, Host};
+use crate::system::{self, Cmd, Host, System};
 use crate::{env_check, install_ui, json::Json};
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
@@ -162,6 +162,7 @@ enum Step {
 }
 
 trait Backend {
+    fn check_sudo(&self) -> Result<(), String>;
     fn begin(&self, o: &Options) -> Result<(), String>;
     fn step(&self, options: &Options, step: Step, plan: bool) -> Result<String, String>;
     fn environment(&self) -> Report;
@@ -317,6 +318,23 @@ impl Native {
 }
 
 impl Backend for Native {
+    fn check_sudo(&self) -> Result<(), String> {
+        let host = Host::new(true);
+        if host.euid() != 0 {
+            let probe = Cmd::new("sudo", Duration::from_secs(5))
+                .args(["-n", "true"])
+                .hard_deadline();
+            system::run(&host, probe).map_err(|e| {
+                if system::interrupted() {
+                    return e.to_string();
+                }
+                "passwordless sudo is required for an unattended install (sudo -n refused)"
+                    .to_owned()
+            })?;
+        }
+        Ok(())
+    }
+
     fn begin(&self, o: &Options) -> Result<(), String> {
         self.home
             .replace(Some(o.klipper.lock_home().map_err(|e| e.to_string())?));
@@ -510,8 +528,9 @@ fn execute(o: &Options, backend: &dyn Backend) -> Outcome {
         }
         Ok(detail)
     };
+    let privilege = backend.check_sudo();
     for (index, step) in plans.into_iter().enumerate() {
-        let result = run_step(step, true);
+        let result = privilege.clone().and_then(|()| run_step(step, true));
         let label = o.label(step);
         if o.dry_run {
             let reason = result
