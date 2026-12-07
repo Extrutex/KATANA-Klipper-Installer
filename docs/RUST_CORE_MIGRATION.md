@@ -992,6 +992,10 @@ Local regression tests cover four follow-up fixes.
 - After web UI registration, the original Moonraker config moves to
   `<data-dir>/backup/katana/web-registration-<id>/moonraker.conf`.
   An unsafe destination or failed move leaves the original at its reported path.
+  The data and config directories may be group-writable only for the user's
+  own primary group (Debian's default umask 0002); any other group, world write
+  access or a foreign owner is unsafe. The second Raspberry Pi run found that
+  the first version refused every default Debian layout.
 - After the nginx activation probe, the installer checks that the available
   site still matches the published probe before replacing it. After the final
   reload, both `/index.html` and the former nonce URL must serve the expected

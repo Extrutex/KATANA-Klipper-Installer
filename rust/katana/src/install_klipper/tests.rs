@@ -1619,6 +1619,66 @@ fn registration_keeps_live_config_at_each_publication_boundary() {
         .contains("[update_manager Fluidd]"));
 }
 
+// Debian's default umask 0002 leaves printer_data and config group-writable
+// for the user's own primary group; a real Raspberry Pi run hit exactly this.
+#[test]
+fn archive_accepts_group_writable_dirs_of_the_users_own_group_only() {
+    // (data/config in own group, world-writable, group-writable backup, archived)
+    for (group_is_own, world, open_backup, archived) in [
+        (true, false, false, true),
+        (true, true, false, false),
+        (false, false, false, false),
+        (true, false, true, false),
+    ] {
+        let env = Env::new();
+        let options = env.options(Component::Moonraker, &[]);
+        let live = options.config_path();
+        let own = super::primary_gid(rustix::process::geteuid().as_raw()).unwrap();
+        // The exception needs a Linux ACL check; elsewhere it stays strict.
+        let archived = archived && cfg!(target_os = "linux");
+        let other = rustix::process::getgroups()
+            .unwrap()
+            .into_iter()
+            .map(|g| g.as_raw())
+            .find(|&g| g != own);
+        if !group_is_own && other.is_none() {
+            // A second group is needed to prove that foreign groups stay unsafe.
+            continue;
+        }
+        let group = if group_is_own { own } else { other.unwrap() };
+        let mode = if world { 0o777 } else { 0o775 };
+        for dir in [options.data_dir.as_path(), live.parent().unwrap()] {
+            fs::create_dir_all(dir).unwrap();
+            std::os::unix::fs::chown(dir, None, Some(group)).unwrap();
+            fs::set_permissions(dir, fs::Permissions::from_mode(mode)).unwrap();
+        }
+        if open_backup {
+            // The exception covers only data and config, never the backup tree.
+            let backup = options.data_dir.join("backup");
+            fs::create_dir(&backup).unwrap();
+            std::os::unix::fs::chown(&backup, None, Some(own)).unwrap();
+            fs::set_permissions(&backup, fs::Permissions::from_mode(0o775)).unwrap();
+        }
+        fs::write(&live, "[server]\n# original\n").unwrap();
+        let detail = options
+            .register_web_ui_with("fluidd", &|src, from, dst, to, flags| {
+                Ok(renameat_with(src, from, dst, to, flags)?)
+            })
+            .unwrap();
+        let backup = Path::new(detail.split_once("original at ").unwrap().1);
+        assert_eq!(
+            backup.starts_with(options.data_dir.join("backup/katana")),
+            archived,
+            "group_is_own={group_is_own} world={world} open_backup={open_backup}: {detail}"
+        );
+        assert_eq!(detail.contains("warning:"), !archived);
+        assert_eq!(
+            fs::read_to_string(backup).unwrap(),
+            "[server]\n# original\n"
+        );
+    }
+}
+
 #[test]
 fn unsafe_archive_keeps_and_reports_the_original_in_staging() {
     for unsafe_dir in [

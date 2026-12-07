@@ -556,16 +556,28 @@ fn archive_registration(
         parent = open_dir(&parent, component.as_ref())?;
     }
     let uid = rustix::process::geteuid().as_raw();
-    let check_dir = |dir: &File, forbidden_mode| -> Result<()> {
+    let check_dir = |dir: &File, forbidden_mode: u32| -> Result<()> {
         let meta = dir.metadata()?;
         if meta.uid() != uid || meta.mode() & forbidden_mode != 0 {
             return fail("unsafe recovery directory ownership or permissions");
         }
         Ok(())
     };
-    check_dir(&parent, 0o022)?;
+    // Debian's default umask 0002 makes the data and config directories
+    // group-writable. Accept that only for these two directories, only for the
+    // account's primary group and only without an access ACL, whose mask would
+    // otherwise hide in the group bits. The backup tree keeps the strict masks.
+    // This adds no exposure: the fallback location, the staging directory in
+    // config/, sits under the same group-writable parents as the live config.
+    let primary = primary_gid(uid);
+    let check_data_dir = |dir: &File| -> Result<()> {
+        let meta = dir.metadata()?;
+        let own_group = primary == Some(meta.gid()) && !has_access_acl(dir)?;
+        check_dir(dir, if own_group { 0o002 } else { 0o022 })
+    };
+    check_data_dir(&parent)?;
     let config = open_dir(&parent, "config".as_ref())?;
-    check_dir(&config, 0o022)?;
+    check_data_dir(&config)?;
     let source = config.metadata()?;
     let from = staging
         .file_name()
@@ -595,6 +607,47 @@ fn archive_registration(
         RenameFlags::NOREPLACE,
     )?;
     Ok(data.join("backup/katana").join(name).join("moonraker.conf"))
+}
+
+// The account's primary group from the user database, not the process group,
+// which newgrp or sg can change. None keeps the strict permission check.
+fn primary_gid(uid: u32) -> Option<u32> {
+    let mut pwd = std::mem::MaybeUninit::<libc::passwd>::uninit();
+    let mut buf = vec![0 as libc::c_char; 16 * 1024];
+    let mut result = std::ptr::null_mut();
+    // SAFETY: every pointer refers to live, correctly sized storage, and the
+    // record is read only after getpwuid_r reports a match.
+    let rc = unsafe {
+        libc::getpwuid_r(
+            uid as libc::uid_t,
+            pwd.as_mut_ptr(),
+            buf.as_mut_ptr(),
+            buf.len(),
+            &mut result,
+        )
+    };
+    if rc != 0 || result.is_null() {
+        return None;
+    }
+    // SAFETY: getpwuid_r initialised the record it returned.
+    Some(unsafe { pwd.assume_init() }.pw_gid)
+}
+
+// Any access ACL, or an error while checking for one, counts as present.
+fn has_access_acl(dir: &File) -> Result<bool> {
+    #[cfg(target_os = "linux")]
+    {
+        match rustix::fs::fgetxattr(dir, "system.posix_acl_access", &mut [0u8; 0][..]) {
+            Err(rustix::io::Errno::NODATA) | Err(rustix::io::Errno::OPNOTSUPP) => Ok(false),
+            _ => Ok(true),
+        }
+    }
+    // No ACL inspection elsewhere: keep the strict permission check.
+    #[cfg(not(target_os = "linux"))]
+    {
+        let _ = dir;
+        Ok(true)
+    }
 }
 
 // Linux exposes named POSIX access ACLs as system.posix_acl_access.

@@ -99,7 +99,9 @@ Mainsail and Fluidd are registered in the selected instance's Moonraker
 configuration after UI activation. An existing section is kept. When a new
 section is published, the original inode is moved to
 `<data-dir>/backup/katana/web-registration-<id>/moonraker.conf` on the same
-filesystem. New backup directories use mode 0700. If the destination is unsafe,
+filesystem. New backup directories use mode 0700. The data and config
+directories may be group-writable only for the user's own primary group, as
+Debian's default umask 0002 creates them. If the destination is unsafe,
 already occupied or unavailable, the original stays in its private staging
 directory under `config/`. The text output and the JSON UI finding's `detail`
 give the recovery path in either case. Optional registration failures also
