@@ -419,9 +419,10 @@ before.
 
 Moonraker allows clients in `[authorization] trusted_clients` to connect without
 authentication. A new KATANA config always trusts `127.0.0.1` and `::1`. It also
-trusts the on-link IPv4 networks and stable global-scope IPv6 prefixes (ULA and
-GUA) on the interface used by the IPv4 default route. If KATANA cannot identify
-one interface and its networks, it warns and trusts only localhost.
+trusts directly connected subnets on the IPv4 default interface when the whole
+route prefix lies in `10.0.0.0/8`, `172.16.0.0/12`, `192.168.0.0/16` or
+`fc00::/7`. The preview lists public prefixes that need an explicit override.
+If discovery finds no eligible private subnet, only localhost is trusted.
 
 Use `--dry-run` to see the list. To choose the networks explicitly, pass, for
 example, `--trusted-clients 192.0.2.0/24,2001:db8::/64` to `katana install` or

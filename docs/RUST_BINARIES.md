@@ -302,12 +302,16 @@ from `KATANA_SYSTEMD_DIR` and `KATANA_POLKIT_DIR`, defaulting to
 
 For a new config, `install-moonraker` and `install` query
 `ip -j -4 route show default`. All default routes must identify the same
-interface. From `ip -j addr show dev <interface>` the installer derives the
-IPv4 network addresses and global-scope ULA and GUA networks at their
-configured prefix lengths. It skips link-local, temporary and deprecated
-addresses, deduplicates networks and always includes `127.0.0.1` and `::1`.
-Missing or ambiguous routes, empty results, unavailable commands, malformed
-output and query timeouts produce a warning and localhost-only trust.
+interface. For each eligible address on that interface, the installer selects
+the most specific direct route containing it from `ip -j -4 route show dev` or
+`ip -j -6 route show dev` for that interface. The route supplies the prefix
+length, including for addresses configured with `noprefixroute`. Link-local,
+temporary and deprecated addresses and routes through a gateway are excluded.
+
+Automatic trust requires the entire prefix to fit in an RFC 1918 IPv4 range or
+the IPv6 unique-local range (`fc00::/7`). The preview lists confirmed public
+prefixes with override instructions. If no eligible private prefix remains or
+discovery fails, the list contains only `127.0.0.1` and `::1`.
 
 `--trusted-clients <CIDR[,CIDR...]>` replaces discovery. Use numeric network
 addresses with explicit nonzero prefix lengths and no host bits. Use
@@ -320,9 +324,10 @@ configs still apply.
 
 The text preview names the trusted clients. In JSON, the successful
 `plan_moonraker` or `install_moonraker` check includes a `trusted_clients`
-array for a generated config and a `trust_warning` string when discovery
-falls back to localhost. When reusing a config, the check describes reuse
-and omits both fields.
+array for a generated config, or `trust_preserved: true` for a reused config.
+The optional `trust_warning` explains excluded public prefixes or a fallback
+to localhost. Both Bash bridges pass `--require-private-on-link` to native
+commands that install Moonraker. Older binaries reject this flag before apply.
 
 ## Artifact contents
 

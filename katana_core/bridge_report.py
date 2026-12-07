@@ -55,6 +55,12 @@ def validate(report, command, status, targets=()):
         check["detail"] = "".join(
             char if char.isprintable() else repr(char)[1:-1] for char in check["detail"]
         )
+        if check["ok"] and check["name"] in ("plan_moonraker", "install_moonraker"):
+            if "trust_preserved" in check:
+                if check["trust_preserved"] is not True or "trusted_clients" in check:
+                    raise ValueError("invalid preserved trust result")
+            elif "trusted_clients" not in check:
+                raise ValueError("missing Moonraker trusted clients")
         if "trusted_clients" in check:
             clients = check["trusted_clients"]
             if not isinstance(clients, list) or clients[:2] != ["127.0.0.1", "::1"]:
@@ -175,8 +181,7 @@ def render_headless(report, args):
         for index, (step, check) in enumerate(zip(steps, checks), 1):
             reason = "" if check["ok"] else "   BLOCKED: " + check["detail"]
             print(f"    {index}. {step}{reason}")
-            if step == "moonraker" and check["ok"] and (
-                    "trusted_clients" in check or "Trusted clients: keep existing moonraker.conf settings" in check["detail"]):
+            if step == "moonraker" and check["ok"]:
                 clients = check.get("trusted_clients")
                 summary = "keep existing moonraker.conf settings" if clients is None else ", ".join(clients)
                 if check.get("trust_warning"):

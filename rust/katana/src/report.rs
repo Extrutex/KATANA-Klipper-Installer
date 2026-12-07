@@ -61,6 +61,8 @@ impl Check {
             if let Some(reason) = &trust.warning {
                 fields.push(("trust_warning", Json::str(reason)));
             }
+        } else if self.ok && matches!(self.name, "plan_moonraker" | "install_moonraker") {
+            fields.push(("trust_preserved", Json::Bool(true)));
         }
         Json::Obj(fields)
     }

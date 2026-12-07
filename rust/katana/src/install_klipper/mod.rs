@@ -213,6 +213,7 @@ impl Options {
             let moonraker = component == Component::Moonraker;
             let value = match flag.as_str() {
                 "--json" | "--dry-run" | "--yes" => "",
+                "--require-private-on-link" if moonraker => "",
                 "--home" | "--data-dir" | "--service" | "--user" | "--systemd-dir"
                 | "--log-file" => take(&mut args, flag)?,
                 "--port" | "--polkit-dir" | "--trusted-clients" if moonraker => {

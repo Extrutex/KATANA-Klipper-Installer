@@ -1006,8 +1006,10 @@ Local regression tests cover four follow-up fixes.
 
 ### Steps 4 and 5 — Moonraker trusted clients
 
-New configs trust loopback and networks on the IPv4 default interface.
-An ambiguous or unavailable interface leaves only loopback trusted. Both
-install paths preview the result and retain the trust list in reused configs.
+Both install paths trust loopback and confirmed private on-link prefixes on
+the IPv4 default interface. The route supplies the prefix length. Public
+prefixes appear in the preview and require an override. The Bash bridges
+require this policy before a native install can start. The fallback preview
+blocks unusable config destinations and checks existing configs read-only.
 See [Moonraker trusted clients](RUST_BINARIES.md#moonraker-trusted-clients)
 for the native option, Bash override and JSON fields.

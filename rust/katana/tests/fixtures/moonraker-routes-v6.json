@@ -1,0 +1,6 @@
+[
+  {"dst":"fc00::/6","dev":"lan0","protocol":"kernel"},
+  {"dst":"fd01:2:3:4::/64","dev":"lan0","protocol":"kernel"},
+  {"dst":"2001:db8::/56","dev":"lan0","protocol":"ra"},
+  {"dst":"2001:db8:1::/64","dev":"lan0","protocol":"kernel"}
+]

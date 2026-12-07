@@ -163,6 +163,12 @@ impl System for Fake {
                         ok(self.routes.ok_or("cannot start ip: not found")?)
                     }
                     "ip -j addr show dev lan0" => ok(&self.addresses),
+                    "ip -j -4 route show dev lan0" => ok(include_str!(
+                        "../../tests/fixtures/moonraker-routes-v4.json"
+                    )),
+                    "ip -j -6 route show dev lan0" => ok(include_str!(
+                        "../../tests/fixtures/moonraker-routes-v6.json"
+                    )),
                     _ => panic!("unexpected query: {call}"),
                 };
             }
@@ -925,8 +931,10 @@ fn same_default_interface_renders_only_eligible_prefixes_in_network_order() {
     env.apply(Component::Moonraker, false).unwrap();
     let conf = fs::read_to_string(env.p("home/printer_data/config/moonraker.conf")).unwrap();
     let (_, entries) = conf.split_once("trusted_clients =\n").unwrap();
-    assert_eq!(entries.split_once("cors_domains").unwrap().0,
-        "    127.0.0.1\n    ::1\n    192.0.2.0/24\n    198.51.100.32/27\n    2001:db8::/56\n    fd01:2:3:4::/64\n");
+    assert_eq!(
+        entries.split_once("cors_domains").unwrap().0,
+        "    127.0.0.1\n    ::1\n    10.23.42.0/24\n    172.16.0.0/16\n    192.168.3.0/24\n    fd01:2:3:4::/64\n"
+    );
 }
 
 #[test]

@@ -1,4 +1,4 @@
-//! Derive Moonraker trust only from addresses on the IPv4 default interface.
+//! Confirm private on-link networks on the IPv4 default interface.
 use super::{fail, Result, SECOND};
 use crate::report::TrustedClients;
 use crate::system::{Cmd, System};
@@ -33,17 +33,21 @@ fn clients(networks: Networks) -> Vec<String> {
     list
 }
 
+fn parse_network(address: &str, prefix: &str) -> Option<(IpAddr, u8)> {
+    if !prefix.bytes().all(|c| c.is_ascii_digit()) {
+        return None;
+    }
+    let ip = address.parse().ok()?;
+    let prefix = prefix.parse().ok()?;
+    (network(ip, prefix)? == ip).then_some((ip, prefix))
+}
+
 pub(super) fn explicit(value: &str) -> std::result::Result<Vec<String>, String> {
     let mut networks = Networks::new();
     for item in value.split(',') {
-        let parsed = item.split_once('/').and_then(|(address, prefix)| {
-            if !prefix.bytes().all(|c| c.is_ascii_digit()) {
-                return None;
-            }
-            let ip = address.parse().ok()?;
-            let prefix = prefix.parse().ok()?;
-            (network(ip, prefix)? == ip).then_some((ip, prefix))
-        });
+        let parsed = item
+            .split_once('/')
+            .and_then(|(address, prefix)| parse_network(address, prefix));
         networks.insert(parsed.ok_or("--trusted-clients requires comma-separated network CIDRs with nonzero prefixes and no host bits")?);
     }
     Ok(clients(networks))
@@ -103,7 +107,61 @@ fn default_interface(routes: &Value) -> Result<&str> {
     }
 }
 
-fn discover(sys: &dyn System) -> Result<Vec<String>> {
+fn direct_routes(sys: &dyn System, dev: &str, ipv4: bool) -> Result<Networks> {
+    let family = if ipv4 { "-4" } else { "-6" };
+    let routes = query(sys, &["-j", family, "route", "show", "dev", dev])?;
+    let mut networks = Networks::new();
+    for route in routes.as_array().ok_or("invalid connected route data")? {
+        if !route.is_object() {
+            return fail("invalid connected route data");
+        }
+        // A dev-filtered query may omit dev in its results.
+        if route.get("dev").is_some_and(|v| v != dev)
+            || route.get("type").is_some_and(|v| v != "unicast")
+            || ["gateway", "via", "nexthops", "nhid", "encap"]
+                .iter()
+                .any(|k| route.get(k).is_some())
+            || route["scope"] == "host"
+        {
+            continue;
+        }
+        if !(route["scope"] == "link"
+            || route["protocol"] == "kernel"
+            || (!ipv4 && route["protocol"] == "ra"))
+        {
+            continue;
+        }
+        let Some(dst) = route.get("dst") else {
+            continue;
+        };
+        let dst = dst.as_str().ok_or("invalid connected route prefix")?;
+        if matches!(dst, "default" | "0.0.0.0/0" | "::/0") {
+            continue;
+        }
+        let (address, prefix) = dst
+            .split_once('/')
+            .unwrap_or((dst, if ipv4 { "32" } else { "128" }));
+        let (ip, prefix) = parse_network(address, prefix)
+            .filter(|(ip, _)| ip.is_ipv4() == ipv4)
+            .ok_or("invalid connected route prefix")?;
+        networks.insert((ip, prefix));
+    }
+    Ok(networks)
+}
+
+fn private_network(ip: IpAddr, prefix: u8) -> bool {
+    match ip {
+        IpAddr::V4(ip) => {
+            let [a, b, _, _] = ip.octets();
+            (a == 10 && prefix >= 8)
+                || (a == 172 && (16..32).contains(&b) && prefix >= 12)
+                || (a == 192 && b == 168 && prefix >= 16)
+        }
+        IpAddr::V6(ip) => ip.is_unique_local() && prefix >= 7,
+    }
+}
+
+fn discover(sys: &dyn System) -> Result<TrustedClients> {
     let routes = query(sys, &["-j", "-4", "route", "show", "default"])?;
     let dev = default_interface(&routes)?;
     let addresses = query(sys, &["-j", "addr", "show", "dev", dev])?;
@@ -117,7 +175,7 @@ fn discover(sys: &dyn System) -> Result<Vec<String>> {
     if interface["ifname"].as_str() != Some(dev) {
         return fail("unexpected interface in ip output");
     }
-    let mut networks = Networks::new();
+    let mut local_addresses = BTreeSet::new();
     for addr in interface["addr_info"]
         .as_array()
         .ok_or("invalid address data")?
@@ -159,22 +217,60 @@ fn discover(sys: &dyn System) -> Result<Vec<String>> {
         let prefix = addr["prefixlen"]
             .as_u64()
             .and_then(|p| u8::try_from(p).ok())
-            .ok_or("invalid prefix length")?;
-        networks.insert((network(ip, prefix).ok_or("invalid on-link prefix")?, prefix));
+            .ok_or("invalid on-link prefix")?;
+        network(ip, prefix).ok_or("invalid on-link prefix")?;
+        local_addresses.insert(ip);
     }
-    if networks.is_empty() {
+    let mut confirmed = Networks::new();
+    for ipv4 in [true, false] {
+        let mut addresses = local_addresses
+            .iter()
+            .filter(|ip| ip.is_ipv4() == ipv4)
+            .peekable();
+        if addresses.peek().is_none() {
+            continue;
+        }
+        let routes = direct_routes(sys, dev, ipv4)?;
+        for ip in addresses {
+            if let Some(route) = routes
+                .iter()
+                .filter(|(net, len)| network(*ip, *len) == Some(*net))
+                .max_by_key(|(_, len)| len)
+            {
+                confirmed.insert(*route);
+            }
+        }
+    }
+    if confirmed.is_empty() {
         return fail("no eligible on-link networks");
     }
-    Ok(clients(networks))
+    let (private, public): (Networks, Networks) = confirmed
+        .into_iter()
+        .partition(|&(ip, prefix)| private_network(ip, prefix));
+    let warning = (!public.is_empty()).then(|| {
+        let prefixes = public
+            .into_iter()
+            .map(|(ip, len)| format!("{ip}/{len}"))
+            .collect::<Vec<_>>()
+            .join(", ");
+        let fallback = if private.is_empty() { "localhost only. " } else { "" };
+        format!("{fallback}{prefixes} not trusted automatically (public network) — use --trusted-clients / KATANA_TRUSTED_CLIENTS to allow")
+    });
+    Ok(TrustedClients {
+        clients: clients(private),
+        warning,
+    })
 }
 
 pub(super) fn select(sys: &dyn System, override_list: Option<&[String]>) -> TrustedClients {
-    let result = match override_list {
-        Some(list) => Ok(list.to_vec()),
-        None => discover(sys),
-    };
-    match result {
-        Ok(clients) => TrustedClients { clients, warning: None },
+    if let Some(list) = override_list {
+        return TrustedClients {
+            clients: list.to_vec(),
+            warning: None,
+        };
+    }
+    match discover(sys) {
+        Ok(trust) => trust,
         Err(e) => TrustedClients {
             clients: clients(Networks::new()),
             warning: Some(format!("localhost only ({e}). Edit [authorization] trusted_clients or set --trusted-clients (KATANA_TRUSTED_CLIENTS in Bash).")),

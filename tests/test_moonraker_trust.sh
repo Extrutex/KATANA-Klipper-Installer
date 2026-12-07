@@ -16,6 +16,8 @@ echo "$*" >> "$TRUST_FIXTURE/calls"
 case "$*" in
     "-j -4 route show default") cat "$TRUST_FIXTURE/routes" ;;
     "-j addr show dev lan0") cat "$TRUST_FIXTURE/addresses" ;;
+    "-j -4 route show dev lan0") cat "$KATANA_ROOT/rust/katana/tests/fixtures/moonraker-routes-v4.json" ;;
+    "-j -6 route show dev lan0") cat "$KATANA_ROOT/rust/katana/tests/fixtures/moonraker-routes-v6.json" ;;
     *) exit 91 ;;
 esac
 exit "${IP_EXIT:-0}"
@@ -34,12 +36,13 @@ log_success() { :; }
 log_error() { echo "$*" >&2; }
 katana_moonraker_conf_valid() { return 0; }
 
-expected="$(printf '    %s\n' 127.0.0.1 ::1 192.0.2.0/24 198.51.100.32/27 2001:db8::/56 fd01:2:3:4::/64)"
-do_install_moonraker
+expected="$(printf '    %s\n' 127.0.0.1 ::1 10.23.42.0/24 172.16.0.0/16 192.168.3.0/24 fd01:2:3:4::/64)"
+do_install_moonraker 2>"$fixture/discovery-warning"
+grep -Fq '2001:db8::/56, fc00::/6 not trusted automatically (public network) — use --trusted-clients / KATANA_TRUSTED_CLIENTS to allow' "$fixture/discovery-warning"
 conf="$HOME/printer_data/config/moonraker.conf"
 actual="$(sed -n '/^trusted_clients =$/,/^cors_domains =$/p' "$conf" | sed '1d;$d')"
 [[ "$actual" == "$expected" ]]
-[[ "$(cat "$fixture/calls")" == $'-j -4 route show default\n-j addr show dev lan0' ]]
+[[ "$(cat "$fixture/calls")" == $'-j -4 route show default\n-j addr show dev lan0\n-j -4 route show dev lan0\n-j -6 route show dev lan0' ]]
 
 cp "$conf" "$fixture/original"
 : > "$fixture/calls"
@@ -73,3 +76,39 @@ printf '#!/bin/sh\nexec sleep 30\n' > "$fixture/bin/ip"
 [[ "$(katana_moonraker_trust plan)" == *'query timed out)'* ]]
 printf '#!/bin/sh\nexec head -c 262145 /dev/zero\n' > "$fixture/bin/ip"
 [[ "$(katana_moonraker_trust plan)" == *'localhost only (ip output exceeds size limit)'* ]]
+
+# Use a clean module tree so bytecode or log writes by the preview are visible.
+source "$KATANA_ROOT/core/headless.sh"
+source "$KATANA_ROOT/core/env_check.sh"
+mkdir "$fixture/katana_core"
+cp "$KATANA_ROOT"/katana_core/*.py "$fixture/katana_core/"
+cd "$fixture"
+export KATANA_ROOT="$fixture" LOG_FILE="$fixture/preview.log"
+unset PYTHONDONTWRITEBYTECODE PYTHONPYCACHEPREFIX
+sudo() { [[ "$*" == "-n -k true" ]]; }
+assert_preview_wrote_nothing() {
+    if [[ -e "$LOG_FILE" || -e "$fixture/katana_core/__pycache__" ]]; then
+        echo "Config preview wrote a log or bytecode." >&2
+        exit 1
+    fi
+}
+plan="$(headless_print_plan minimal none)"
+[[ "$plan" == *'keep existing moonraker.conf settings'* ]]
+assert_preview_wrote_nothing
+cmp "$conf" "$fixture/original"
+mv "$conf" "$conf.original"
+printf '[server]\nport = invalid\n' > "$conf"
+plan="$(KATANA_TRUSTED_CLIENTS=192.0.2.0/24 headless_print_plan minimal none)"
+[[ "$plan" == *'Trusted clients: 127.0.0.1, ::1, 192.0.2.0/24'* ]]
+assert_preview_wrote_nothing
+mv "$conf" "$fixture/invalid.conf"
+for destination in directory dangling; do
+    case "$destination" in
+        directory) mkdir "$conf" ;;
+        dangling) ln -s "$conf.missing" "$conf" ;;
+    esac
+    if plan="$(headless_print_plan minimal none)"; then exit 1; fi
+    [[ "$plan" == *'moonraker   BLOCKED: cannot create moonraker.conf'* ]]
+    [[ "$plan" != *'Trusted clients:'* ]]
+    if [[ -L "$conf" ]]; then unlink "$conf"; else rmdir "$conf"; fi
+done

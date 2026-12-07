@@ -47,7 +47,7 @@ impl Options {
                 return Err(format!("duplicate option: {flag}"));
             }
             let target = match flag {
-                "--dry-run" | "--yes" | "--json" => continue,
+                "--dry-run" | "--yes" | "--json" | "--require-private-on-link" => continue,
                 "--home" | "--data-dir" | "--user" | "--systemd-dir" | "--log-file" => &mut common,
                 "--port" | "--polkit-dir" | "--trusted-clients" => &mut moon,
                 "--versions-file" | "--nginx-dir" | "--nginx-log-dir" | "--ui" | "--profile" => {

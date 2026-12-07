@@ -14,6 +14,10 @@ LOOPBACK = ["127.0.0.1", "::1"]
 OVERRIDE_ERROR = "KATANA_TRUSTED_CLIENTS requires comma-separated network CIDRs with nonzero prefixes and no host bits"
 
 ULA = ipaddress.IPv6Network("fc00::/7")
+PRIVATE_SPACE = {
+    4: tuple(map(ipaddress.IPv4Network, ("10.0.0.0/8", "172.16.0.0/12", "192.168.0.0/16"))),
+    6: (ULA,),
+}
 GUA = ipaddress.IPv6Network("2000::/3")
 
 
@@ -86,6 +90,36 @@ def devices(routes):
     return result.pop()
 
 
+def direct_routes(dev, version):
+    routes = query("-j", f"-{version}", "route", "show", "dev", dev)
+    if not isinstance(routes, list):
+        raise ValueError("invalid connected route data")
+    networks = set()
+    for route in routes:
+        if not isinstance(route, dict):
+            raise ValueError("invalid connected route data")
+        # A dev-filtered query may omit dev in its results.
+        if (route.get("dev", dev) != dev or route.get("type", "unicast") != "unicast"
+                or any(key in route for key in ("gateway", "via", "nexthops", "nhid", "encap"))
+                or route.get("scope") == "host"):
+            continue
+        proto = route.get("protocol")
+        if route.get("scope") != "link" and proto != "kernel" and not (version == 6 and proto == "ra"):
+            continue
+        dst = route.get("dst", "default")
+        if dst in ("default", "0.0.0.0/0", "::/0"):
+            continue
+        try:
+            address, sep, prefix = dst.partition("/")
+            net = parse_network(address, prefix if sep else ("32" if version == 4 else "128"))
+            if net.version != version:
+                raise ValueError
+        except (ValueError, AttributeError) as exc:
+            raise ValueError("invalid connected route prefix") from exc
+        networks.add(net)
+    return networks
+
+
 def discover():
     dev = devices(query("-j", "-4", "route", "show", "default"))
     interfaces = query("-j", "addr", "show", "dev", dev)
@@ -96,7 +130,7 @@ def discover():
         raise ValueError("unexpected interface in ip output")
     if not isinstance(interface.get("addr_info"), list):
         raise ValueError("invalid address data")
-    networks = set()
+    addresses = set()
     for addr in interface["addr_info"]:
         family, scope = addr["family"], addr["scope"]
         if not isinstance(scope, str) or not isinstance(family, str):
@@ -124,10 +158,28 @@ def discover():
         prefix = addr["prefixlen"]
         if type(prefix) is not int or not 1 <= prefix <= ip.max_prefixlen:
             raise ValueError("invalid on-link prefix")
-        networks.add(ipaddress.ip_network((ip, prefix), strict=False))
+        addresses.add(ip)
+    networks = set()
+    for version in sorted({ip.version for ip in addresses}):
+        routes = direct_routes(dev, version)
+        for ip in addresses:
+            if ip.version == version:
+                matches = (route for route in routes if ip in route)
+                closest = max(matches, key=lambda route: route.prefixlen, default=None)
+                if closest is not None:
+                    networks.add(closest)
     if not networks:
         raise ValueError("no eligible on-link networks")
-    return networks
+    private = {net for net in networks if any(net.subnet_of(space) for space in PRIVATE_SPACE[net.version])}
+    public = sorted(networks - private, key=lambda net: (net.version, net))
+    warning = ""
+    if public:
+        prefixes = ", ".join(map(str, public))
+        warning = (f"{prefixes} not trusted automatically (public network) — "
+                   "use --trusted-clients / KATANA_TRUSTED_CLIENTS to allow")
+        if not private:
+            warning = "localhost only. " + warning
+    return private, warning
 
 
 def parse_address(text):
@@ -139,14 +191,18 @@ def parse_address(text):
         raise ValueError("invalid local address") from exc
 
 
+def parse_network(address, prefix):
+    ip = parse_address(address)
+    if not prefix.isascii() or not prefix.isdigit() or not 1 <= int(prefix) <= ip.max_prefixlen:
+        raise ValueError("invalid network prefix")
+    return ipaddress.ip_network((ip, int(prefix)))
+
+
 def explicit(value):
     networks = set()
     for item in value.split(","):
         address, prefix = item.split("/")
-        ip = parse_address(address)
-        if not prefix.isascii() or not prefix.isdigit() or not 1 <= int(prefix) <= ip.max_prefixlen:
-            raise ValueError(OVERRIDE_ERROR)
-        networks.add(ipaddress.ip_network((ip, int(prefix))))
+        networks.add(parse_network(address, prefix))
     return networks
 
 
@@ -169,7 +225,7 @@ def main(mode, override=None):
         return 0
     else:
         try:
-            networks = discover()
+            networks, warning = discover()
         except (ValueError, KeyError, TypeError, AttributeError) as exc:
             reason = str(exc) if isinstance(exc, ValueError) else "invalid ip JSON"
             networks = set()

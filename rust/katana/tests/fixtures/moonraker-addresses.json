@@ -1,6 +1,12 @@
 [{
   "ifname": "lan0",
   "addr_info": [
+    {"family":"inet","local":"172.16.42.82","prefixlen":16,"scope":"global"},
+    {"family":"inet","local":"192.168.3.82","prefixlen":24,"scope":"global"},
+    {"family":"inet6","local":"fc01::82","prefixlen":64,"scope":"global"},
+    {"family":"inet","local":"10.23.42.82","prefixlen":16,"scope":"global","noprefixroute":true},
+    {"family":"inet","local":"172.23.42.82","prefixlen":24,"scope":"global"},
+    {"family":"inet","local":"192.168.42.82","prefixlen":24,"scope":"global"},
     {"family":"inet6","local":"fd01:2:3:4::82","prefixlen":64,"scope":"global"},
     {"family":"inet","local":"198.51.100.40","prefixlen":27,"scope":"global","secondary":true},
     {"family":"inet","local":"192.0.2.82","prefixlen":24,"scope":"global"},

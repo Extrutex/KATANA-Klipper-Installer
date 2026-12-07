@@ -150,7 +150,7 @@ function katana_rust_core_install() {
     local args=("install-$component" --home "$HOME" --data-dir "$data_dir" --service "$service" --user "$user"
         --systemd-dir "$(katana_systemd_dir)" --log-file "${LOG_FILE:-/dev/null}" --json)
     if [[ "$component" == moonraker ]]; then
-        args+=(--port "$port" --polkit-dir "$(katana_polkit_dir)")
+        args+=(--require-private-on-link --port "$port" --polkit-dir "$(katana_polkit_dir)")
         if [[ ${KATANA_TRUSTED_CLIENTS+x} ]]; then args+=(--trusted-clients "$KATANA_TRUSTED_CLIENTS"); fi
     fi
     if [[ "$mode" == "--dry-run" ]]; then
