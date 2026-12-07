@@ -984,12 +984,17 @@ Klipper, Moonraker and nginx were active.
 Local regression tests cover four follow-up fixes.
 
 - Both unattended plans check noninteractive sudo before inspecting components.
-  A refusal names the privilege requirement and exits 1.
+  The probe ignores cached credentials. Rust runs `true` through the same
+  privileged `timeout` wrapper as the install. A refusal names the privilege
+  requirement and exits 1.
 - The Bash summary clears the screen only on a terminal. Redirected output is
   plain text, and `NO_COLOR` suppresses summary colours on a terminal.
 - After web UI registration, the original Moonraker config moves to
   `<data-dir>/backup/katana/web-registration-<id>/moonraker.conf`.
   An unsafe destination or failed move leaves the original at its reported path.
-- After the nginx activation probe, the installer validates and reloads the
-  final site without the nonce. Failure rolls back the transaction. An
-  unchanged rerun produces a byte-identical site.
+- After the nginx activation probe, the installer checks that the available
+  site still matches the published probe before replacing it. After the final
+  reload, both `/index.html` and the former nonce URL must serve the expected
+  index over loopback within five attempts. Failure triggers rollback. If the
+  site changed, rollback preserves the edit and reports the recovery directory.
+  An unchanged rerun produces a byte-identical site.

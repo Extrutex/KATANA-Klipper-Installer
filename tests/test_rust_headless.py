@@ -34,7 +34,8 @@ def plan_host(host):
     (root / "nginx/nginx.conf").write_text("http { include sites-enabled/*; }\n")
     for tool in ("git", "apt-get", "virtualenv", "curl", "nginx"):
         script(root / "bin" / tool, 'echo unexpected >> "$HOME/mutation"; exit 91\n')
-    script(root / "bin/sudo", '[ "$*" = "-n true" ] || { echo unexpected >> "$HOME/mutation"; exit 91; }\n')
+    # This account may run the privileged timeout wrapper, including the probe.
+    script(root / "bin/sudo", '[ "$*" = "-n -k -- timeout -k 10 5s true" ] || { echo unexpected >> "$HOME/mutation"; exit 91; }\n')
     env = {k: v for k, v in env.items() if not k.startswith(("KATANA_MAINSAIL_", "KATANA_HORIZON_", "KATANA_FLUIDD_"))}
     return root, env
 
@@ -269,9 +270,9 @@ def bridge(root, env, binary, command):
 
 @pytest.mark.skipif(os.geteuid() == 0, reason="root skips the sudo probe")
 @pytest.mark.parametrize("plan", [True, False])
-def test_password_protected_sudo_blocks_before_component_queries(binary, host, plan):
+def test_cached_password_protected_sudo_blocks_before_component_queries(binary, host, plan):
     root, env = plan_host(host)
-    script(root / "bin/sudo", 'echo "$*" >> "$HOME/probes"; exit 1\n')
+    script(root / "bin/sudo", 'echo "$*" >> "$HOME/probes"\n[ "$1 $2" != "-n -k" ]\n')
     script(root / "bin/systemctl", 'echo unexpected >> "$CALLS"; exit 91\n')
     reason = "passwordless sudo is required for an unattended install (sudo -n refused)"
     native = run(binary, env, *argv(root, "minimal", "none"), "--dry-run" if plan else "--yes")
@@ -281,7 +282,7 @@ def test_password_protected_sudo_blocks_before_component_queries(binary, host, p
         assert reason in (result.stdout if plan else result.stderr)
     if plan:
         assert native.stdout == bash.stdout and "BLOCKED:" in native.stdout
-    assert (root / "home/probes").read_text().splitlines() == ["-n true"] * 2
+    assert (root / "home/probes").read_text().splitlines() == ["-n -k -- timeout -k 10 5s true", "-n -k true"]
     assert not (root / "calls").exists()
 
 
@@ -366,6 +367,7 @@ wait
 def test_native_plan_matches_sourced_bash_fallback_byte_for_byte(binary, host, profile, ui):
     root, env = plan_host(host)
     bash = bridge(root, env, "", f'''
+sudo() {{ [[ "$*" == "-n -k true" ]]; }}
 source "$KATANA_ROOT/core/integrity.sh"
 source "$KATANA_ROOT/modules/ui/install_ui.sh"
 run_headless_install {profile} {ui} 0 1

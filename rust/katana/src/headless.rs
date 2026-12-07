@@ -321,9 +321,7 @@ impl Backend for Native {
     fn check_sudo(&self) -> Result<(), String> {
         let host = Host::new(true);
         if host.euid() != 0 {
-            let probe = Cmd::new("sudo", Duration::from_secs(5))
-                .args(["-n", "true"])
-                .hard_deadline();
+            let probe = Cmd::sudo_probe(Duration::from_secs(5));
             system::run(&host, probe).map_err(|e| {
                 if system::interrupted() {
                     return e.to_string();

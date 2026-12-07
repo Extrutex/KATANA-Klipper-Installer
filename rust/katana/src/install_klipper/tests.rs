@@ -1580,12 +1580,18 @@ fn registration_uses_parsed_sections_and_validates_the_new_config() {
     assert_eq!(fs::read_dir(parent).unwrap().count(), 1);
 }
 
+pub(crate) fn private_fixture_dir(path: &Path) {
+    fs::create_dir(path).unwrap();
+    fs::set_permissions(path, fs::Permissions::from_mode(0o700)).unwrap();
+}
+
 #[test]
 fn registration_keeps_live_config_at_each_publication_boundary() {
     let env = Env::new();
     let options = env.options(Component::Moonraker, &[]);
     let live = options.config_path();
-    fs::create_dir_all(live.parent().unwrap()).unwrap();
+    private_fixture_dir(&options.data_dir);
+    private_fixture_dir(live.parent().unwrap());
     let original = "[server]\n# local settings\n";
     fs::write(&live, original).unwrap();
     let original_inode = live.metadata().unwrap().ino();
@@ -1625,24 +1631,29 @@ fn unsafe_archive_keeps_and_reports_the_original_in_staging() {
         let env = Env::new();
         let options = env.options(Component::Moonraker, &[]);
         let live = options.config_path();
-        fs::create_dir_all(live.parent().unwrap()).unwrap();
+        private_fixture_dir(&options.data_dir);
+        private_fixture_dir(live.parent().unwrap());
         fs::write(&live, "[server]\n# original\n").unwrap();
         let original = live.metadata().unwrap().ino();
         let archive = options.data_dir.join("backup/katana");
         let outside = env.p("outside");
         fs::create_dir(&outside).unwrap();
+        if unsafe_dir != "backup" {
+            private_fixture_dir(&options.data_dir.join("backup"));
+        }
         if unsafe_dir.starts_with("backup") {
             let link = options.data_dir.join(unsafe_dir);
-            fs::create_dir_all(link.parent().unwrap()).unwrap();
             std::os::unix::fs::symlink(&outside, link).unwrap();
         } else {
-            fs::create_dir_all(&archive).unwrap();
+            fs::create_dir(&archive).unwrap();
             let mode = if unsafe_dir == "public" { 0o777 } else { 0o700 };
             fs::set_permissions(&archive, fs::Permissions::from_mode(mode)).unwrap();
         }
+        let attempted_move = Cell::new(false);
         let detail = options
             .register_web_ui_with("fluidd", &|src, from, dst, to, flags| {
                 if flags == RenameFlags::NOREPLACE {
+                    attempted_move.set(true);
                     match unsafe_dir {
                         "cross-device" => return Err(rustix::io::Errno::XDEV.into()),
                         "collision" => fs::create_dir(archive.join(to))?,
@@ -1652,6 +1663,10 @@ fn unsafe_archive_keeps_and_reports_the_original_in_staging() {
                 Ok(renameat_with(src, from, dst, to, flags)?)
             })
             .unwrap();
+        assert_eq!(
+            attempted_move.get(),
+            matches!(unsafe_dir, "collision" | "cross-device")
+        );
         assert!(detail.contains("warning:"));
         let backup = Path::new(detail.split_once("original at ").unwrap().1);
         assert!(backup.starts_with(live.parent().unwrap()));

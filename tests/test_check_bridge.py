@@ -420,7 +420,7 @@ def plan_tools(sandbox, monkeypatch):
     tools = sandbox / "bin"
     tools.mkdir()
     sudo = tools / "sudo"
-    sudo.write_text('#!/bin/sh\n[ "$*" = "-n true" ] || { echo unexpected >> "$HOME/host-calls"; exit 98; }\n')
+    sudo.write_text('#!/bin/sh\n[ "$*" = "-n -k -- timeout -k 10 5s true" ] || { echo unexpected >> "$HOME/host-calls"; exit 98; }\n')
     sudo.chmod(0o755)
     monkeypatch.setenv("PATH", str(tools) + os.pathsep + os.environ["PATH"])
     return tools

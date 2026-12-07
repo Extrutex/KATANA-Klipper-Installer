@@ -98,7 +98,7 @@ headless_ui_blocked_reason() {
 }
 
 headless_sudo_blocked_reason() {
-    if [[ "$EUID" -ne 0 ]] && ! sudo -n true </dev/null >/dev/null 2>&1; then
+    if [[ "$EUID" -ne 0 ]] && ! sudo -n -k true </dev/null >/dev/null 2>&1; then
         printf '%s\n' "passwordless sudo is required for an unattended install (sudo -n refused)"
     fi
 }

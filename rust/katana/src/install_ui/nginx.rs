@@ -9,6 +9,7 @@ use std::collections::BTreeSet;
 use std::fs;
 use std::io::Read;
 use std::net::IpAddr;
+use std::os::unix::fs::OpenOptionsExt;
 use std::path::{Path, PathBuf};
 
 pub struct Plan {
@@ -30,6 +31,27 @@ const SITE_LIMIT: u64 = 8 << 20;
 
 fn read_site(path: &Path) -> std::io::Result<String> {
     crate::install_path::read_text(path, SITE_LIMIT)
+}
+
+// Only replace or roll back the plain site file this transaction published.
+fn verify_published_site(path: &Path, expected: &str) -> Result<()> {
+    let file = fs::OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
+        .open(path)
+        .map_err(|e| format!("cannot verify published site {}: {e}", path.display()))?;
+    if file.metadata()?.is_file() {
+        let mut bytes = Vec::new();
+        file.take(expected.len() as u64 + 1)
+            .read_to_end(&mut bytes)?;
+        if bytes == expected.as_bytes() {
+            return Ok(());
+        }
+    }
+    fail(format!(
+        "nginx site changed during activation: {}",
+        path.display()
+    ))
 }
 
 #[derive(Clone, Copy, Eq, Ord, PartialEq, PartialOrd)]
@@ -436,7 +458,8 @@ impl Plan {
         };
         let service = |verb: &str| cmd("systemctl", &[verb.as_ref(), "nginx".as_ref()]);
         let state = admin.service_state()?;
-        let (mut cfg_changed, mut link_changed, mut disabled) = (false, false, false);
+        let mut published = None;
+        let (mut link_changed, mut disabled) = (false, false);
         let (mut enabling, mut starting, mut reloading) = (false, false, false);
         let mut created_dirs = Vec::new();
         let apply = (|| -> Result<()> {
@@ -453,14 +476,17 @@ impl Plan {
             if self.old_cfg {
                 save(&self.cfg, "old-site")?;
             }
-            let publish = |config: &str| -> Result<()> {
+            let publish = |config: &str, previous: Option<&str>| -> Result<()> {
                 let new = tx.join("new-site");
                 admin.run("tee", &[&new], Some(config.as_bytes()))?;
                 cmd("chmod", &["0644".as_ref(), &new])?;
+                if let Some(expected) = previous {
+                    verify_published_site(&self.cfg, expected)?;
+                }
                 move_to(&new, &self.cfg)
             };
-            publish(&self.probe_config)?;
-            cfg_changed = true;
+            publish(&self.probe_config, None)?;
+            published = Some(self.probe_config.as_str());
             if self.write_link {
                 if self.old_link {
                     save(&self.link, "old-link")?;
@@ -485,10 +511,12 @@ impl Plan {
             }
             reloading = true;
             service("reload")?;
-            admin.verify_site(self.port, index, &self.nonce)?;
-            publish(&self.final_config)?;
+            admin.verify_site(self.port, index, Some(&self.nonce))?;
+            publish(&self.final_config, published)?;
+            published = Some(self.final_config.as_str());
             validate()?;
-            service("reload")
+            service("reload")?;
+            admin.verify_site(self.port, index, None)
         })();
         if let Err(cause) = apply {
             return crate::system::defer_cancellation(|| {
@@ -508,12 +536,14 @@ impl Plan {
                         remove(&self.link)
                     });
                 }
-                if cfg_changed {
-                    restore(if self.old_cfg {
-                        move_to(&tx.join("old-site"), &self.cfg)
-                    } else {
-                        remove(&self.cfg)
-                    });
+                if let Some(expected) = published {
+                    restore(verify_published_site(&self.cfg, expected).and_then(|()| {
+                        if self.old_cfg {
+                            move_to(&tx.join("old-site"), &self.cfg)
+                        } else {
+                            remove(&self.cfg)
+                        }
+                    }));
                 }
                 for dir in created_dirs.iter().rev() {
                     restore(cmd("rmdir", &["--".as_ref(), dir]));

@@ -126,7 +126,7 @@ for cmd in dfu-util make sudo systemctl apt-get git picotool avrdude \
            ${PROBE_FAIL_COMMANDS:-}; do
     cat > "$STUBDIR/$cmd" <<STUB
 #!/usr/bin/env bash
-[[ "$cmd" == sudo && "\$*" == "-n true" ]] && exit 0
+[[ "$cmd" == sudo && ( "\$*" == "-n -k true" || "\$*" == "-n -k -- timeout -k 10 5s true" ) ]] && exit 0
 printf '%s %s\n' "$cmd" "\$*" >> "\$PROBE_CALLLOG"
 exit 87
 STUB

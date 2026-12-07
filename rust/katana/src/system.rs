@@ -74,6 +74,7 @@ pub struct Cmd {
     pub args: Vec<OsString>,
     /// Run through `sudo -- timeout`; noninteractive runs add `-n`.
     pub privileged: bool,
+    ignore_cached_credentials: bool,
     pub timeout: Duration,
     term_grace: Duration,
     capture_limit: u64,
@@ -88,6 +89,7 @@ impl Cmd {
             program: program.into(),
             args: Vec::new(),
             privileged: false,
+            ignore_cached_credentials: false,
             timeout,
             term_grace: Duration::from_secs(10),
             capture_limit: 64 * 1024,
@@ -100,6 +102,12 @@ impl Cmd {
         Self {
             privileged: true,
             ..Self::new(program, timeout)
+        }
+    }
+    pub fn sudo_probe(timeout: Duration) -> Self {
+        Self {
+            ignore_cached_credentials: true,
+            ..Self::sudo("true", timeout).hard_deadline()
         }
     }
     /// Read-only queries can be killed immediately when their budget expires.
@@ -314,6 +322,9 @@ impl System for Host {
             let mut c = Command::new("sudo");
             if self.noninteractive {
                 c.arg("-n");
+            }
+            if cmd.ignore_cached_credentials {
+                c.arg("-k");
             }
             // coreutils timeout runs as root and can kill the root command;
             // a signal from this unprivileged process only reaches sudo.

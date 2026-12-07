@@ -84,7 +84,7 @@ katana_install_stubs() {
         # Unprivileged (developer machine, GitHub runner): swallow it. Anything
         # behind sudo in this call tree writes to /etc or drives systemd.
         sudo() {
-            # `sudo -n true` is a capability probe and must succeed.
+            # `sudo -n -k true` is a capability probe and must succeed.
             return 0
         }
     fi

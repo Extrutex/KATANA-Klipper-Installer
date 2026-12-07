@@ -289,7 +289,7 @@ def sandbox(tmp_path):
     (root / "systemd").mkdir()
     tools = root / "bin"
     tools.mkdir()
-    script(tools / "sudo", '[ "$*" = "-n true" ]\n')
+    script(tools / "sudo", '[ "$*" = "-n -k -- timeout -k 10 5s true" ]\n')
     script(tools / "systemctl", """[ "$1" = show ] || exit 98
 printf 'LoadState=not-found\\nActiveState=inactive\\nUnitFileState=\\n'
 exit 4

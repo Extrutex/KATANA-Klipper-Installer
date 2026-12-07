@@ -224,8 +224,10 @@ fn standard_apply_publishes_all_three_components_under_the_shared_lock() {
         };
         let root = prefix.ui.root();
         std::fs::create_dir(root.join("systemd")).unwrap();
+        for dir in ["data", "data/config"] {
+            core::tests::private_fixture_dir(&root.join(dir));
+        }
         if let Some(port) = existing_port {
-            std::fs::create_dir_all(root.join("data/config")).unwrap();
             std::fs::write(
                 root.join("data/config/moonraker.conf"),
                 format!("[DEFAULT]\nhost = {host}\n[server]\nport = {port} # local\n"),

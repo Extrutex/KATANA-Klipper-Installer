@@ -41,7 +41,7 @@ pub trait Admin {
     fn crosses_mount(&self, _path: &Path, meta: &Metadata, device: u64) -> Result<bool> {
         Ok(meta.dev() != device)
     }
-    fn verify_site(&self, port: u16, index: &Path, nonce: &str) -> Result<()>;
+    fn verify_site(&self, port: u16, index: &Path, nonce: Option<&str>) -> Result<()>;
     fn nginx_installed(&self) -> bool;
     fn nginx_package_dir(&self) -> PathBuf {
         PathBuf::from("/etc/nginx")
@@ -132,18 +132,21 @@ impl Admin for Sudo {
         )
     }
 
-    fn verify_site(&self, port: u16, index: &Path, nonce: &str) -> Result<()> {
+    fn verify_site(&self, port: u16, index: &Path, nonce: Option<&str>) -> Result<()> {
         let mut hash = Sha256::new();
         let size = io::copy(&mut File::open(index)?, &mut hash)?;
         let expected = hash.finalize();
-        let marker = Sha256::digest(nonce.as_bytes());
+        // The final site's try_files fallback serves index.html at the old probe URL.
+        let (probe_size, probe_digest) = nonce.map_or((size, expected), |n| {
+            (n.len() as u64, Sha256::digest(n.as_bytes()))
+        });
         // nginx reload is asynchronous. Give new workers time to accept requests.
         for attempt in 0..5 {
             if attempt > 0 {
                 std::thread::sleep(Duration::from_millis(250));
             }
             if probe_response(port, "index.html", size, &expected)?
-                && probe_response(port, ".katana-install", nonce.len() as u64, &marker)?
+                && probe_response(port, ".katana-install", probe_size, &probe_digest)?
             {
                 return Ok(());
             }

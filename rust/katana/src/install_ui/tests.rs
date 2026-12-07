@@ -48,14 +48,20 @@ impl Admin for FakeHost {
             || self.other_device.as_deref() == Some(path)
             || (self.failure.get() == Some("mounted rollback") && path.ends_with("payload/data")))
     }
-    fn verify_site(&self, port: u16, index: &Path, nonce: &str) -> Result<()> {
+    fn verify_site(&self, port: u16, index: &Path, nonce: Option<&str>) -> Result<()> {
         assert_eq!(self.calls.borrow().last().unwrap(), "systemctl reload");
         assert!(index.starts_with(self.root.join("home")) && index.is_file());
         let site = self
             .root
             .join("nginx/sites-enabled")
             .join(index.parent().unwrap().file_name().unwrap());
-        assert!(fs::read_to_string(site)?.contains(&format!(
+        let site = fs::read_to_string(site)?;
+        let Some(nonce) = nonce else {
+            assert!(!site.contains("/.katana-install"));
+            self.calls.borrow_mut().push(format!("final site {port}"));
+            return Ok(());
+        };
+        assert!(site.contains(&format!(
             "location = /.katana-install {{ return 200 \"{nonce}\"; }}"
         )));
         self.calls.borrow_mut().push(format!("probe {port}"));
@@ -323,6 +329,7 @@ fn fresh_reinstall_second_ui_and_skipped_download() {
         "mv",
         "nginx",
         "systemctl reload",
+        "final site 80",
     ];
     assert!(f
         .host

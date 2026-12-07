@@ -32,7 +32,7 @@ EXIT_UNCONFIRMED = 3
 @pytest.fixture(autouse=True)
 def stub_sudo(tmp_path, monkeypatch):
     sudo = tmp_path / "sudo"
-    sudo.write_text('#!/bin/sh\n[ "$*" = "-n true" ]\n')
+    sudo.write_text('#!/bin/sh\n[ "$*" = "-n -k true" ]\n')
     sudo.chmod(0o755)
     monkeypatch.setenv("PATH", str(tmp_path) + os.pathsep + os.environ["PATH"])
 

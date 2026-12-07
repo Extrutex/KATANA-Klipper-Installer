@@ -96,7 +96,9 @@ def test_noninteractive_consent(binary, env, tmp_path):
 
 
 @pytest.mark.parametrize("failure", ["", "curl", "nginx", "cancel-mkdir", "cancel-group-mkdir", "cancel-group-publish",
-                                     "cancel-rollback", "stale", "redirect", "old-worker", "stale-generation"])
+                                     "cancel-rollback", "stale", "redirect", "old-worker", "stale-generation",
+                                     "final-stale", "final-delay", "final-index", "final-offline",
+                                     "edit-during-probe", "edit-failed-probe"])
 def test_real_cli_with_recording_commands(binary, env, tmp_path, failure):
     release = tmp_path / "fixture.zip"
     with zipfile.ZipFile(release, "w", zipfile.ZIP_DEFLATED) as archive:
@@ -108,8 +110,8 @@ def test_real_cli_with_recording_commands(binary, env, tmp_path, failure):
         (nginx / d).mkdir(parents=True)
     (nginx / "nginx.conf").write_text("events {} http { include sites-enabled/*; }")
     env.update(FIXTURE=str(release), FAIL=failure)
-    if failure == "cancel-group-publish":
-        site = nginx / "sites-available/fluidd"
+    site = nginx / "sites-available/fluidd"
+    if failure in ("cancel-group-publish", "edit-failed-probe", "final-stale"):
         site.write_bytes(b"# local disabled site\n")
         env["KATANA_ALLOW_DESTRUCTIVE"] = "overwrite"
     if failure == "cancel-rollback":
@@ -135,16 +137,33 @@ case "$*" in
         case "$last" in
             "http://127.0.0.1:80/index.html")
                 echo probe >> "$CALLS"
-                if [ "$FAIL" = stale ]; then printf oldsite; else cat "$HOME/fluidd/index.html"; fi ;;
+                if [ "$FAIL" = stale ] || { [ "$FAIL" = final-index ] && [ -f "$HOME/probe-nonce" ]; }; then
+                    printf oldsite
+                else
+                    cat "$HOME/fluidd/index.html" || exit 1
+                fi ;;
             "http://127.0.0.1:80/.katana-install")
                 echo probe-config >> "$CALLS"
-                nonce=$(awk -F'"' '/location = \/[.]katana-install / {print $2}' "$HOME/nginx/sites-enabled/fluidd")
-                printf '%s' "$nonce" > "$HOME/probe-nonce"
-                if [ "$FAIL" = stale-generation ] || { [ "$FAIL" = old-worker ] && [ "$(grep -c '^probe-config$' "$CALLS")" = 1 ]; }; then
-                    [ "$nonce" != "$OLD_NONCE" ] || exit 98
-                    nonce="$OLD_NONCE"
+                site="$HOME/nginx/sites-enabled/fluidd"
+                nonce=$(awk -F'"' '/location = \/[.]katana-install / {print $2}' "$site") || exit 1
+                if [ -z "$nonce" ]; then
+                    [ "$FAIL" != final-offline ] || exit 7
+                    if [ "$FAIL" = final-stale ] || { [ "$FAIL" = final-delay ] && [ "$(grep -c '^probe-config$' "$CALLS")" = 2 ]; }; then
+                        cat "$HOME/probe-nonce" || exit 1
+                    else
+                        cat "$HOME/fluidd/index.html" || exit 1
+                    fi
+                else
+                    printf '%s' "$nonce" > "$HOME/probe-nonce"
+                    case "$FAIL" in edit-*) printf '# local edit\n' > "$site" ;; esac
+                    if [ "$FAIL" = stale-generation ] || { [ "$FAIL" = old-worker ] && [ "$(grep -c '^probe-config$' "$CALLS")" = 1 ]; }; then
+                        [ "$nonce" != "$OLD_NONCE" ] || exit 98
+                        nonce="$OLD_NONCE"
+                    fi
+                    [ "$FAIL" != edit-failed-probe ] || exit 7
+                    printf '%s' "$nonce"
                 fi
-                printf '%s' "$nonce" ;;
+                ;;
             *) exit 98 ;;
         esac
         if [ "$FAIL" = redirect ]; then printf 301 >&2; else printf 200 >&2; fi
@@ -225,14 +244,31 @@ else:
             env["KATANA_ALLOW_DESTRUCTIVE"] = "overwrite"
         else:
             args.append("--keep-installed")
-    succeeds = failure in ("", "old-worker")
+    succeeds = failure in ("", "old-worker", "final-delay")
     proc = invoke(binary, env, *args)
     detail = result(proc, int(not succeeds), "install_fluidd")
     calls = (tmp_path / "calls").read_text().splitlines()
     if succeeds:
         assert "port 80" in detail and (tmp_path / "fluidd/index.html").read_text() == "fixture"
         assert calls.index("systemctl reload nginx") < calls.index("probe")
-        assert calls.count("probe") == (2 if failure == "old-worker" else 1)
+        assert calls.count("probe") == (3 if failure in ("old-worker", "final-delay") else 2)
+    elif failure.startswith("edit-"):
+        assert site.read_text() == "# local edit\n" and "nginx site changed" in detail
+        assert calls.count("systemctl reload nginx") == 1
+        assert not (nginx / "sites-enabled/fluidd").is_symlink()
+        assert not (tmp_path / "fluidd").exists()
+        if failure == "edit-failed-probe":
+            backup = nginx / ".katana-install-ui/old-site"
+            assert str(backup.parent) in detail and backup.read_bytes() == b"# local disabled site\n"
+    elif failure.startswith("final-"):
+        assert calls.count("probe") == 6 and calls.count("systemctl reload nginx") == 2
+        assert "restored" in detail
+        if failure == "final-stale":
+            assert site.read_bytes() == b"# local disabled site\n"
+        else:
+            assert not site.exists()
+        assert not (nginx / "sites-enabled/fluidd").is_symlink()
+        assert not (tmp_path / "fluidd").exists()
     elif failure == "stale-generation":
         assert "expected index.html" in detail and "restored" in detail
         assert calls.count("probe") == calls.count("probe-config") == 5
