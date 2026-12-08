@@ -322,7 +322,7 @@ EOF
 function katana_moonraker_trust() {
     local mode="$1" helper="${KATANA_ROOT}/katana_core/trusted_clients.py"
     if command -v python3 >/dev/null && [[ -r "$helper" ]]; then
-        python3 "$helper" "$mode" ${KATANA_TRUSTED_CLIENTS+"$KATANA_TRUSTED_CLIENTS"}
+        python3 -B "$helper" "$mode" ${KATANA_TRUSTED_CLIENTS+"$KATANA_TRUSTED_CLIENTS"}
     elif [[ ${KATANA_TRUSTED_CLIENTS+x} ]]; then
         echo "Cannot validate KATANA_TRUSTED_CLIENTS without the Python network parser." >&2
         return 2

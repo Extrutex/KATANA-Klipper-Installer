@@ -1008,9 +1008,10 @@ Local regression tests cover four follow-up fixes.
 
 Both install paths trust loopback and confirmed private on-link prefixes on
 the IPv4 default interface. The route supplies the prefix length. Static IPv6
-device routes qualify even when the scope field is absent. A more specific
-off-link route on any interface excludes the whole candidate prefix. Public
-prefixes appear in the preview and require an override. The Bash bridges
+device routes qualify even when the scope field is absent. An off-link,
+source-specific or policy route for the same prefix or any subnet excludes
+the whole candidate. Local-table host entries for local delivery are exempt.
+Public prefixes appear in the preview and require an override. The Bash bridges
 require this policy before a native install can start. The fallback preview
 blocks unusable config destinations and checks existing configs read-only.
 See [Moonraker trusted clients](RUST_BINARIES.md#moonraker-trusted-clients)

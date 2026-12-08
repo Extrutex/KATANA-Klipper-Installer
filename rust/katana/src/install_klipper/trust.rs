@@ -8,6 +8,7 @@ use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
 
 const OUTPUT_LIMIT: usize = 256 * 1024;
 type Networks = BTreeSet<(IpAddr, u8)>;
+type Conflicts = BTreeSet<(IpAddr, u8, &'static str)>;
 
 fn network(ip: IpAddr, prefix: u8) -> Option<IpAddr> {
     match ip {
@@ -136,11 +137,27 @@ fn on_link(route: &Value, dev: &str, ipv4: bool) -> bool {
     bound && (!ipv4 || route["scope"] == "link" || route["protocol"] == "kernel")
 }
 
-fn route_networks(sys: &dyn System, dev: &str, ipv4: bool) -> Result<(Networks, Networks)> {
+fn local_host_route(route: &Value, prefix: u8, ipv4: bool) -> bool {
+    prefix == if ipv4 { 32 } else { 128 }
+        && (route["table"] == "local" || route["table"] == "255" || route["table"] == 255)
+        && matches!(
+            route["type"].as_str(),
+            Some("local" | "broadcast" | "anycast")
+        )
+        && !has_indirect_hop(route)
+        && route.get("nexthops").is_none_or(|hops| {
+            hops.as_array().is_some_and(|hops| {
+                hops.iter()
+                    .all(|hop| hop.is_object() && !has_indirect_hop(hop))
+            })
+        })
+}
+
+fn route_networks(sys: &dyn System, dev: &str, ipv4: bool) -> Result<(Networks, Conflicts)> {
     let family = if ipv4 { "-4" } else { "-6" };
     let routes = query(sys, &["-j", family, "route", "show", "table", "all"])?;
     let mut direct = Networks::new();
-    let mut routed = Networks::new();
+    let mut routed = Conflicts::new();
     for route in routes.as_array().ok_or("invalid connected route data")? {
         if !route.is_object() {
             return fail("invalid connected route data");
@@ -158,24 +175,23 @@ fn route_networks(sys: &dyn System, dev: &str, ipv4: bool) -> Result<(Networks, 
         let (ip, prefix) = parse_network(address, prefix)
             .filter(|(ip, _)| ip.is_ipv4() == ipv4)
             .ok_or("invalid connected route prefix")?;
-        if on_link(route, dev, ipv4) {
-            // Only the main table supplies candidates. Policy routes can veto them.
-            if route
-                .get("table")
-                .is_none_or(|t| t == "main" || t == "254" || t == 254)
-            {
-                direct.insert((ip, prefix));
-            }
-        } else {
-            // Local and broadcast host entries deliver locally, including on an ordinary LAN.
-            let local_host = prefix == if ipv4 { 32 } else { 128 }
-                && matches!(route["type"].as_str(), Some("local" | "broadcast"))
-                && !has_indirect_hop(route)
-                && route.get("nexthops").is_none();
-            if !local_host {
-                routed.insert((ip, prefix));
-            }
+        if local_host_route(route, prefix, ipv4) {
+            continue;
         }
+        let reason = if route.get("from").is_some() {
+            "source-specific route"
+        } else if route
+            .get("table")
+            .is_some_and(|t| t != "main" && t != "254" && t != 254)
+        {
+            "non-main table"
+        } else if !on_link(route, dev, ipv4) {
+            "off-link route"
+        } else {
+            direct.insert((ip, prefix));
+            continue;
+        };
+        routed.insert((ip, prefix, reason));
     }
     Ok((direct, routed))
 }
@@ -253,7 +269,7 @@ fn discover(sys: &dyn System) -> Result<TrustedClients> {
         local_addresses.insert(ip);
     }
     let mut confirmed = Networks::new();
-    let mut routed = Networks::new();
+    let mut routed = Conflicts::new();
     for ipv4 in [true, false] {
         let mut addresses = local_addresses
             .iter()
@@ -282,12 +298,12 @@ fn discover(sys: &dyn System) -> Result<TrustedClients> {
         .partition(|&(ip, prefix)| private_network(ip, prefix));
     let mut reasons = Vec::new();
     private.retain(|&(ip, len)| {
-        if let Some((subnet, prefix)) = routed
+        if let Some((subnet, prefix, reason)) = routed
             .iter()
-            .find(|&&(net, prefix)| prefix > len && network(net, len) == Some(ip))
+            .find(|&&(net, prefix, _)| prefix >= len && network(net, len) == Some(ip))
         {
             reasons.push(format!(
-                "{ip}/{len} not trusted automatically: contains routed subnet {subnet}/{prefix}"
+                "{ip}/{len} not trusted automatically: conflicting route {subnet}/{prefix} ({reason})"
             ));
             return false;
         }

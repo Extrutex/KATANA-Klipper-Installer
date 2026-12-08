@@ -303,9 +303,10 @@ from `KATANA_SYSTEMD_DIR` and `KATANA_POLKIT_DIR`, defaulting to
 For a new config, `install-moonraker` and `install` query
 `ip -j -4 route show default`. All default routes must identify the same
 interface. For each eligible address on that interface, the installer selects
-the most specific direct route in the main table containing that address on
-the selected interface. The route supplies the prefix length, including for
-addresses configured with `noprefixroute`. IPv6 device routes can use any
+the most specific direct route in the main table that contains the address,
+uses that interface and has no `from` selector. This route supplies the prefix
+length, including for addresses configured with `noprefixroute`.
+IPv6 device routes can use any
 protocol label, including `static`, and can omit the scope. Every next hop
 must lead directly to the selected link. Link-local, temporary and deprecated
 addresses are excluded.
@@ -313,9 +314,11 @@ addresses are excluded.
 Automatic trust requires the entire prefix to fit in an RFC 1918 IPv4 range or
 the IPv6 unique-local range (`fc00::/7`). The installer checks
 `ip -j -4 route show table all` or `ip -j -6 route show table all` across
-interfaces. A more specific route within a candidate prefix that uses a
-gateway or otherwise leaves the selected link excludes the entire prefix.
-The warning identifies the candidate and the conflicting subnet. The preview
+interfaces. A route for the same prefix or any subnet excludes the entire
+candidate if it uses an indirect hop, another interface, a source selector or
+a non-main table. Local-table host routes of type `local`, `broadcast` or
+`anycast` are exempt when they have no indirect hop. The warning identifies
+the candidate, the conflicting route and the reason. The preview
 lists confirmed public prefixes with override instructions. If no eligible
 private prefix remains or discovery fails, the list contains only `127.0.0.1`
 and `::1`.

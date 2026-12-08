@@ -125,17 +125,27 @@ def route_networks(dev, version):
                 raise ValueError
         except (ValueError, AttributeError) as exc:
             raise ValueError("invalid connected route prefix") from exc
-        if on_link(route, dev, version):
-            # Only the main table supplies candidates. Policy routes can veto them.
-            if route.get("table", "main") in ("main", "254", 254):
-                direct.add(net)
+        if local_host_route(route, net):
+            continue
+        if "from" in route:
+            reason = "source-specific route"
+        elif str(route.get("table", "main")) not in ("main", "254"):
+            reason = "non-main table"
+        elif not on_link(route, dev, version):
+            reason = "off-link route"
         else:
-            # Local and broadcast host entries deliver locally, including on an ordinary LAN.
-            local_host = (net.prefixlen == net.max_prefixlen and route.get("type") in ("local", "broadcast")
-                          and not has_indirect_hop(route) and "nexthops" not in route)
-            if not local_host:
-                routed.add(net)
+            direct.add(net)
+            continue
+        routed.add((net, reason))
     return direct, routed
+
+
+def local_host_route(route, net):
+    hops = route.get("nexthops", [])
+    return (net.prefixlen == net.max_prefixlen and str(route.get("table")) in ("local", "255")
+            and route.get("type") in ("local", "broadcast", "anycast")
+            and not has_indirect_hop(route) and isinstance(hops, list)
+            and all(isinstance(hop, dict) and not has_indirect_hop(hop) for hop in hops))
 
 
 def discover():
@@ -193,13 +203,12 @@ def discover():
     private = {net for net in networks if any(net.subnet_of(space) for space in PRIVATE_SPACE[net.version])}
     public = sorted(networks - private, key=lambda net: (net.version, net))
     reasons = []
-    conflicts = sorted(routed, key=lambda net: (net.version, net))
+    conflicts = sorted(routed, key=lambda entry: (entry[0].version, *entry))
     for candidate in sorted(private, key=lambda net: (net.version, net)):
-        for subnet in conflicts:
-            if (subnet.version == candidate.version and subnet.prefixlen > candidate.prefixlen
-                    and subnet.subnet_of(candidate)):
+        for subnet, reason in conflicts:
+            if subnet.version == candidate.version and subnet.subnet_of(candidate):
                 private.remove(candidate)
-                reasons.append(f"{candidate} not trusted automatically: contains routed subnet {subnet}")
+                reasons.append(f"{candidate} not trusted automatically: conflicting route {subnet} ({reason})")
                 break
     if public:
         prefixes = ", ".join(map(str, public))

@@ -39,10 +39,13 @@ katana_moonraker_conf_valid() { return 0; }
 expected="$(printf '    %s\n' 127.0.0.1 ::1 10.23.42.0/24 192.168.3.0/24 fd01:2:3:4::/64)"
 do_install_moonraker 2>"$fixture/discovery-warning"
 grep -Fq '2001:db8::/56, fc00::/6 not trusted automatically (public network) — use --trusted-clients / KATANA_TRUSTED_CLIENTS to allow' "$fixture/discovery-warning"
-grep -Fq 'fd01:2:3:5::/64 not trusted automatically: contains routed subnet fd01:2:3:5:abcd::/80' "$fixture/discovery-warning"
+grep -Fq 'fd01:2:3:5::/64 not trusted automatically: conflicting route fd01:2:3:5:abcd::/80' "$fixture/discovery-warning"
 conf="$HOME/printer_data/config/moonraker.conf"
 actual="$(sed -n '/^trusted_clients =$/,/^cors_domains =$/p' "$conf" | sed '1d;$d')"
-[[ "$actual" == "$expected" ]]
+if [[ "$actual" != "$expected" ]]; then
+    printf 'Unexpected trusted_clients in generated config:\n%s\n' "$actual" >&2
+    exit 1
+fi
 [[ "$(cat "$fixture/calls")" == $'-j -4 route show default\n-j addr show dev lan0\n-j -4 route show table all\n-j -6 route show table all' ]]
 
 cp "$conf" "$fixture/original"
@@ -85,15 +88,17 @@ mkdir "$fixture/katana_core"
 cp "$KATANA_ROOT"/katana_core/*.py "$fixture/katana_core/"
 cd "$fixture"
 export KATANA_ROOT="$fixture" LOG_FILE="$fixture/preview.log"
-unset PYTHONDONTWRITEBYTECODE PYTHONPYCACHEPREFIX
+unset PYTHONDONTWRITEBYTECODE
+export PYTHONPYCACHEPREFIX="$fixture/preview-cache"
+mkdir "$PYTHONPYCACHEPREFIX"
 sudo() { [[ "$*" == "-n -k true" ]]; }
 assert_preview_wrote_nothing() {
-    if [[ -e "$LOG_FILE" || -e "$fixture/katana_core/__pycache__" ]]; then
+    if [[ -e "$LOG_FILE" || -e "$fixture/katana_core/__pycache__" || -n "$(ls -A "$PYTHONPYCACHEPREFIX")" ]]; then
         echo "Config preview wrote a log or bytecode." >&2
         exit 1
     fi
 }
-plan="$(headless_print_plan minimal none)"
+plan="$(KATANA_TRUSTED_CLIENTS=192.0.2.0/24 run_headless_install minimal none 0 1)"
 [[ "$plan" == *'keep existing moonraker.conf settings'* ]]
 assert_preview_wrote_nothing
 cmp "$conf" "$fixture/original"
@@ -103,6 +108,9 @@ plan="$(KATANA_TRUSTED_CLIENTS=192.0.2.0/24 headless_print_plan minimal none)"
 [[ "$plan" == *'Trusted clients: 127.0.0.1, ::1, 192.0.2.0/24'* ]]
 assert_preview_wrote_nothing
 mv "$conf" "$fixture/invalid.conf"
+plan="$(run_headless_install minimal none 0 1)"
+[[ "$plan" == *'localhost only (ip output exceeds size limit)'* ]]
+assert_preview_wrote_nothing
 for destination in directory dangling; do
     case "$destination" in
         directory) mkdir "$conf" ;;
