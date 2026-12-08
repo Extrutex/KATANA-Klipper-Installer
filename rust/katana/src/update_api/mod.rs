@@ -185,7 +185,7 @@ impl Api<'_> {
             let mut out = String::from("{\"version_info\":{");
             for (i, c) in components.iter().enumerate() {
                 let entry = match c.get("type") {
-                    "git_repo" => git::Probe::read(self, c)?.json(self, c, commits)?,
+                    "git_repo" => git::Probe::status(self, c, commits)?,
                     "web" => web::Probe::read(self, c)?.json(self, c)?,
                     kind => Json::Obj(vec![
                         ("configured_type", Json::str(kind)),

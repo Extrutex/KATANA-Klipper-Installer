@@ -52,7 +52,7 @@ impl Component {
         let p = if value == "~" {
             api.paths.home.clone()
         } else if let Some(tail) = value.strip_prefix("~/") {
-            api.paths.home.join(tail)
+            api.paths.home.join(tail.trim_start_matches('/'))
         } else {
             PathBuf::from(value)
         };

@@ -302,11 +302,7 @@ fn git_queries_fail_closed_and_retry_preserves_unfinished_point() {
         .into_iter()
         .find(|c| c.name == "demo")
         .unwrap();
-    let out = git::Probe::read(&api, &c)
-        .unwrap()
-        .json(&api, &c, true)
-        .unwrap()
-        .compact();
+    let out = git::Probe::status(&api, &c, true).unwrap().compact();
     assert!(out.contains("\"owner\":\"owner\"") && !out.contains("password"));
     assert!(out.contains("\"is_valid\":true") && out.contains("\"commits_behind_count\":0"));
     Local.mkdir(&api.paths.state).unwrap();
@@ -323,6 +319,15 @@ fn git_queries_fail_closed_and_retry_preserves_unfinished_point() {
         "status --porcelain --untracked-files=no".into(),
         (128, "".into()),
     );
+    r.git.borrow_mut().insert(
+        format!("cat-file -e {}^{{commit}}", "b".repeat(40)),
+        (1, "".into()),
+    );
+    let status = git::Probe::status(&api, &c, true).unwrap().compact();
+    assert!(
+        status.contains("\"is_valid\":false") && status.contains("cannot inspect tracked files")
+    );
+    assert!(status.contains(&head));
     assert!(git::upgrade(&api, &c).is_err());
     assert_eq!(api.record(&c, "rollback").unwrap(), point);
     assert!(!r.commands.borrow().iter().any(|args| args

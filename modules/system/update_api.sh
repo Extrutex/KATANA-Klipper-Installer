@@ -56,7 +56,7 @@ _UA_EXPLICIT=" "      # components named in update.conf
 _UA_RESTART=""        # services to restart when done
 _UA_LOCK_HELD=0
 _UA_STAGE=""          # staging directory of a running web upgrade
-UA_W_RECOVERED=""     # result of ua_web_recover: finished | ""
+UA_W_RECOVERED=""     # result of ua_web_recover: finished | published | ""
 
 # ------------------------------------------------------------------------------
 # Output
@@ -247,7 +247,7 @@ ua_write_atomic() {
     local dst="$1" tmp
     mkdir -p "$(dirname "$dst")" || return 1
     tmp="$(mktemp "${dst}.tmp.XXXXXX")" || return 1
-    if cat >"$tmp" && mv -f "$tmp" "$dst"; then
+    if cat >"$tmp" && [[ ! -d "$dst" ]] && mv -f "$tmp" "$dst"; then
         return 0
     fi
     rm -f "$tmp"
@@ -513,6 +513,10 @@ ua_set_last_error() {
 ua_git_refresh() {
     local name="$1" err
     ua_git_probe "$name"
+    if (( UA_G_PROBE_ERROR )); then
+        ua_err "$name: $UA_G_REASON"
+        return 1
+    fi
     if [[ "$UA_G_REMOTE" == "?" ]]; then
         ua_err "$name: no remote configured – skipped"
         return 0
@@ -632,11 +636,21 @@ ua_git_upgrade() {
         ua_say "ERROR: $name: git merge --ff-only refused by checkout preflight"
         return 1
     fi
+    local ref=refs/katana/rollback prior
+    prior="$(ua_git rev-parse -q --verify "$ref")" || [[ $? == 1 ]] || return 1
+    if ! ua_git update-ref -m "katana update-api: rollback point" "$ref" "$old" "$prior"; then
+        ua_say "ERROR: $name: cannot update $ref – upgrade aborted"
+        return 1
+    fi
     if ! ua_git_save_rollback "$name" started "$new"; then
+        if [[ -n "$prior" ]]; then
+            ua_git update-ref "$ref" "$prior" "$old" || ua_err "cannot restore $ref"
+        else
+            ua_git update-ref -d "$ref" "$old" || ua_err "cannot remove new $ref"
+        fi
         ua_say "ERROR: $name: cannot save rollback point – upgrade aborted"
         return 1
     fi
-    git -C "$UA_G_PATH" update-ref -m "katana update-api: rollback point" refs/katana/rollback "$old" || true
     ua_say "$name: rollback point saved: $(ua_git_describe "$old")"
     ua_say "$name: $(ua_git_describe "$old") → $(ua_git_describe "$new") (${UA_G_BEHIND} Commits)"
     rc=0
@@ -676,7 +690,7 @@ ua_git_restore() {
         return 1
     fi
     [[ -z "$saved" ]] || ua_say "$name: uncommitted changes saved in $saved"
-    if ! git -C "$UA_G_PATH" reset --hard --quiet "$target" 2>&1; then
+    if ! git -C "$UA_G_PATH" reset --hard --no-recurse-submodules --quiet "$target" 2>&1; then
         return 1
     fi
     ua_git_post "$name" "$from" "$target" || return 1
@@ -688,27 +702,53 @@ ua_git_restore() {
 # changes (staged.patch), unstaged ones (worktree.patch) and untracked files at
 # paths that are tracked in the target (untracked/).
 # Prints the backup directory (empty: nothing to save), exit 1 on error.
-ua_git_preserve() {
-    local name="$1" target="$2" dir collide f
-    collide="$(LC_ALL=C comm -12 \
-        <(git -C "$UA_G_PATH" ls-files --others 2>/dev/null | LC_ALL=C sort) \
-        <(git -C "$UA_G_PATH" ls-tree -r --name-only "$target" 2>/dev/null | LC_ALL=C sort))" || return 1
-    if [[ -z "$(git -C "$UA_G_PATH" status --porcelain --untracked-files=no 2>/dev/null || true)" && -z "$collide" ]]; then
+ua_git_preserve() (
+    local name="$1" target="$2" mode="${3:-hard}" dir collide changes f dest
+    local others=(--others)
+    [[ "$mode" != keep ]] || others+=(--ignored --exclude-standard)
+    collide="$(mktemp "$UA_STATE_DIR/.collisions.XXXXXX")" || return 1
+    trap 'rm -f "$collide"' EXIT
+    # Match exact paths and both kinds of file/directory conflict. Keep Git's
+    # NUL delimiters throughout, including for nested repositories (name/).
+    ua_git ls-tree -r --name-only -z "$target" | perl -0 -e '
+        my (%file, %dir);
+        while (<STDIN>) {
+            chomp;
+            $file{$_} = 1;
+            $dir{$_} = 1 while s{/[^/]+\z}{};
+        }
+        my $repo = shift;
+        open my $others, "-|", "git", "-C", $repo, "ls-files", "-z", @ARGV or die $!;
+        while (<$others>) {
+            chomp;
+            my $nested = s{/\z}{};
+            my $path = $_;
+            my $risk = $dir{$_} || $file{$_};
+            $risk ||= $file{$_} while s{/[^/]+\z}{};
+            next unless $risk;
+            die "nested untracked repository at $path – reset refused\n" if $nested;
+            print "$path\0";
+        }
+        close $others or die "cannot enumerate untracked files\n";
+    ' -- "$UA_G_PATH" "${others[@]}" >"$collide" || return 1
+    changes=""
+    [[ "$mode" == keep ]] || changes="$(ua_git status --porcelain --untracked-files=no)" || return 1
+    if [[ -z "$changes" && ! -s "$collide" ]]; then
         return 0
     fi
-    dir="$(ua_state_file "$name" "preserved-$(date +%Y%m%d-%H%M%S)")"
-    mkdir -p "$dir" || return 1
-    git -C "$UA_G_PATH" diff --binary --cached >"$dir/staged.patch" 2>/dev/null || return 1
-    git -C "$UA_G_PATH" diff --binary >"$dir/worktree.patch" 2>/dev/null || return 1
-    if [[ -n "$collide" ]]; then
-        while IFS= read -r f; do
-            [[ -n "$f" ]] || continue
-            mkdir -p "$dir/untracked/$(dirname "$f")" || return 1
-            cp -pP "$UA_G_PATH/$f" "$dir/untracked/$f" || return 1
-        done <<<"$collide"
+    dir="$(mktemp -d "$UA_STATE_DIR/$name.preserved-XXXXXXXX")" || return 1
+    if [[ "$mode" == hard ]]; then
+        ua_git diff --binary --cached >"$dir/staged.patch" || return 1
+        ua_git diff --binary >"$dir/worktree.patch" || return 1
     fi
+    while IFS= read -r -d '' f; do
+        [[ -f "$UA_G_PATH/$f" || -L "$UA_G_PATH/$f" ]] || return 1
+        dest="$dir/untracked/$f"
+        mkdir -p "${dest%/*}" || return 1
+        cp -pP "$UA_G_PATH/$f" "$dest" || return 1
+    done <"$collide"
     printf '%s' "$dir"
-}
+)
 
 # A leftover index.lock is only moved aside (never deleted), and only if it is
 # older than two minutes and no git process is running on the machine (a commit
@@ -738,7 +778,7 @@ ua_git_unlock_index() {
 }
 
 ua_git_rollback() {
-    local name="$1" file target branch phase head from to patch
+    local name="$1" file target branch phase head from to patch mode
     file="$(ua_state_file "$name" rollback)"
     target="$(ua_state_get "$file" commit)"
     to="$(ua_state_get "$file" to)"
@@ -749,7 +789,7 @@ ua_git_rollback() {
         return 1
     fi
     ua_git_probe "$name"
-    if [[ -z "$UA_G_HEAD" ]]; then
+    if (( UA_G_PROBE_ERROR )) || [[ -z "$UA_G_HEAD" ]]; then
         ua_say "ERROR: $name: ${UA_G_REASON:-repository not readable}"
         return 1
     fi
@@ -777,31 +817,29 @@ ua_git_rollback() {
     if [[ "$head" == "$target" && -n "$to" ]] && git -C "$UA_G_PATH" cat-file -e "${to}^{commit}" 2>/dev/null; then
         from="$to"
     fi
-    ua_git_set_phase "$name" rolling_back || { ua_say "ERROR: $name: state not writable"; return 1; }
     if [[ "$phase" == "started" || "$phase" == "rolling_back" ]]; then
         # Interrupted run (timeout, SIGKILL): hard reset. Uncommitted changes
         # are saved as a patch first, nothing is lost.
         ua_say "$name: last run was interrupted – fully restoring $(ua_git_describe "$target")"
         ua_git_unlock_index "$name" || return 1
-        if ! patch="$(ua_git_preserve "$name" "$target")"; then
-            ua_say "ERROR: $name: cannot save uncommitted changes – rollback refused"
-            return 1
-        fi
-        [[ -z "$patch" ]] || ua_say "$name: uncommitted changes saved in $patch"
-        if ! git -C "$UA_G_PATH" reset --hard --quiet "$target" 2>&1; then
-            ua_say "ERROR: $name: git reset failed"
-            return 1
-        fi
+        mode=hard
     else
         if (( UA_G_DIRTY )); then
             ua_say "ERROR: $name: local changes in $UA_G_PATH – rollback refused"
             return 1
         fi
         ua_say "$name: $(ua_git_describe "$head") → $(ua_git_describe "$target") (rollback)"
-        if ! git -C "$UA_G_PATH" reset --keep --quiet "$target" 2>&1; then
-            ua_say "ERROR: $name: git reset --keep failed"
-            return 1
-        fi
+        mode=keep
+    fi
+    if ! patch="$(ua_git_preserve "$name" "$target" "$mode")"; then
+        ua_say "ERROR: $name: cannot save uncommitted changes – rollback refused"
+        return 1
+    fi
+    [[ -z "$patch" ]] || ua_say "$name: uncommitted changes saved in $patch"
+    ua_git_set_phase "$name" rolling_back || { ua_say "ERROR: $name: state not writable"; return 1; }
+    if ! git -C "$UA_G_PATH" reset "--$mode" --no-recurse-submodules --quiet "$target" 2>&1; then
+        ua_say "ERROR: $name: git reset --$mode failed"
+        return 1
     fi
     if ! ua_git_post "$name" "$from" "$target"; then
         ua_say "ERROR: $name: follow-up step after the rollback failed – code is at $(ua_git_describe "$target"), running rollback again repeats the follow-up steps"
@@ -900,7 +938,13 @@ ua_web_latest() {
     case "$base" in
         file://*)
             # Local mirror: <dir>/LATEST contains the tag.
-            file="${base#file://}/LATEST"
+            file="$(perl -e '
+                my $p = shift;
+                die "invalid local mirror URL\n" if $p !~ m{^/} || $p =~ /[?#]|%(?![0-9a-f]{2})/i;
+                $p =~ s/%([0-9a-f]{2})/chr(hex($1))/eig;
+                die "invalid local mirror path\n" if $p =~ m{[\0\n]|(?:^|/)\.\.(?:/|$)};
+                print "$p/LATEST";
+            ' -- "${base#file://}")" || return 1
             [[ -f "$file" ]] || { ua_err "$file is missing"; return 1; }
             IFS= read -r tag <"$file" || true
             ;;
@@ -946,6 +990,7 @@ ua_fetch() {
 
 ua_web_upgrade() {
     local name="$1" tag url zip sum expected payload parent trash
+    UA_W_RECOVERED=""
     ua_web_probe "$name"
     if [[ -f "$(ua_state_file "$name" webswap)" && -n "$UA_W_PATH" && "$UA_W_PATH" != / && "$UA_W_PATH" != "$HOME" ]]; then
         ua_web_recover "$name" || return 1
@@ -957,7 +1002,6 @@ ua_web_upgrade() {
     command -v unzip >/dev/null 2>&1 || { ua_say "ERROR: $name: unzip is missing"; return 1; }
     parent="$(dirname "$UA_W_PATH")"
     ua_writable "$parent" || return 1
-    ua_web_recover "$name" || return 1
     if [[ -e "$UA_W_OLD" ]] && ! katana_web_bundle_managed "$UA_W_OLD"; then
         ua_say "ERROR: $name: $UA_W_OLD exists but is not a managed bundle – refused"
         return 1
@@ -971,6 +1015,7 @@ ua_web_upgrade() {
     ua_web_refresh "$name" || { ua_say "ERROR: $name: fetch failed"; return 1; }
     tag="$(ua_state_get "$(ua_state_file "$name" remote)" version)"
     if [[ "$tag" == "$UA_W_VERSION" ]]; then
+        [[ "$UA_W_RECOVERED" != published ]] || ua_queue_restart "$name"
         ua_say "$name: already up to date ($tag)"
         return 0
     fi
@@ -1006,6 +1051,10 @@ ua_web_upgrade() {
     if ! rm -f "$payload/.horizon-install" \
             || ! printf 'managed by KATANA update-api\n' >"$payload/.horizon-install"; then
         ua_say "ERROR: $name: cannot write the bundle marker"
+        return 1
+    fi
+    if ! katana_web_bundle_managed "$payload"; then
+        ua_say "ERROR: $name: staged release is not a managed web bundle"
         return 1
     fi
     ua_say "$name: $UA_W_VERSION → $tag"
@@ -1060,7 +1109,7 @@ ua_web_recover_upgrade() {
     after="$(ua_state_get "$journal" after)" || return 1
     previous="$(ua_state_get "$journal" previous)" || return 1
     [[ "$before" =~ ^[0-9]+-[0-9]+$ && "$after" =~ ^[0-9]+-[0-9]+$ && "$before" != "$after" ]] || return 1
-    [[ -z "$previous" || "$previous" =~ ^[0-9]+-[0-9]+$ ]] || return 1
+    [[ -z "$previous" || ( "$previous" =~ ^[0-9]+-[0-9]+$ && "$previous" != "$before" && "$previous" != "$after" ) ]] || return 1
     live="$(ua_bundle_id "$UA_W_PATH")" || return 1
     old="$(ua_bundle_id "$UA_W_OLD")" || return 1
     held="$(ua_bundle_id "$swap/bundle")" || return 1
@@ -1071,14 +1120,15 @@ ua_web_recover_upgrade() {
             mv "$swap/bundle" "$UA_W_OLD" || return 1
         elif [[ "$old" != "$before" || -n "$held" ]]; then return 1
         fi
+        UA_W_RECOVERED=published
     else
-        if [[ -z "$live" && "$held" == "$before" ]]; then
+        [[ ( -z "$live" && "$held" == "$before" ) || ( "$live" == "$before" && -z "$held" ) ]] || return 1
+        [[ ( -z "$saved" && "$old" == "$previous" ) || ( "$saved" == "$previous" && -z "$old" ) ]] || return 1
+        if [[ -n "$held" ]]; then
             mv "$swap/bundle" "$UA_W_PATH" || return 1
-        elif [[ "$live" != "$before" || -n "$held" ]]; then return 1
         fi
-        if [[ -n "$saved" && -z "$old" && "$saved" == "$previous" ]]; then
+        if [[ -n "$saved" ]]; then
             mv "$swap/previous" "$UA_W_OLD" || return 1
-        elif [[ "$old" != "$previous" || -n "$saved" ]]; then return 1
         fi
         UA_W_RECOVERED=finished
         ua_say "$name: undid interrupted upgrade"

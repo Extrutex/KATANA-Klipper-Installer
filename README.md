@@ -388,7 +388,7 @@ What the automated tests prove, and what they do not.
 | **Katapult, CAN bus, firmware flash** | nothing is flashed without consent; failures are not reported as success | **firmware arriving on a real board; a real CAN bus coming up** |
 | Engine switch Klipper ↔ Kalico ↔ RatOS | cloned repositories, moved directories, `printer.cfg` untouched (stubs) | switch on a real host |
 | NEXUS A.Z.M. install/remove | behaviour on sample `printer.cfg` files, including interruption | – |
-| Update API / update service | Both backends exercised through the Bash bridge. Local Git and release fixtures cover JSON, exit codes, failed updates, interrupted rollback and selection by the Bash service. | Hosted step-6a QEMU run, live downloads, real systemd/polkit and Raspberry Pi acceptance |
+| Update API / update service | Both backends exercised through the Bash bridge. Local fixtures cover partial Git status, rollback-point write failures, web recovery and service restarts at each recorded rename, and executable access as the unit user. | Hosted step-6a QEMU run, live downloads, real systemd/polkit and Raspberry Pi acceptance |
 | Rust `env-check`, `config-check`, `install-ui`, `install-klipper`, `install-moonraker` | unit and contract tests, natively and for aarch64/armv7 under QEMU; static ELF verification | Raspberry Pi acceptance |
 | Linux host MCU, diagnostics | syntax and load checks | behaviour |
 

@@ -93,7 +93,7 @@ katana_tree_plain() {
 # replaced or removed - by the update-api and by the web UI installer and
 # uninstaller alike. A symlink or a developer checkout never qualifies.
 katana_web_bundle_managed() {
-    [[ -d "$1" && ! -L "$1" ]] || return 1
+    [[ -d "$1" && ! -L "$1" && ! -e "$1/.git" && ! -L "$1/.git" ]] || return 1
     [[ -f "$1/.horizon-install" ]] && return 0
     [[ -f "$1/index.html" && -f "$1/.version" ]]
 }

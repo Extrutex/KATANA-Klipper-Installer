@@ -441,7 +441,7 @@ us_check_code_paths() {
     local uid="$1" p owner
     if [[ -n "${KATANA_RUST_BIN:-}" ]]; then
         p="$KATANA_RUST_BIN"
-        if [[ ! "$p" =~ ^/[a-zA-Z0-9_./-]+$ || "$p" == */../* || -L "$p" || ! -f "$p" || ! -x "$p" ]]; then
+        if [[ ! "$p" =~ ^/[a-zA-Z0-9_./-]+$ || "$p" == */../* || -L "$p" || ! -f "$p" ]]; then
             us_err "KATANA_RUST_BIN must name an absolute regular executable"
             return 1
         fi
@@ -463,6 +463,21 @@ us_check_code_paths() {
             fi
             p="$(dirname "$p")" || return 1
         done
+        local caller check=(/bin/test -x "$KATANA_RUST_BIN")
+        caller="$(id -u)" || return 1
+        if [[ "$caller" != "$uid" ]]; then
+            if [[ "$caller" == 0 ]]; then
+                check=(runuser -u "$US_USER" -- "${check[@]}")
+            else
+                check=(sudo -n -k -u "$US_USER" -- "${check[@]}")
+            fi
+        fi
+        # The kernel checks execute permission and ancestor traversal using
+        # the unit user's credentials, including supplementary groups and ACLs.
+        if ! "${check[@]}"; then
+            us_err "unit user (uid $uid) cannot execute $KATANA_RUST_BIN"
+            return 1
+        fi
     fi
     for p in "$US_KATANA_ROOT" "$US_KATANA_ROOT/modules" "$US_KATANA_ROOT/modules/system" \
              "$US_SELF_DIR/update_service.sh" "$US_SELF_DIR/update_api.sh" \

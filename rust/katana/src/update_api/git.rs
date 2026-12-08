@@ -106,29 +106,53 @@ pub(super) struct Probe {
     warnings: Vec<String>,
 }
 impl Probe {
-    fn invalid(mut self, s: impl Into<String>) -> Self {
+    fn invalid(&mut self, s: impl Into<String>) {
         self.reason = s.into();
         self.warnings.push(self.reason.clone());
-        self
     }
-    pub fn read(api: &Api, c: &Component) -> Result<Self> {
-        let path = c.path(api, "path")?;
-        let mut p = Self {
+    fn empty() -> Self {
+        Self {
             branch: "?".into(),
             remote: "?".into(),
             url: "?".into(),
             ..Default::default()
-        };
+        }
+    }
+    pub fn read(api: &Api, c: &Component) -> Result<Self> {
+        let mut p = Self::empty();
+        p.inspect(api, c)?;
+        Ok(p)
+    }
+    pub fn status(api: &Api, c: &Component, with_commits: bool) -> Result<Json> {
+        let mut p = Self::empty();
+        if let Err(e) = p.inspect(api, c) {
+            p.invalid(e.to_string());
+        }
+        let rollback = api.record(c, "rollback")?;
+        let status = api.record(c, "status")?;
+        match p.json(api, c, with_commits, &rollback, &status) {
+            Ok(entry) => Ok(entry),
+            Err(e) => {
+                let mut unavailable = Self::empty();
+                unavailable.invalid(e.to_string());
+                unavailable.json(api, c, false, &rollback, &status)
+            }
+        }
+    }
+    fn inspect(&mut self, api: &Api, c: &Component) -> Result<()> {
+        let path = c.path(api, "path")?;
+        let p = self;
         if path.as_os_str().is_empty()
             || !matches!(
                 api.fs.kind(&path)?,
                 Some(rustix::fs::FileType::Directory | rustix::fs::FileType::Symlink)
             )
         {
-            return Ok(p.invalid(format!(
+            p.invalid(format!(
                 "directory {} is missing",
                 path.to_str().filter(|s| !s.is_empty()).unwrap_or("?")
-            )));
+            ));
+            return Ok(());
         }
         p.path = api.fs.git_path(&path)?;
         let r = p.repo(api);
@@ -137,13 +161,15 @@ impl Probe {
             .map(Path::new)
             != Some(&p.path)
         {
-            return Ok(p.invalid(format!("{} is not a git repository", path.display())));
+            p.invalid(format!("{} is not a git repository", path.display()));
+            return Ok(());
         }
         let Some(head) =
             r.optional(&["rev-parse", "-q", "--verify", "HEAD^{commit}"], &[1, 128])?
         else {
             p.corrupt = true;
-            return Ok(p.invalid("HEAD is not readable (repository corrupt?)"));
+            p.invalid("HEAD is not readable (repository corrupt?)");
+            return Ok(());
         };
         if !hash(&head) {
             return fail("invalid git HEAD");
@@ -193,7 +219,8 @@ impl Probe {
                 .push("No branch checked out (detached HEAD)".into())
         }
         p.dirty = !r
-            .output(&["status", "--porcelain", "--untracked-files=no"])?
+            .output(&["status", "--porcelain", "--untracked-files=no"])
+            .map_err(|_| format!("cannot inspect tracked files in {}", path.display()))?
             .is_empty();
         if p.dirty {
             p.warnings.push("Local changes to tracked files".into())
@@ -204,14 +231,13 @@ impl Probe {
                 .push("git lock index.lock present (interrupted run?)".into())
         }
         if c.yes("needs_build") && c.get("build").is_empty() {
-            return Ok(
-                p.invalid("no build step configured (build = … in update.conf) – upgrade blocked")
-            );
+            p.invalid("no build step configured (build = … in update.conf) – upgrade blocked");
+            return Ok(());
         }
         if p.upstream.is_empty() {
             p.reason = "no branch with an upstream checked out".into()
         }
-        Ok(p)
+        Ok(())
     }
     fn repo<'a>(&self, api: &'a Api) -> Repo<'a> {
         Repo {
@@ -219,7 +245,14 @@ impl Probe {
             dir: self.path.clone(),
         }
     }
-    pub fn json(mut self, api: &Api, c: &Component, with_commits: bool) -> Result<Json> {
+    fn json(
+        mut self,
+        api: &Api,
+        c: &Component,
+        with_commits: bool,
+        rollback_record: &str,
+        status: &str,
+    ) -> Result<Json> {
         let r = self.repo(api);
         let version = r.desc(&self.head)?;
         let remote = if self.upstream.is_empty() {
@@ -227,8 +260,7 @@ impl Probe {
         } else {
             r.desc(&self.upstream)?
         };
-        let rb = api.record(c, "rollback")?;
-        let commit = field(&rb, "commit");
+        let commit = field(rollback_record, "commit");
         let rollback = if hash(commit)
             && !self.head.is_empty()
             && r.optional(
@@ -286,9 +318,8 @@ impl Probe {
             .map_or(("?", "?"), |(p, n)| {
                 (p.rsplit(['/', ':']).next().unwrap_or("?"), n)
             });
-        let status = api.record(c, "status")?;
-        if !field(&status, "last_error").is_empty() {
-            self.warnings.push(field(&status, "last_error").into())
+        if !field(status, "last_error").is_empty() {
+            self.warnings.push(field(status, "last_error").into())
         }
         let mut out = vec![
             ("configured_type", Json::str("git_repo")),
@@ -551,14 +582,25 @@ pub(super) fn upgrade(api: &Api, c: &Component) -> Result<bool> {
         phase: String::new(),
         time: files::seconds(),
     };
-    point.save(api, c, "started")?;
+    let rollback_ref = "refs/katana/rollback";
+    let prior = r.optional(&["rev-parse", "-q", "--verify", rollback_ref], &[1])?;
+    // An empty expected value requires that the ref does not exist.
     r.output(&[
         "update-ref",
         "-m",
         "katana update-api: rollback point",
-        "refs/katana/rollback",
+        rollback_ref,
         old,
+        prior.as_deref().unwrap_or(""),
     ])?;
+    if let Err(e) = point.save(api, c, "started") {
+        let undo = match &prior {
+            Some(commit) => r.output(&["update-ref", rollback_ref, commit, old]),
+            None => r.output(&["update-ref", "-d", rollback_ref, old]),
+        };
+        undo.map_err(|why| format!("{e}; could not restore {rollback_ref}: {why}"))?;
+        return Err(e);
+    }
     println!("{name}: rollback point saved: {}", r.desc(old)?);
     println!(
         "{name}: {} → {} ({} Commits)",
@@ -609,30 +651,47 @@ pub(super) fn upgrade(api: &Api, c: &Component) -> Result<bool> {
     println!("{name}: updated to {}", r.desc(new)?);
     Ok(true)
 }
-fn preserve(r: &Repo, c: &Component, target: &str) -> Result<()> {
-    // NUL delimiters preserve newlines and tabs in filenames. Refuse paths
-    // we cannot copy losslessly before allowing a hard reset.
-    let flags = r.exec(&["ls-files", "-v", "-z"], 8 << 20)?;
-    if !flags.status.success()
-        || flags
-            .stdout
-            .split_terminator('\0')
-            .any(|entry| !entry.starts_with("H "))
-    {
-        return fail("index contains hidden, unmerged or special entries – hard reset refused");
+fn preserve(r: &Repo, c: &Component, target: &str, hard: bool) -> Result<()> {
+    // --keep protects ordinary untracked files itself, but can overwrite
+    // ignored files. Only a hard reset needs the full index and patch checks.
+    let other = if hard {
+        let flags = r.exec(&["ls-files", "-v", "-z"], 8 << 20)?;
+        if !flags.status.success()
+            || flags
+                .stdout
+                .split_terminator('\0')
+                .any(|entry| !entry.starts_with("H "))
+        {
+            return fail("index contains hidden, unmerged or special entries – hard reset refused");
+        }
+        r.exec(&["ls-files", "--others", "-z"], 8 << 20)?
+    } else {
+        r.exec(
+            &[
+                "ls-files",
+                "--others",
+                "--ignored",
+                "--exclude-standard",
+                "-z",
+            ],
+            8 << 20,
+        )?
+    };
+    if !other.status.success() {
+        return fail("cannot enumerate rollback paths");
     }
-    let other = r.exec(&["ls-files", "--others", "-z"], 8 << 20)?;
+    if !hard && other.stdout.is_empty() {
+        return Ok(());
+    }
     let tree = r.exec(&["ls-tree", "-r", "--name-only", "-z", target], 8 << 20)?;
-    if !other.status.success() || !tree.status.success() {
+    if !tree.status.success() {
         return fail("cannot enumerate rollback paths");
     }
     let tracked: BTreeSet<&str> = tree.stdout.split_terminator('\0').collect();
     let mut collisions = Vec::new();
     for f in other.stdout.split_terminator('\0') {
-        if f.ends_with('/') {
-            return fail("nested untracked repository – reset refused");
-        }
-        let path = Path::new(f);
+        let name = f.trim_end_matches('/');
+        let path = Path::new(name);
         if path
             .components()
             .any(|c| !matches!(c, std::path::Component::Normal(_)))
@@ -644,38 +703,44 @@ fn preserve(r: &Repo, c: &Component, target: &str) -> Result<()> {
             .filter_map(Path::to_str)
             .any(|p| tracked.contains(p))
             || tracked
-                .range(format!("{f}/").as_str()..)
+                .range(format!("{name}/").as_str()..)
                 .next()
-                .is_some_and(|s| s.starts_with(&format!("{f}/")))
+                .is_some_and(|s| s.starts_with(&format!("{name}/")))
         {
+            if f.ends_with('/') {
+                return fail("nested untracked repository – reset refused");
+            }
             collisions.push(path)
         }
     }
-    if r.output(&["status", "--porcelain", "--untracked-files=no"])?
-        .is_empty()
-        && collisions.is_empty()
+    if collisions.is_empty()
+        && (!hard
+            || r.output(&["status", "--porcelain", "--untracked-files=no"])?
+                .is_empty())
     {
         return Ok(());
     }
     let fs = r.api.fs;
     let dir = fs.private_dir(&r.api.paths.state, &format!("{}.preserved-", c.name))?;
-    for (file, extra) in [
-        ("staged.patch", vec!["--cached"]),
-        ("worktree.patch", vec![]),
-    ] {
-        let mut args = vec![
-            "diff",
-            "--binary",
-            "--no-ext-diff",
-            "--no-textconv",
-            "--full-index",
-        ];
-        args.extend(extra);
-        let out = r.exec(&args, 32 << 20)?;
-        if !out.status.success() {
-            return fail("cannot save uncommitted changes – not reset");
+    if hard {
+        for (file, extra) in [
+            ("staged.patch", vec!["--cached"]),
+            ("worktree.patch", vec![]),
+        ] {
+            let mut args = vec![
+                "diff",
+                "--binary",
+                "--no-ext-diff",
+                "--no-textconv",
+                "--full-index",
+            ];
+            args.extend(extra);
+            let out = r.exec(&args, 32 << 20)?;
+            if !out.status.success() {
+                return fail("cannot save uncommitted changes – not reset");
+            }
+            fs.write(&dir.join(file), out.stdout.as_bytes())?;
         }
-        fs.write(&dir.join(file), out.stdout.as_bytes())?;
     }
     for f in collisions {
         let dest = dir.join("untracked").join(f);
@@ -763,7 +828,7 @@ fn restore(r: &Repo, c: &Component, point: &mut Point, automatic: bool) -> Resul
             r.desc(&point.commit)?
         )
     }
-    preserve(r, c, &point.commit)?;
+    preserve(r, c, &point.commit, interrupted)?;
     point.save(api, c, "rolling_back")?;
     r.output(&[
         "reset",

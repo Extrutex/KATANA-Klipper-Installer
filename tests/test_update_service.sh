@@ -293,6 +293,24 @@ for selected in "$tmp_selector" /var/tmp/katana /./var//tmp/katana; do
 done
 rm -f "$tmp_selector"
 if [[ ! -e "$UNIT" && ! -e "$RULES" ]]; then pass "hidden selector writes nothing"; else fail "hidden selector installed"; fi
+# Model a root installer checking a binary which the unit account cannot
+# reach. The kernel checks the file and every ancestor in the target identity.
+cat >"$BIN/id" <<'EOF'
+#!/bin/sh
+if [ "$*" = "-u" ]; then echo 0; else exec /usr/bin/id "$@"; fi
+EOF
+cat >"$BIN/runuser" <<EOF
+#!/bin/sh
+echo "\$*" > "$T/access-check"
+exit 1
+EOF
+chmod +x "$BIN/id" "$BIN/runuser"
+selected="$(python3 -c 'import os; print(os.path.realpath("/bin/sh"))')"
+KATANA_RUST_BIN="$selected" svc install --user "$ME" --yes
+expect_rc 1 "root installer refuses binary inaccessible to unit user"
+expect_grep "-u $ME -- /bin/test -x $selected" "$T/access-check" "access checked as selected unit user"
+if [[ ! -e "$UNIT" && ! -e "$RULES" ]]; then pass "inaccessible selector writes nothing"; else fail "inaccessible selector installed"; fi
+rm -f "$BIN/id" "$BIN/runuser"
 svc install --user root --yes
 expect_rc 2 "install --user root: refused"
 svc install --user 'a b' --yes

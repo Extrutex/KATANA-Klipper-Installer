@@ -155,6 +155,20 @@ pub fn seconds() -> u64 {
     (stamp() / 1_000_000_000) as u64
 }
 
+fn managed_directory(dir: &File) -> Result<bool> {
+    let kind = |name: &str| -> Result<Option<FileType>> {
+        match statat(dir, name, AtFlags::SYMLINK_NOFOLLOW) {
+            Ok(s) => Ok(Some(FileType::from_raw_mode(s.st_mode))),
+            Err(Errno::NOENT) => Ok(None),
+            Err(e) => Err(e.into()),
+        }
+    };
+    let regular = Some(FileType::RegularFile);
+    Ok(kind(".git")?.is_none()
+        && (kind(".horizon-install")? == regular
+            || (kind("index.html")? == regular && kind(".version")? == regular)))
+}
+
 pub trait UpdateFiles {
     fn read(&self, p: &Path, limit: u64) -> Result<Option<Vec<u8>>> {
         let file = optional((|| {
@@ -343,6 +357,12 @@ pub trait UpdateFiles {
     fn executable(&self, p: &Path) -> bool {
         std::fs::metadata(p).is_ok_and(|m| m.is_file() && m.permissions().mode() & 0o111 != 0)
     }
+    fn managed_bundle(&self, path: &Path) -> Result<bool> {
+        if self.kind(path)? != Some(FileType::Directory) {
+            return Ok(false);
+        }
+        managed_directory(&directory(path, false)?)
+    }
     fn prepare_bundle(
         &self,
         stage: &Stage,
@@ -362,6 +382,9 @@ pub trait UpdateFiles {
             download,
             "managed by KATANA update-api\n",
         )?;
+        if !managed_directory(&dir)? {
+            return fail("staged release is not a managed web bundle");
+        }
         let version = File::from(openat(
             &dir,
             ".version",

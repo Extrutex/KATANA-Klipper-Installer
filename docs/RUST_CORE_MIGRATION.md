@@ -1102,3 +1102,39 @@ One concurrent service-suite run missed the cancellation flag and log line.
 The runner publishes its running status before installing its signal trap.
 Both isolated service-suite reruns passed. Cancellation during that startup
 interval remains a service-runner risk for step 6b.
+
+### Step 6a review round 2 on `185520c`
+
+| Finding | Change and regression coverage |
+|---|---|
+| A locked Git ref displaced the previous rollback point | Both updaters secure the ref before publishing the atomic `started` record. A failed record write restores the previous ref or removes a newly created one, conditional on its value. Tests lock the ref and interrupt state-file writes, check HEAD and both rollback targets, then retry with the other backend. |
+| A damaged checkout hid healthy components | Status keeps readable Git fields and lists the failed probe in the component's warnings. A targeted refresh returns the full status object. Tests check its exit code for both the healthy and damaged targets. |
+| Recovery could change a refused upgrade layout | Both journal readers check live, old, held and retained identities before the first rename. Tests replace either copy of the previous rollback bundle and compare every slot and the journal after refusal. |
+| Recovery omitted the service restart after publication | Both readers distinguish a published upgrade from a rotation that was undone. An already-current release recovered after publication queues its configured restart. Tests exercise all five layouts and count restart requests across a second invocation. |
+| Repeated separators after a tilde selected a root path | A configured `~///name` stays under HOME. Both backends upgrade the same private checkout. |
+| A verified archive could publish an unmanaged bundle | Staging applies the managed-directory check before rotation. Rust checks the open payload directory. Tests supply valid checksums with either a top-level `.git` file or directory and verify both installed directory identities. |
+| Local nested repositories blocked unrelated rollbacks | Hard-reset preservation checks path collisions against the target tree. A normal rollback uses Git's `--keep` protection and backs up colliding ignored files that Git can overwrite. Tests cover unrelated and obstructing nested repositories and check the contents of the ignored-file backup. |
+| The installer checked binary access as the wrong user | A cross-user install checks executable access in the unit user's credentials before writing either destination. The recorded access probe exercises the root-install path and covers failure before unit and rule publication. |
+| An escaped mirror URL selected different paths for the tag and assets | Both tag readers decode the local URL path once. The fixture puts a different tag at the literal encoded path and verifies that the release from the intended mirror becomes live. |
+
+On `185520c`, 26 of the 38 added Python cases and all three new service
+assertions failed. The complete targeted Python selection passed 571 tests
+after the fixes, including 123 update API contract cases. The native Rust suite
+passed all 138 tests with the normal mask and again with `umask 0002`.
+Formatting, native and aarch64-musl Clippy, the offline release build and
+ShellCheck at error severity passed. The locked offline AArch64 and ARMv7
+release builds passed static ELF verification.
+
+| Shell suite | Bash default | Rust selected |
+|---|---:|---:|
+| Update API | 143 | 144 |
+| Update service | 123 | 124 |
+| Web UI | 25 | 25 |
+| Module integrity | 8 | 8 |
+| Interaction sweep | 147 | 159 |
+
+The separate headless suite passed 52 checks. Verification ran on macOS with
+local repositories, file mirrors and recording service commands. The
+interaction suite skipped answered Linux PTY cases. Hosted CI, QEMU execution
+and Raspberry Pi acceptance with real unit-user credentials, systemd and
+polkit are pending for this revision.

@@ -3,6 +3,7 @@ use super::{fail, field, files, strings, Api, Component, Result};
 use crate::json::Json;
 use crate::system::Cmd;
 use rustix::fs::FileType;
+use std::os::unix::ffi::OsStrExt;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
@@ -16,6 +17,40 @@ pub(super) struct Probe {
     pub reason: String,
     interrupted: bool,
 }
+#[derive(PartialEq)]
+enum Recovery {
+    Retry,
+    RollbackComplete,
+    UpgradePublished,
+}
+
+fn local_mirror(path: &str) -> Result<PathBuf> {
+    let mut decoded = Vec::with_capacity(path.len());
+    let mut bytes = path.bytes();
+    while let Some(b) = bytes.next() {
+        let value = match b {
+            b'%' => {
+                let mut digit = || {
+                    bytes
+                        .next()
+                        .and_then(|b| char::from(b).to_digit(16))
+                        .ok_or("invalid escape in file URL")
+                };
+                (digit()? * 16 + digit()?) as u8
+            }
+            b'?' | b'#' => return fail("expected a local mirror URL without query or fragment"),
+            _ => b,
+        };
+        if value == 0 {
+            return fail("invalid NUL in file URL");
+        }
+        decoded.push(value);
+    }
+    let path = Path::new(std::ffi::OsStr::from_bytes(&decoded));
+    files::absolute(path)?;
+    Ok(path.to_owned())
+}
+
 fn valid_id(id: &str) -> bool {
     id.split_once('-').is_some_and(|(dev, ino)| {
         [dev, ino]
@@ -36,15 +71,6 @@ fn version(api: &Api, path: &Path) -> Result<String> {
         "?"
     }
     .into())
-}
-fn managed(api: &Api, p: &Path) -> Result<bool> {
-    let fs = api.fs;
-    if fs.kind(p)? != Some(FileType::Directory) || fs.kind(&p.join(".git"))?.is_some() {
-        return Ok(false);
-    }
-    let regular =
-        |name: &str| -> Result<bool> { Ok(fs.kind(&p.join(name))? == Some(FileType::RegularFile)) };
-    Ok(regular(".horizon-install")? || (regular("index.html")? && regular(".version")?))
 }
 impl Probe {
     pub fn read(api: &Api, c: &Component) -> Result<Self> {
@@ -73,7 +99,7 @@ impl Probe {
             }
             None => {
                 let mut msg = format!("{} is missing", p.path.display());
-                if managed(api, &p.old)? {
+                if api.fs.managed_bundle(&p.old)? {
                     msg.push_str(&format!(
                         " (previous state is in {} – rollback restores it)",
                         p.old.display()
@@ -81,7 +107,7 @@ impl Probe {
                 }
                 msg
             }
-            _ if !managed(api, &p.path)? => format!(
+            _ if !api.fs.managed_bundle(&p.path)? => format!(
                 "{} is not a managed bundle (index.html + .version missing)",
                 p.path.display()
             ),
@@ -100,7 +126,7 @@ impl Probe {
         if kind == Some(FileType::Directory) {
             p.version = version(api, &p.path)?
         }
-        p.rollback = if managed(api, &p.old)? {
+        p.rollback = if api.fs.managed_bundle(&p.old)? {
             version(api, &p.old)?
         } else {
             p.version.clone()
@@ -167,7 +193,7 @@ impl Probe {
     }
     fn latest(&self, api: &Api) -> Result<String> {
         let tag = if let Some(local) = self.base.strip_prefix("file://") {
-            let p = Path::new(local).join("LATEST");
+            let p = local_mirror(local)?.join("LATEST");
             api.text(&p, 4096)?
                 .ok_or_else(|| format!("{} is missing", p.display()))?
                 .lines()
@@ -252,21 +278,31 @@ impl Probe {
                 .ok_or("invalid bundle path")?
         ))
     }
-    fn recover_upgrade(&self, api: &Api, c: &Component, swap: &Path, record: &str) -> Result<bool> {
+    fn recover_upgrade(
+        &self,
+        api: &Api,
+        c: &Component,
+        swap: &Path,
+        record: &str,
+    ) -> Result<Recovery> {
         let fs = api.fs;
+        if fs.kind(swap)? != Some(FileType::Directory) {
+            return fail("upgrade swap directory is missing or changed");
+        }
         let before = field(record, "before");
         let after = field(record, "after");
         let previous = field(record, "previous");
         let bundle = swap.join("bundle");
         let retained = swap.join("previous");
-        let mut live = fs.identity(&self.path)?;
-        let mut old = fs.identity(&self.old)?;
+        let live = fs.identity(&self.path)?;
+        let old = fs.identity(&self.old)?;
         let held = fs.identity(&bundle)?;
         let saved = fs.identity(&retained)?;
         if !valid_id(before)
             || !valid_id(after)
             || before == after
-            || (!previous.is_empty() && !valid_id(previous))
+            || (!previous.is_empty()
+                && (!valid_id(previous) || previous == before || previous == after))
         {
             return fail("invalid web upgrade journal");
         }
@@ -281,24 +317,20 @@ impl Probe {
                 return fail("ambiguous published bundle – check by hand");
             }
         } else {
-            if live.is_none() && held.as_deref() == Some(before) {
-                fs.move_new(&bundle, &self.path)?;
-                live = Some(before.into())
-            } else if held.is_some() {
+            let restore_live = live.is_none() && held.as_deref() == Some(before);
+            if !restore_live && (live.as_deref() != Some(before) || held.is_some()) {
                 return fail("ambiguous staged bundle – check by hand");
             }
-            if live.as_deref() != Some(before) {
-                return fail("live bundle changed during recovery – check by hand");
-            }
-            if let Some(saved) = &saved {
-                if old.is_some() || saved != previous {
-                    return fail("previous bundle changed during recovery – check by hand");
-                }
-                fs.move_new(&retained, &self.old)?;
-                old = Some(saved.clone())
-            }
-            if old.as_deref().unwrap_or("") != previous {
+            let restore_old =
+                saved.is_some() && old.is_none() && saved.as_deref() == Some(previous);
+            if !restore_old && (old.as_deref().unwrap_or("") != previous || saved.is_some()) {
                 return fail("previous rollback bundle changed – check by hand");
+            }
+            if restore_live {
+                fs.move_new(&bundle, &self.path)?;
+            }
+            if restore_old {
+                fs.move_new(&retained, &self.old)?;
             }
         }
         fs.remove(&api.state(c, "webswap"), false)?;
@@ -310,12 +342,16 @@ impl Probe {
         } else {
             fs.remove(swap, true)?
         }
-        Ok(!published)
+        Ok(if published {
+            Recovery::UpgradePublished
+        } else {
+            Recovery::RollbackComplete
+        })
     }
-    fn recover(&self, api: &Api, c: &Component) -> Result<bool> {
+    fn recover(&self, api: &Api, c: &Component) -> Result<Recovery> {
         let record = api.record(c, "webswap")?;
         if record.is_empty() {
-            return Ok(false);
+            return Ok(Recovery::Retry);
         }
         let swap = Path::new(field(&record, "swap"));
         let prefix = self.prefix("swap")?;
@@ -348,7 +384,7 @@ impl Probe {
         let fs = api.fs;
         let bundle_id = |p: &Path| -> Result<Option<String>> {
             let id = fs.identity(p)?;
-            if id.is_some() && !managed(api, p)? {
+            if id.is_some() && !api.fs.managed_bundle(p)? {
                 return fail("journal contains an unmanaged bundle – check by hand");
             }
             Ok(id)
@@ -388,7 +424,11 @@ impl Probe {
             api.fs.remove(swap, true)?
         }
         api.fs.remove(&api.state(c, "webswap"), false)?;
-        Ok(finished)
+        Ok(if finished {
+            Recovery::RollbackComplete
+        } else {
+            Recovery::Retry
+        })
     }
 }
 pub(super) fn refresh(api: &Api, c: &Component) -> Result<()> {
@@ -449,15 +489,16 @@ fn activate(
 }
 pub(super) fn upgrade(api: &Api, c: &Component) -> Result<bool> {
     let mut p = Probe::read(api, c)?;
+    let mut published = false;
     if p.interrupted && p.safe_path(api)? {
-        p.recover(api, c)?;
+        published = p.recover(api, c)? == Recovery::UpgradePublished;
         p = Probe::read(api, c)?
     }
     let name = &c.name;
     if !p.reason.is_empty() {
         return fail(format!("{name}: {}", p.reason));
     }
-    if api.fs.kind(&p.old)?.is_some() && !managed(api, &p.old)? {
+    if api.fs.kind(&p.old)?.is_some() && !api.fs.managed_bundle(&p.old)? {
         return fail(format!(
             "{name}: {} exists but is not a managed bundle – refused",
             p.old.display()
@@ -470,7 +511,7 @@ pub(super) fn upgrade(api: &Api, c: &Component) -> Result<bool> {
     let tag = p.refresh(api, c)?;
     if tag == p.version {
         println!("{name}: already up to date ({tag})");
-        return Ok(false);
+        return Ok(published);
     }
     let stage = api.fs.private_dir(p.parent()?, &p.prefix("stage")?)?;
     let held = api.fs.open_stage(&stage)?;
@@ -510,13 +551,13 @@ pub(super) fn rollback(api: &Api, c: &Component) -> Result<bool> {
         return fail(format!("{name}: {}", p.reason));
     }
     if p.interrupted {
-        if p.recover(api, c)? {
+        if p.recover(api, c)? == Recovery::RollbackComplete {
             println!("{name}: rollback complete ({})", version(api, &p.path)?);
             return Ok(true);
         }
         p = Probe::read(api, c)?;
     }
-    if !managed(api, &p.old)? {
+    if !api.fs.managed_bundle(&p.old)? {
         return fail(format!(
             "{name}: no previous state ({} is missing)",
             p.old.display()
@@ -530,7 +571,7 @@ pub(super) fn rollback(api: &Api, c: &Component) -> Result<bool> {
         );
         return Ok(true);
     }
-    if !managed(api, &p.path)? {
+    if !api.fs.managed_bundle(&p.path)? {
         return fail(format!(
             "{name}: {} is not a managed bundle – refused",
             p.path.display()
