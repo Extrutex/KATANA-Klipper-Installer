@@ -309,7 +309,7 @@ def test_bridge_matches_native_plan_and_confirmation(binary, host):
     assert not (root / "home/mutation").exists()
 
 
-@pytest.mark.parametrize("corrupt", ["empty", "wrong-ui", "wrong-operation", "missing-step", "bad-status"])
+@pytest.mark.parametrize("corrupt", ["empty", "wrong-ui", "wrong-operation", "missing-step", "missing-trust", "bad-status"])
 def test_selected_backend_cannot_silently_report_success_or_fall_back(binary, host, corrupt):
     root, env = plan_host(host)
     proc = run(binary, env, *argv(root, "minimal", "none"), "--dry-run", "--json")
@@ -318,6 +318,9 @@ def test_selected_backend_cannot_silently_report_success_or_fall_back(binary, ho
         report["ui"] = "fluidd"
     if corrupt == "wrong-operation":
         report["operation"] = "install"
+    if corrupt == "missing-trust":
+        report["checks"][1].pop("trusted_clients")
+        report["checks"][1].pop("trust_warning", None)
     if corrupt == "missing-step":
         report["checks"].pop()
     fake = root / "broken"
@@ -369,6 +372,7 @@ def test_native_plan_matches_sourced_bash_fallback_byte_for_byte(binary, host, p
     bash = bridge(root, env, "", f'''
 sudo() {{ [[ "$*" == "-n -k true" ]]; }}
 source "$KATANA_ROOT/core/integrity.sh"
+source "$KATANA_ROOT/modules/engine/install_klipper.sh"
 source "$KATANA_ROOT/modules/ui/install_ui.sh"
 run_headless_install {profile} {ui} 0 1
 ''')
@@ -386,6 +390,9 @@ def test_bridge_renders_only_confirmed_apply_results(host, failed, interrupted):
         names.append("install_moonraker")
     checks = [dict(name=name, ok=not (failed and name == names[-1]),
                    fatal=failed and name == names[-1], detail="recorded") for name in names]
+    for check in checks:
+        if check["name"].endswith("_moonraker"):
+            check["trusted_clients"] = ["127.0.0.1", "::1"]
     warning = "time_sync: clock NOT synchronized"
     checks[2]["detail"] = warning
     if failed:
@@ -413,3 +420,78 @@ run_headless_install minimal none 1 0
     if failed:
         assert checks[-1]["detail"] in shell.stderr
         assert "step 'klipper' failed." in shell.stderr and "── moonraker ──" not in shell.stdout
+
+
+def test_headless_override_matches_native_json_and_both_shell_plans(binary, host):
+    root, env = plan_host(host)
+    nets = "192.0.2.0/24,2001:db8::/64"
+    args = [*argv(root, "minimal", "none"), "--dry-run", "--trusted-clients", nets]
+    proc = run(binary, env, *args, "--json")
+    assert proc.returncode == 0
+    check = json.loads(proc.stdout)["checks"][1]
+    assert check["trusted_clients"] == ["127.0.0.1", "::1", *nets.split(",")]
+    native = run(binary, env, *args)
+    assert ", ".join(check["trusted_clients"]) in native.stdout
+    env["KATANA_TRUSTED_CLIENTS"] = nets
+    for selected in ("", binary):
+        proc = bridge(root, env, selected, """
+source "$KATANA_ROOT/modules/engine/install_klipper.sh"
+sudo() { [[ "$*" == "-n -k true" ]]; }
+run_headless_install minimal none 0 1""")
+        assert proc.returncode == 0 and proc.stdout == native.stdout
+    for value in ("0.0.0.0/0", "::/0", "192.0.2.0", "192.0.2.0/24,"):
+        assert run(binary, env, *args[:-1], value).returncode == 2
+
+@pytest.mark.parametrize("routes,only_address,expected,reason", [
+    ([{"dst": "default", "dev": "lan0"}],
+     None, ["10.23.42.0/24", "192.168.3.0/24", "fd01:2:3:4::/64"],
+     "192.0.2.0/24, 192.168.0.0/15, 198.51.100.32/27, 2001:db8::/56, fc00::/6 not trusted automatically (public network) — use --trusted-clients / KATANA_TRUSTED_CLIENTS to allow"),
+    ([{"dev": "lan0"}], "2001:db8:0:1::82", [], "localhost only. 2001:db8::/56 not trusted automatically (public network)"),
+    ([{"dev": "lan0"}], "192.0.2.82", [], "localhost only. 192.0.2.0/24 not trusted automatically (public network)"),
+    ([{"dev": "lan0"}], "172.23.42.82", [], "no eligible on-link networks"),
+    ([{"dev": "lan0"}], "10.77.0.82", [], "10.77.0.0/24 (off-link route)"),
+    ([{"dev": "lan0"}], "10.77.1.82", [], "10.77.1.128/25 (non-main table)"),
+    ([{"dev": "lan0"}], "172.16.42.82", [], "172.16.0.0/16 not trusted automatically: conflicting route 172.16.99.0/24"),
+    ([{"dev": "lan0"}], "fd01:2:3:4::82", ["fd01:2:3:4::/64"], None),
+    ([{"dev": "lan0"}], "fd01:2:3:5::82", [], "fd01:2:3:5::/64 not trusted automatically: conflicting route fd01:2:3:5:abcd::/80"),
+    ([{"dev": "lan0"}], "fd01:2:3:6::82", [], "fd01:2:3:6::/64 not trusted automatically: conflicting route fd01:2:3:6:abcd::/80"),
+    ([{"dev": "lan0"}], "fd01:2:3:7::82", [], "localhost only. fc00::/6 not trusted automatically (public network)"),
+    ([{"dev": "lan0"}], "fd01:2:3:8::82", [], "fd01:2:3:8:abcd::/80 (source-specific route)"),
+    ([{"dev": "lan0"}], "fd01:2:3:9::82", [], "fd01:2:3:9::/128 (non-main table)"),
+    ([{"dev": "lan0"}], "fd01:2:3:a::82", [], "fd01:2:3:a::/128 (non-main table)"),
+    ([{"dev": "lan0", "nexthops": [{"dev": "lan1"}]}], None, [], "different interfaces"),
+    ([{"dst": "192.0.2.0/24", "dev": "lan0"}], None, [], "unexpected destination"),
+])
+def test_subnet_discovery_agrees_across_native_and_shell_previews(binary, host, routes, only_address, expected, reason):
+    root, env = plan_host(host)
+    (root / "routes").write_text(json.dumps(routes))
+    fixtures = ROOT / "rust/katana/tests/fixtures"
+    env["FIXTURES"] = str(fixtures)
+    addresses = json.loads((fixtures / "moonraker-addresses.json").read_text())
+    if only_address:
+        addresses[0]["addr_info"] = [a for a in addresses[0]["addr_info"] if a["local"] == only_address]
+    (root / "addresses").write_text(json.dumps(addresses))
+    script(root / "bin/ip", """case "$*" in
+        "-j -4 route show default") cat "$HOME/../routes" ;;
+        "-j addr show dev lan0") cat "$HOME/../addresses" ;;
+        "-j -4 route show table all") cat "$FIXTURES/moonraker-routes-v4.json" ;;
+        "-j -6 route show table all") cat "$FIXTURES/moonraker-routes-v6.json" ;;
+        *) exit 91 ;;
+    esac
+    """)
+    args = [*argv(root, "minimal", "none"), "--dry-run"]
+    proc = run(binary, env, *args, "--json")
+    assert proc.returncode == 0
+    check = json.loads(proc.stdout)["checks"][1]
+    assert check["trusted_clients"] == ["127.0.0.1", "::1", *expected]
+    if reason is None:
+        assert "trust_warning" not in check
+    else:
+        assert reason in check["trust_warning"] and reason in check["detail"]
+    native = run(binary, env, *args)
+    assert ", ".join(check["trusted_clients"]) in native.stdout
+    shell = bridge(root, env, "", """
+source "$KATANA_ROOT/modules/engine/install_klipper.sh"
+sudo() { [[ "$*" == "-n -k true" ]]; }
+run_headless_install minimal none 0 1""")
+    assert (shell.returncode, shell.stdout, shell.stderr) == (0, native.stdout, native.stderr)

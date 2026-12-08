@@ -1,0 +1,18 @@
+[
+  {"dst":"172.16.0.0/16","dev":"lan0","scope":"link"},
+  {"dst":"172.16.99.0/24","type":"blackhole","table":100},
+  {"dst":"192.168.3.0/24","dev":"lan0","scope":"link"},
+  {"dst":"192.168.3.255","dev":"lan0","type":"broadcast","table":255},
+  {"dst":"default","dev":"lan0","gateway":"192.0.2.1"},
+  {"dst":"10.23.42.0/24","dev":"lan0","scope":"link","protocol":"static"},
+  {"dst":"10.23.0.0/16","dev":"lan0","gateway":"10.23.42.1","scope":"link"},
+  {"dst":"10.77.0.0/24","dev":"lan0","scope":"link","metric":100},
+  {"dst":"10.77.0.0/24","dev":"vpn0","gateway":"192.0.2.1","metric":10},
+  {"dst":"10.77.1.0/24","dev":"lan0","scope":"link"},
+  {"dst":"10.77.1.128/25","dev":"lan0","scope":"link","table":100},
+  {"dst":"172.23.42.0/24","dev":"lan1","scope":"link"},
+  {"dst":"172.23.42.0/24","dev":"lan0","nexthops":[{"gateway":"10.23.42.1"}],"protocol":"kernel"},
+  {"dst":"192.168.0.0/15","dev":"lan0","scope":"link"},
+  {"dst":"192.0.2.0/24","dev":"lan0","scope":"link","protocol":"kernel"},
+  {"dst":"198.51.100.32/27","dev":"lan0","scope":"link","protocol":"kernel"}
+]

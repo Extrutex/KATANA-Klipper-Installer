@@ -14,6 +14,8 @@ type Case = (&'static str, fn(&Env), &'static str);
 struct Fake {
     root: PathBuf,
     euid: u32,
+    routes: Option<&'static str>,
+    addresses: String,
     id_uid: Option<u32>,
     calls: RefCell<Vec<String>>,
     commands: RefCell<Vec<Recorded>>,
@@ -34,6 +36,8 @@ impl Fake {
         Self {
             root: root.to_owned(),
             euid,
+            routes: Some("[]"),
+            addresses: String::new(),
             id_uid: Some(euid),
             calls: RefCell::default(),
             commands: RefCell::default(),
@@ -123,7 +127,7 @@ impl System for Fake {
         self.clock.set(self.now() + duration);
     }
     fn progress(&self, _: &str) {}
-    fn exec(&self, cmd: &Cmd, _capture: bool) -> Result<Output> {
+    fn exec(&self, cmd: &Cmd, capture: bool) -> Result<Output> {
         for a in &cmd.args {
             let p = Path::new(a);
             if p.is_absolute() {
@@ -151,6 +155,23 @@ impl System for Fake {
         let program = cmd.program.to_string_lossy().into_owned();
         let a: Vec<&Path> = cmd.args.iter().map(Path::new).collect();
         match program.as_str() {
+            "ip" => {
+                assert!(capture && !cmd.privileged);
+                assert_eq!(cmd.timeout, 3 * SECOND);
+                return match call.as_str() {
+                    "ip -j -4 route show default" => {
+                        ok(self.routes.ok_or("cannot start ip: not found")?)
+                    }
+                    "ip -j addr show dev lan0" => ok(&self.addresses),
+                    "ip -j -4 route show table all" => ok(include_str!(
+                        "../../tests/fixtures/moonraker-routes-v4.json"
+                    )),
+                    "ip -j -6 route show table all" => ok(include_str!(
+                        "../../tests/fixtures/moonraker-routes-v6.json"
+                    )),
+                    _ => panic!("unexpected query: {call}"),
+                };
+            }
             "id" => {
                 return match self.id_uid {
                     Some(uid) => ok(format!("{uid}\n")),
@@ -315,7 +336,7 @@ struct Env {
 
 fn install(options: &Options, sys: &Fake, overwrite: bool, now: u64) -> Result<String> {
     let _guard = crate::INSTALL_FD_GUARD.read().unwrap();
-    super::install(options, sys, overwrite, now)
+    super::install(options, sys, overwrite, now).map(|(detail, _)| detail)
 }
 
 impl Env {
@@ -503,16 +524,12 @@ fn plan_reads_account_and_service_state_and_writes_nothing() {
         let env = Env::new();
         let before = env.tree();
         let detail = env.plan(c, false).unwrap();
-        assert_eq!(
-            env.fake.calls(),
-            [
-                "id -u -- pi".to_owned(),
-                format!(
-                    "systemctl show --all --property=LoadState,UnitFileState,ActiveState,FragmentPath {}",
-                    c.name()
-                )
-            ]
-        );
+        let mut expected = vec!["id -u -- pi".to_owned(), format!(
+            "systemctl show --all --property=LoadState,UnitFileState,ActiveState,FragmentPath {}", c.name())];
+        if c == Component::Moonraker {
+            expected.push("ip -j -4 route show default".into());
+        }
+        assert_eq!(env.fake.calls(), expected);
         assert_eq!(env.tree(), before);
         assert!(detail.starts_with("Plan: clone "), "{detail}");
         assert!(detail.contains(&format!(
@@ -880,12 +897,12 @@ fn moonraker_fresh_install_writes_config_unit_and_polkit() {
         "{detail}"
     );
     let calls = env.fake.calls();
-    assert_eq!(&calls[6..9], [
+    assert_eq!(&calls[7..10], [
         "git -c http.lowSpeedLimit=1000 -c http.lowSpeedTime=60 clone -- https://github.com/Arksine/moonraker.git @/home/.katana-clone-*/moonraker",
         "virtualenv -p python3 -- @/home/moonraker-env",
         "@/home/moonraker-env/bin/python -m pip install --disable-pip-version-check --no-input --timeout 60 --upgrade pip setuptools wheel",
     ]);
-    assert_eq!(&calls[10..], moonraker_tail());
+    assert_eq!(&calls[11..], moonraker_tail());
     let data = env.p("home/printer_data");
     let conf = fs::read_to_string(data.join("config/moonraker.conf")).unwrap();
     assert!(conf.contains("port = 7125\n"));
@@ -901,6 +918,112 @@ fn moonraker_fresh_install_writes_config_unit_and_polkit() {
     assert!(pkla.contains("Identity=unix-user:pi\n"));
     let unit = fs::read_to_string(env.p("systemd/moonraker.service")).unwrap();
     assert!(unit.contains(&format!("-d {}\n", data.display())));
+}
+
+const ROUTE: &str = r#"[{"dst":"default","dev":"lan0"}]"#;
+const ADDRESSES: &str = include_str!("../../tests/fixtures/moonraker-addresses.json");
+
+#[test]
+fn same_default_interface_renders_only_eligible_prefixes_in_network_order() {
+    let mut env = Env::new();
+    env.fake.routes = Some(r#"[{"dev":"lan0","metric":10},{"dev":"lan0","metric":100}]"#);
+    env.fake.addresses = ADDRESSES.into();
+    env.apply(Component::Moonraker, false).unwrap();
+    let conf = fs::read_to_string(env.p("home/printer_data/config/moonraker.conf")).unwrap();
+    let (_, entries) = conf.split_once("trusted_clients =\n").unwrap();
+    assert_eq!(
+        entries.split_once("cors_domains").unwrap().0,
+        "    127.0.0.1\n    ::1\n    10.23.42.0/24\n    192.168.3.0/24\n    fd01:2:3:4::/64\n"
+    );
+}
+
+#[test]
+fn uncertain_discovery_discards_every_network_and_explains_recovery() {
+    for (routes, addresses, reason) in [
+        (None, "", "ip unavailable"),
+        (Some("[]"), "", "no IPv4 default route"),
+        (
+            Some(r#"[{"dev":"lan0"},{"dev":"lan1"}]"#),
+            "",
+            "different interfaces",
+        ),
+        (
+            Some(r#"[{"nexthops":[{"dev":"lan0"},{"dev":"lan1"}]}]"#),
+            "",
+            "different interfaces",
+        ),
+        (Some("{"), "", "invalid ip JSON"),
+        (Some(ROUTE), "{", "invalid ip JSON"),
+        (
+            Some(ROUTE),
+            r#"[{"ifname":"lan1","addr_info":[]}]"#,
+            "unexpected interface",
+        ),
+        (
+            Some(ROUTE),
+            r#"[{"ifname":"lan0","addr_info":[]}]"#,
+            "no eligible",
+        ),
+        (
+            Some(ROUTE),
+            r#"[{"ifname":"lan0","addr_info":[{"family":"inet","local":"192.0.2.2","prefixlen":24,"scope":"global"},{}]}]"#,
+            "invalid address",
+        ),
+    ] {
+        let mut env = Env::new();
+        env.fake.routes = routes;
+        env.fake.addresses = addresses.into();
+        let trust = trust::select(&env.fake, None);
+        assert_eq!(trust.clients, ["127.0.0.1", "::1"]);
+        let warning = trust.warning.unwrap();
+        for part in [
+            reason,
+            "[authorization] trusted_clients",
+            "--trusted-clients",
+        ] {
+            assert!(warning.contains(part), "{warning}");
+        }
+    }
+}
+
+#[test]
+fn rejects_truncated_and_unsuccessful_address_results() {
+    let mut env = Env::new();
+    env.fake.routes = Some(ROUTE);
+    env.fake.addresses = format!("{ADDRESSES}{}", " ".repeat(256 * 1024));
+    for reason in ["size limit", "query failed"] {
+        let result = trust::select(&env.fake, None);
+        assert_eq!(result.clients, ["127.0.0.1", "::1"]);
+        assert!(result.warning.unwrap().contains(reason));
+        env.fake.fail("ip -j addr");
+    }
+}
+
+#[test]
+fn override_requires_explicit_nonzero_network_prefixes() {
+    for value in [
+        "",
+        "127.0.0.1",
+        "::/0",
+        "0.0.0.0/0",
+        "192.0.2.1/24",
+        "192.0.2.0/33",
+        "::1/129",
+        "192.0.2.0/24,",
+        "::1/+128",
+        "fd00::%dev/64",
+    ] {
+        assert!(trust::explicit(value).is_err(), "{value}");
+    }
+    let networks = trust::explicit("::1/128,2001:db8::/64,192.0.2.0/24,127.0.0.1/32").unwrap();
+    assert_eq!(
+        networks,
+        ["127.0.0.1", "::1", "192.0.2.0/24", "2001:db8::/64"]
+    );
+    let env = Env::new();
+    let result = trust::select(&env.fake, Some(&networks));
+    assert_eq!(result.clients, networks);
+    assert!(result.warning.is_none() && env.fake.calls().is_empty());
 }
 
 #[test]
@@ -1057,7 +1180,7 @@ fn held_lock_refuses_apply() {
     let _guard = crate::INSTALL_FD_GUARD.read().unwrap();
     let home = File::open(env.p("home")).unwrap();
     rustix::fs::flock(&home, rustix::fs::FlockOperation::NonBlockingLockExclusive).unwrap();
-    let e = err(super::install(&options, &env.fake, false, 0));
+    let e = err(super::install(&options, &env.fake, false, 0).map(|v| v.0));
     assert!(e.contains("another installation running"), "{e}");
     assert!(!env.fake.calls().iter().any(|c| c.starts_with("sudo")));
 }
@@ -1191,6 +1314,7 @@ fn embedded_templates_match_the_bash_sources() {
     assert_eq!(
         &conf[..conf.find("\nEOF\n").unwrap() + 1],
         MOONRAKER_CONF
+            .replace("    {{TRUSTED_CLIENTS}}", "$trusted_clients")
             .replace("{{PORT}}", "$port")
             .replace("{{DATA_DIR}}", "$data_dir")
     );
@@ -1781,7 +1905,8 @@ pub(crate) fn recorded_install(o: &Options, root: &Path) -> Report {
         std::os::unix::fs::chown(&o.home, Some(1000), None).unwrap();
     }
     let fake = Fake::new(root, fs::metadata(&o.home).unwrap().uid());
-    report(o, install(o, &fake, false, 1))
+    let _guard = crate::INSTALL_FD_GUARD.read().unwrap();
+    report(o, super::install(o, &fake, false, 1))
 }
 
 #[test]

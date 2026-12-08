@@ -6,6 +6,7 @@ and the Python fallback. It emits validated JSON for checks and a single escaped
 from __future__ import annotations
 
 import argparse
+import ipaddress
 import json
 import re
 import sys
@@ -54,6 +55,25 @@ def validate(report, command, status, targets=()):
         check["detail"] = "".join(
             char if char.isprintable() else repr(char)[1:-1] for char in check["detail"]
         )
+        if check["ok"] and check["name"] in ("plan_moonraker", "install_moonraker"):
+            if "trust_preserved" in check:
+                if check["trust_preserved"] is not True or "trusted_clients" in check:
+                    raise ValueError("invalid preserved trust result")
+            elif "trusted_clients" not in check:
+                raise ValueError("missing Moonraker trusted clients")
+        if "trusted_clients" in check:
+            clients = check["trusted_clients"]
+            if not isinstance(clients, list) or clients[:2] != ["127.0.0.1", "::1"]:
+                raise ValueError("invalid trusted clients")
+            for cidr in clients[2:]:
+                if not isinstance(cidr, str) or not re.fullmatch(r"[a-fA-F0-9:.]+/[0-9]+", cidr):
+                    raise ValueError("invalid trusted network")
+                if ipaddress.ip_network(cidr).prefixlen == 0:
+                    raise ValueError("invalid trusted network prefix")
+        if "trust_warning" in check:
+            warning = check["trust_warning"]
+            if "trusted_clients" not in check or not isinstance(warning, str) or not warning.isprintable():
+                raise ValueError("invalid trusted clients warning")
         if command == "env-check" and check["name"] in ("binaries", "apt_packages") and "missing" not in check:
             raise ValueError("dependency check must list missing packages")
         if "missing" in check:
@@ -161,6 +181,12 @@ def render_headless(report, args):
         for index, (step, check) in enumerate(zip(steps, checks), 1):
             reason = "" if check["ok"] else "   BLOCKED: " + check["detail"]
             print(f"    {index}. {step}{reason}")
+            if step == "moonraker" and check["ok"]:
+                clients = check.get("trusted_clients")
+                summary = "keep existing moonraker.conf settings" if clients is None else ", ".join(clients)
+                if check.get("trust_warning"):
+                    summary += ". Warning: " + check["trust_warning"]
+                print("       Trusted clients: " + summary)
         if args.status:
             print("  result:  BLOCKED — this run would fail; fix the step above first")
         return

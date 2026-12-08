@@ -1003,6 +1003,19 @@ Local regression tests cover four follow-up fixes.
   site changed, rollback preserves the edit and reports the recovery directory.
   An unchanged rerun produces a byte-identical site.
 
+### Steps 4 and 5 — Moonraker trusted clients
+
+Both install paths trust loopback and confirmed private on-link prefixes on
+the IPv4 default interface. The route supplies the prefix length. Static IPv6
+device routes qualify even when the scope field is absent. An off-link,
+source-specific or policy route for the same prefix or any subnet excludes
+the whole candidate. Local-table host entries for local delivery are exempt.
+Public prefixes appear in the preview and require an override. The Bash bridges
+require this policy before a native install can start. The fallback preview
+blocks unusable config destinations and checks existing configs read-only.
+See [Moonraker trusted clients](RUST_BINARIES.md#moonraker-trusted-clients)
+for the native option, Bash override and JSON fields.
+
 ## Step 6a — Update API
 
 The opt-in `katana update-api` implements `fluxraker-update/1`. Its five
@@ -1138,3 +1151,16 @@ local repositories, file mirrors and recording service commands. The
 interaction suite skipped answered Linux PTY cases. Hosted CI, QEMU execution
 and Raspberry Pi acceptance with real unit-user credentials, systemd and
 polkit are pending for this revision.
+
+### Hosted CI on `7869efa`: state lock after a killed run
+
+The first hosted Linux run failed 14 cases of the Rust update API fixture
+suite with "another update run is active – busy". The group monitor inherits
+the state-directory lock and holds it while it terminates a killed run's
+child group (SIGTERM, up to 200 ms, then SIGKILL); a run started immediately
+afterwards found the lock held. macOS did not show the window. The native
+lock now retries for up to three seconds, honouring cancellation, before it
+reports busy. Reproduced in a Debian bookworm container on arm64: 26 failures
+with no grace period, 144/144 with it (repeated); the update-service suite
+passed there with Bash and Rust backends. Unit tests cover release within
+the grace period and a lock held past it.

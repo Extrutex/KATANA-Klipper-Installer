@@ -49,6 +49,7 @@ def host(tmp_path):
     script(tools / "sudo", RECORD + 'while [ "$1" = -n ] || [ "$1" = -- ]; do shift; done\n'
            '[ "$1 $2 $3" = "timeout -k 10" ] || exit 97\nshift 4\nexec "$@"\n')
     script(tools / "apt-get", RECORD + 'exit "${APT_RC:-0}"\n')
+    script(tools / "ip", RECORD + 'echo "[]"\n')
     script(tools / "journalctl", RECORD + 'echo "moonraker[42]: fixture failure"\n')
     (root / "etc/systemd").mkdir(parents=True)
     (root / "etc/systemd/system").symlink_to(root / "systemd")
@@ -127,7 +128,11 @@ def test_plan_only_reads_service_state(binary, host, component):
                     "plan_" + component)
     assert detail.startswith("Plan: clone ") and f"{component}.service" in detail
     assert tree(root) == sorted(before + [Path("calls")])
-    assert calls(root) == [f"systemctl show --all --property=LoadState,UnitFileState,ActiveState,FragmentPath {component}"]
+    expected = [f"systemctl show --all --property=LoadState,UnitFileState,ActiveState,FragmentPath {component}"]
+    if component == "moonraker":
+        expected.append("ip -j -4 route show default")
+        assert "localhost only (no IPv4 default route)" in detail
+    assert calls(root) == expected
 
 
 @pytest.mark.parametrize("argv", [[], ["--home", "relative"], ["--port", "7125"], ["--network"],
@@ -241,6 +246,8 @@ def test_moonraker_health_failure_rolls_back_and_reports_journal(binary, host):
 def fake_binary(home, name, code=0, raw=None):
     report = {"ready": code == 0, "fatal_checks": [] if code == 0 else [name],
               "checks": [{"name": name, "ok": code == 0, "fatal": code != 0, "detail": "fixture result"}]}
+    if code == 0 and name in ("install_moonraker", "plan_moonraker"):
+        report["checks"][0]["trusted_clients"] = ["127.0.0.1", "::1"]
     path = home / "fake katana"
     output = json.dumps(report) if raw is None else raw
     path.write_text("#!/bin/bash\nprintf '%s\\n' \"$@\" >> \"$HOME/rust-args\"\n"
@@ -289,6 +296,7 @@ def sandbox(tmp_path):
     (root / "systemd").mkdir()
     tools = root / "bin"
     tools.mkdir()
+    script(tools / "ip", 'echo "[]"\n')
     script(tools / "sudo", '[ "$*" = "-n -k -- timeout -k 10 5s true" ]\n')
     script(tools / "systemctl", """[ "$1" = show ] || exit 98
 printf 'LoadState=not-found\\nActiveState=inactive\\nUnitFileState=\\n'
@@ -315,13 +323,48 @@ def test_bridge_passes_explicit_klipper_arguments_and_never_falls_back(sandbox):
     assert not (home / "bash-calls").exists()
 
 
+@pytest.mark.parametrize("command", ["do_install_moonraker", "run_headless_install minimal none 1 0"])
+def test_old_binary_rejects_policy_before_host_changes(sandbox, command):
+    home = sandbox / "home"
+    old = script(home / "old-katana", """
+for arg do
+    if [ "$arg" = --require-private-on-link ]; then
+        echo 'unknown option: --require-private-on-link' >&2
+        exit 2
+    fi
+done
+touch "$HOME/mutated"
+echo '{"ready":true,"fatal_checks":[],"checks":[{"name":"install_moonraker","ok":true,"fatal":false,"detail":"installed"}]}'
+""")
+    proc = bash(sandbox, command, old)
+    assert proc.returncode != 0 and "unknown option: --require-private-on-link" in proc.stderr
+    assert not (home / "mutated").exists() and not (home / "bash-calls").exists()
+
+
+def test_moonraker_bridge_rejects_success_without_trust(sandbox):
+    report = {"ready": True, "fatal_checks": [], "checks": [
+        {"name": "install_moonraker", "ok": True, "fatal": False, "detail": "installed"}]}
+    proc = bash(sandbox, "do_install_moonraker",
+                fake_binary(sandbox / "home", "install_moonraker", raw=json.dumps(report)))
+    assert proc.returncode == 1 and "missing Moonraker trusted clients" in proc.stderr
+
+
+def test_moonraker_bridge_forwards_trusted_clients(sandbox):
+    home = sandbox / "home"
+    proc = bash(sandbox, "KATANA_TRUSTED_CLIENTS=192.0.2.0/24 do_install_moonraker",
+                fake_binary(home, "install_moonraker"))
+    assert proc.returncode == 0, proc.stderr
+    argv = lines(home / "rust-args")
+    assert argv[argv.index("--trusted-clients") + 1] == "192.0.2.0/24"
+
+
 def test_bridge_passes_moonraker_port_and_polkit_dir(sandbox):
     home = sandbox / "home"
     proc = bash(sandbox, "do_install_moonraker", fake_binary(home, "install_moonraker"))
     assert proc.returncode == 0, proc.stderr
     argv = lines(home / "rust-args")
     assert argv[:3] == ["install-moonraker", "--home", str(home)]
-    assert argv[-6:] == ["--json", "--port", "7125", "--polkit-dir", str(sandbox / "polkit"), "--yes"]
+    assert argv[-7:] == ["--json", "--require-private-on-link", "--port", "7125", "--polkit-dir", str(sandbox / "polkit"), "--yes"]
     assert argv[argv.index("--data-dir") + 1] == str(home / "printer_data")
     assert not (home / "bash-calls").exists()
 
@@ -868,3 +911,21 @@ def test_enable_rollback_includes_also_unit(binary, host, failure):
     else:
         assert failure in detail and "rollback incomplete" not in detail
         assert list(wants.iterdir()) == [old]
+
+
+def test_explicit_moonraker_trust_is_previewed_rendered_and_retained(binary, host):
+    root, env = host
+    base = args(root, "moonraker")
+    clients = ["127.0.0.1", "::1", "192.0.2.0/24", "2001:db8::/64"]
+    for mode in ["--dry-run", "--yes"]:
+        proc = invoke(binary, env, "moonraker", *base, mode, "--trusted-clients", ",".join(clients[2:]))
+        assert proc.returncode == 0, proc.stderr
+        check, = json.loads(proc.stdout)["checks"]
+        assert check["trusted_clients"] == clients and "trust_warning" not in check
+    conf = root / "home/printer_data/config/moonraker.conf"
+    original = conf.read_bytes()
+    assert ("trusted_clients =\n" + "".join("    " + c + "\n" for c in clients)).encode() in original
+    proc = invoke(binary, env, "moonraker", *base, "--dry-run", "--trusted-clients", "198.51.100.0/24")
+    check, = json.loads(proc.stdout)["checks"]
+    assert check["ok"] and "keep existing" in check["detail"] and check["trust_preserved"] is True and "trusted_clients" not in check
+    assert conf.read_bytes() == original and not any(c.startswith("ip ") for c in calls(root))

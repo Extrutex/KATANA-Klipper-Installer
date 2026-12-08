@@ -213,6 +213,12 @@ assert {c["name"] for c in r["checks"]} >= {"not_root", "disk_space", "connectiv
     fi
     rm -rf "$CFG_TMP"
 
+    if bash "$KATANA_ROOT/tests/test_moonraker_trust.sh"; then
+        pass "Moonraker trusted clients: discovery, override, fallback and reuse"
+    else
+        fail "Moonraker trusted clients"
+    fi
+
     # 4c) pytest-Suite, falls vorhanden
     if command -v pytest >/dev/null 2>&1 || [ -x /root/.local/bin/pytest ]; then
         PYTEST_BIN=$(command -v pytest || echo /root/.local/bin/pytest)
