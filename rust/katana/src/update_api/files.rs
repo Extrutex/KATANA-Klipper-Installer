@@ -102,6 +102,28 @@ fn trusted(file: &File, dir: bool) -> Result<()> {
     }
     Ok(())
 }
+
+// A previous run's group monitor inherits the state-directory lock and keeps
+// it while it terminates that run's child group (SIGTERM, up to 200 ms, then
+// SIGKILL). A run started right after a killed one waits that long instead of
+// reporting busy; a lock still held after the grace period is a live run.
+const STATE_LOCK_GRACE: std::time::Duration = std::time::Duration::from_secs(3);
+
+fn lock_with_grace(dir: &File, grace: std::time::Duration) -> Result<()> {
+    let start = std::time::Instant::now();
+    loop {
+        match flock(dir, FlockOperation::NonBlockingLockExclusive) {
+            Ok(()) => return Ok(()),
+            Err(Errno::INTR) => continue,
+            Err(Errno::WOULDBLOCK) if start.elapsed() < grace => {
+                crate::system::check_cancelled()?;
+                std::thread::sleep(std::time::Duration::from_millis(50));
+            }
+            Err(e) => return fail(format!("another update run is active – busy ({e})")),
+        }
+    }
+}
+
 fn directory(p: &Path, create: bool) -> std::io::Result<File> {
     absolute(p).map_err(|e| std::io::Error::other(e.to_string()))?;
     let mut fd = File::from(open("/", DIR, Mode::empty())?);
@@ -209,8 +231,7 @@ pub trait UpdateFiles {
         if m.uid() != rustix::process::geteuid().as_raw() || m.mode() & 0o002 != 0 {
             return fail(format!("unsafe update state directory {}", p.display()));
         }
-        flock(&dir, FlockOperation::NonBlockingLockExclusive)
-            .map_err(|e| format!("another update run is active – busy ({e})"))?;
+        lock_with_grace(&dir, STATE_LOCK_GRACE)?;
         Ok(dir)
     }
     fn identity(&self, p: &Path) -> Result<Option<String>> {
@@ -468,5 +489,43 @@ impl Stage {
             return fail("staging directory changed – refusing cleanup");
         }
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod lock_tests {
+    use super::*;
+    use std::time::{Duration, Instant};
+
+    fn open_dir(p: &Path) -> File {
+        File::open(p).unwrap()
+    }
+
+    // A killed run's monitor still holds the lock for a short cleanup window.
+    #[test]
+    fn state_lock_waits_for_a_monitor_that_releases_within_the_grace_period() {
+        let tmp = tempfile::tempdir().unwrap();
+        let holder = open_dir(tmp.path());
+        flock(&holder, FlockOperation::NonBlockingLockExclusive).unwrap();
+        let release = std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(300));
+            drop(holder);
+        });
+        let start = Instant::now();
+        lock_with_grace(&open_dir(tmp.path()), Duration::from_secs(2)).unwrap();
+        assert!(start.elapsed() >= Duration::from_millis(250));
+        release.join().unwrap();
+    }
+
+    #[test]
+    fn state_lock_reports_busy_when_held_past_the_grace_period() {
+        let tmp = tempfile::tempdir().unwrap();
+        let holder = open_dir(tmp.path());
+        flock(&holder, FlockOperation::NonBlockingLockExclusive).unwrap();
+        let error = lock_with_grace(&open_dir(tmp.path()), Duration::from_millis(200))
+            .unwrap_err()
+            .to_string();
+        assert!(error.contains("busy"), "{error}");
+        drop(holder);
     }
 }
