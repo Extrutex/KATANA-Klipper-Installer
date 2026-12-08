@@ -1164,3 +1164,33 @@ reports busy. Reproduced in a Debian bookworm container on arm64: 26 failures
 with no grace period, 144/144 with it (repeated); the update-service suite
 passed there with Bash and Rust backends. Unit tests cover release within
 the grace period and a lock held past it.
+
+### Hosted CI and Raspberry Pi run on `52d1ae7` (2026-12-08)
+
+Hosted CI passed 8/8 on `52d1ae7` (native Linux and QEMU ARM). On a Raspberry
+Pi 4 (Debian 13 trixie, arm64, no MCU) the CI aarch64 binary, selected through
+`KATANA_RUST_BIN` and the Bash bridge, ran `contract`, `status`,
+`refresh -- klipper` (three commits behind), `upgrade -- klipper` (fast-forward,
+real `systemctl` restart via sudo), `rollback -- klipper` (exact previous HEAD,
+restart) and a final `upgrade`; every call exited 0 and the checkout stayed
+clean. The state directory was created 0700 with a 0600 rollback record.
+
+Not covered by that run: web components (HORIZON), FLUXRAKER builds, the update
+service unit, polkit and interrupted runs on hardware.
+
+### Independent review on `52d1ae7` — open points
+
+No P1. The Rust backend stays opt-in until these are resolved:
+
+- P2: every path level is opened without following symlinks, so a symlinked
+  parent such as `/home -> /mnt/ssd/home` makes the Rust backend fail where
+  Bash works; the error does not name the path.
+- P2: the Rust backend applies fixed time limits (build 1800 s, pip 600 s,
+  git 60 s except fetch) that Bash does not; a long build can leave a
+  component in `rolling_back`. Limits must become configurable and documented.
+- P3: rollback refuses `ls-files` output above 8 MiB; superseded web bundles
+  are kept indefinitely; group SIGKILL after reaping; Bash bundle-id fallback
+  on GNU `stat -f`; silent `return 1` paths in Bash recovery; Bash lock ignores
+  the native monitor's grace window; a config error aborts the whole native
+  status; native rollback refuses a moved HEAD (safer, to be documented);
+  `Environment=` appended at the end of the service unit.
